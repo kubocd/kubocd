@@ -60,7 +60,19 @@ var packageParams struct {
 	ociRepoPrefix string
 	plainHTTP     bool
 	workDir       string
+	// Image config. Default to the groomed package
+	config          string
+	configMediaType string
+	artifactType    string
 }
+
+// imageConfig is the config and the artifact type of a package image.
+type imageConfig struct {
+	file, mediaType, artifactType string
+}
+
+// packageImage is the image config by default: the groomed package, in manifest.json.
+var packageImage = imageConfig{file: "manifest.json", mediaType: global.PackageConfigMediaType}
 
 func init() {
 	packageCmd.PersistentFlags().BoolVar(&packageParams.sourceOptions.AllowInsecureCredentials,
@@ -75,6 +87,11 @@ func init() {
 	packageCmd.PersistentFlags().BoolVarP(&packageParams.plainHTTP, "plainHTTP", "p", false,
 		"Use plain HTTP instead of HTTPS when pushing image; authentication over HTTP requires --allowInsecureCredentials")
 	packageCmd.PersistentFlags().StringVarP(&packageParams.workDir, "workDir", "w", "", "Working directory. Default to $HOME/.kubocd")
+	packageCmd.PersistentFlags().StringVar(&packageParams.config, "config", "",
+		"File to set as image config, instead of the groomed package. Requires --configMediaType")
+	packageCmd.PersistentFlags().StringVar(&packageParams.configMediaType, "configMediaType", "",
+		"Media type of the --config file")
+	packageCmd.PersistentFlags().StringVar(&packageParams.artifactType, "artifactType", "", "Artifact type of the image")
 
 }
 
@@ -120,6 +137,9 @@ var packageCmd = &cobra.Command{
 
 func pack(pck string) error {
 	fmt.Printf("\n====================================== Packaging package '%s'\n", pck)
+	if (packageParams.config == "") != (packageParams.configMediaType == "") {
+		return fmt.Errorf("--config and --configMediaType must be set together")
+	}
 	pckOriginal := &kubopackage.Package{}
 	pckGroomed := &kubopackage.Package{}
 	err := misc.LoadYaml(pck, pckOriginal, pckGroomed)
@@ -200,8 +220,16 @@ func pack(pck string) error {
 	if err != nil {
 		return err
 	}
-	// Generate the manifest.json file to be set as config in the image
-	err = assembly.WriteFile("manifest.json", misc.Map2Json(pckGroomed), os.ModePerm)
+	// Generate the file to be set as config in the image
+	image, config := packageImage, misc.Map2Json(pckGroomed)
+	if packageParams.config != "" {
+		image = imageConfig{file: "config.json", mediaType: packageParams.configMediaType}
+		if config, err = os.ReadFile(packageParams.config); err != nil {
+			return err
+		}
+	}
+	image.artifactType = packageParams.artifactType
+	err = assembly.WriteFile(image.file, config, os.ModePerm)
 	if err != nil {
 		return err
 	}
@@ -214,7 +242,7 @@ func pack(pck string) error {
 	}
 
 	// Build and push image
-	err = pushImage(assemblyPath, repository, tag, packageParams.plainHTTP,
+	err = pushImage(assemblyPath, repository, tag, packageParams.plainHTTP, image,
 		oci.CredentialOptions{AllowInsecureCredentials: packageParams.sourceOptions.AllowInsecureCredentials})
 	if err != nil {
 		return err
@@ -246,7 +274,7 @@ func buildAssembly(assembly misc.RootedDir, archives []cmn.ArchiveInfo) (err err
 	return nil
 }
 
-func pushImage(assemblyPath string, repository string, tag string, plainHTTP bool,
+func pushImage(assemblyPath string, repository string, tag string, plainHTTP bool, image imageConfig,
 	credentialOptions ...oci.CredentialOptions) error {
 	fmt.Printf("--- push OCI image: %s:%s\n", repository, tag)
 	// 0. Create a file store
@@ -271,18 +299,17 @@ func pushImage(assemblyPath string, repository string, tag string, plainHTTP boo
 	}
 
 	// Add config stuff
-	configFileDescriptor, err := ociFs.Add(ctx, "manifest.json", global.PackageConfigMediaType, "")
+	configFileDescriptor, err := ociFs.Add(ctx, image.file, image.mediaType, "")
 	if err != nil {
-		return fmt.Errorf("failed to add manifest.json to the OCI file system: %w", err)
+		return fmt.Errorf("failed to add %s to the OCI file system: %w", image.file, err)
 	}
 
 	// 2. Pack the files and tag the packed manifest
-	artifactType := ""
 	opts := oras.PackManifestOptions{
 		Layers:           fileDescriptors,
 		ConfigDescriptor: &configFileDescriptor,
 	}
-	manifestDescriptor, err := oras.PackManifest(ctx, ociFs, oras.PackManifestVersion1_1, artifactType, opts)
+	manifestDescriptor, err := oras.PackManifest(ctx, ociFs, oras.PackManifestVersion1_1, image.artifactType, opts)
 	if err != nil {
 		return fmt.Errorf("failed to pack manifest: %w", err)
 	}
