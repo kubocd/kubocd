@@ -75,6 +75,48 @@ properties:
 	}
 }
 
+func TestAnObjectKeepsItsDefault(t *testing.T) {
+	schema := schemaOf(t, `
+$schema: http://json-schema.org/schema#
+type: object
+properties:
+  access:
+    type: object
+    default:
+      users: [platform_admin]
+    properties:
+      users:
+        type: array
+        items:
+          type: string
+      admins:
+        type: array
+        items:
+          type: string
+  sizing:
+    type: object
+    properties:
+      cpu:
+        type: number
+        default: 0.5
+      tags:
+        type: array
+        items:
+          type: string
+`)
+	got, err := Defaulter(schema)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]interface{}{
+		"access": map[string]interface{}{"users": []interface{}{"platform_admin"}},
+		"sizing": map[string]interface{}{"cpu": 0.5, "tags": []interface{}{}},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("got the defaults %v, want %v", got, want)
+	}
+}
+
 func TestTheKuboCDFormatRefusesTheDefaultOfAnArray(t *testing.T) {
 	schema := schemaOf(t, `
 properties:
