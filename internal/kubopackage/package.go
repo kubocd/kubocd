@@ -100,6 +100,8 @@ type Package struct {
 	Outputs KcdTemplateObjectList `json:"outputs,omitempty"`
 	// The provisioners the package runs, published in the status of the Release
 	Provisioners KcdTemplateObjectList `json:"provisioners,omitempty"`
+	// Data owned by other tools, keyed by their domain. Carried in the package, never read by KuboCD.
+	Extensions map[string]interface{} `json:"extensions,omitempty"`
 	// ------------------- Private part
 	templates *packageTemplates
 }
