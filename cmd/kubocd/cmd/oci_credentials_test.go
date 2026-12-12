@@ -58,7 +58,7 @@ func runOCIOperation(t *testing.T, f *ociRegistryFixture, push, plainHTTP, anony
 	t.Helper()
 	if push {
 		dir := ociPushAssembly(t)
-		err := pushImage(dir, ociTestRepo, ociTestTag, plainHTTP)
+		err := pushImage(dir, ociTestRepo, ociTestTag, plainHTTP, packageImage)
 		if err == nil {
 			assertOCIPushed(t, f, dir)
 		}

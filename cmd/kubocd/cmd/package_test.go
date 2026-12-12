@@ -32,7 +32,7 @@ func TestAPushWithoutManifestJSONNamesIt(t *testing.T) {
 	}
 	t.Setenv("KCD_OCI_127_0_0_1_1_USER", "user")
 	t.Setenv("KCD_OCI_127_0_0_1_1_SECRET", "secret")
-	err := pushImage(assembly, "127.0.0.1:1/kubocd/packages/demo", "0.1.0", true)
+	err := pushImage(assembly, "127.0.0.1:1/kubocd/packages/demo", "0.1.0", true, packageImage)
 	want := "failed to add manifest.json to the OCI file system: "
 	if err == nil || !strings.HasPrefix(err.Error(), want) {
 		t.Fatalf("got %v, want an error that starts with %q", err, want)
