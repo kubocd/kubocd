@@ -604,6 +604,7 @@ func (r *ReleaseReconciler) reconcile2(ctx context.Context, req ctrl.Request, lo
 	}
 
 	// -------------------------------------------------------- Now, we are ready to spawn the helmRelease(s)
+	var removed []string
 	if !op.release.Spec.Suspended {
 		op.helmReleaseStates = make(map[string]kv1alpha1.HelmReleaseState)
 		for _, module := range op.pckContainer.Package.Modules {
@@ -613,6 +614,15 @@ func (r *ReleaseReconciler) reconcile2(ctx context.Context, req ctrl.Request, lo
 			if reconcileError != nil {
 				return r.reportError(op, reconcileError, forceUpdate)
 			}
+		}
+		// Delete the HelmReleases of the modules that are no longer in the package
+		keep := make(map[string]bool)
+		for _, helmReleaseName := range op.helmReleaseNameByModuleName {
+			keep[helmReleaseName] = true
+		}
+		removed, err = r.deleteChildHelmReleases(op, r, keep)
+		if err != nil {
+			return r.reportError(op, NewReconcileError(err, false, "HelmReleaseDelete"), forceUpdate)
 		}
 	}
 	// -------------------------------------------------------- Adjust helmReleases status
@@ -656,6 +666,14 @@ func (r *ReleaseReconciler) reconcile2(ctx context.Context, req ctrl.Request, lo
 	}
 	if !allReady {
 		return r.updateStatus(op, kv1alpha1.ReleasePhaseWaitHelmReleases, message, forceUpdate)
+	}
+	if len(removed) > 0 {
+		message = fmt.Sprintf("Waiting for the deletion of the HelmReleases %s", strings.Join(removed, ", "))
+		result, err := r.updateStatus(op, kv1alpha1.ReleasePhaseWaitHelmReleases, message, forceUpdate)
+		if err != nil || result.RequeueAfter > 0 {
+			return result, err
+		}
+		return ctrl.Result{RequeueAfter: DeletionRequeueDelay}, nil
 	}
 
 	// --------------------------------------------------------------------------- We can now manage output connection

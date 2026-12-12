@@ -660,3 +660,56 @@ func TestRemovingTheFinalizerOfAnAlreadyGoneReleaseSucceeds(t *testing.T) {
 		t.Fatalf("got %v, want NotFound on finalizer removal treated as done", got.err)
 	}
 }
+
+func TestTheHelmReleasesOfRemovedModulesAreDeletedInOrder(t *testing.T) {
+	foreign := childHelmRelease("demo-foreign")
+	foreign.OwnerReferences = nil
+	testbed := newReleaseTestbed(t, fmt.Sprintf(afterRenderPackage, "", ""), "", afterRenderContext,
+		withObjects(t, readyHelmRelease(), childHelmRelease("demo-ui", "demo-old", "demo-main"), childHelmRelease("demo-old"), foreign))
+	expectWaiting := func(step string, message string) {
+		t.Helper()
+		got := testbed.reconcile(t)
+		if got.err != nil || got.result.RequeueAfter != DeletionRequeueDelay {
+			t.Fatalf("%s: got %v and the error %v, want a requeue after %s", step, got.result, got.err, DeletionRequeueDelay)
+		}
+		status := testbed.release(t).Status
+		if status.Phase != kv1alpha1.ReleasePhaseWaitHelmReleases || status.Message != message {
+			t.Errorf("%s: got the status %s %q, want WAIT_HREL %q", step, status.Phase, status.Message, message)
+		}
+	}
+
+	expectWaiting("first pass", "Waiting for the deletion of the HelmReleases demo-old, demo-ui")
+	testbed.expectHelmReleases(t, "first pass", map[string]string{"demo-ui": "deleting", "demo-old": "present", "demo-main": "present"})
+
+	testbed.endUninstall(t, "demo-ui")
+	expectWaiting("demo-ui gone", "Waiting for the deletion of the HelmReleases demo-old")
+	testbed.expectHelmReleases(t, "demo-ui gone", map[string]string{"demo-old": "deleting", "demo-main": "present"})
+
+	testbed.endUninstall(t, "demo-old")
+	if got := testbed.reconcile(t); got.err != nil {
+		t.Fatalf("last pass: got the error %v", got.err)
+	}
+	if phase := testbed.release(t).Status.Phase; phase != kv1alpha1.ReleasePhaseReady {
+		t.Errorf("last pass: got the phase %s, want READY", phase)
+	}
+	testbed.expectHelmReleases(t, "last pass", map[string]string{"demo-old": "gone", "demo-main": "present", "demo-foreign": "present"})
+}
+
+func TestASuspendedReleaseKeepsTheHelmReleasesOfRemovedModules(t *testing.T) {
+	suspended := func(r *ReleaseReconciler) {
+		release := &kv1alpha1.Release{}
+		if err := r.Get(context.Background(), types.NamespacedName{Namespace: "apps", Name: "demo"}, release); err != nil {
+			t.Fatal(err)
+		}
+		release.Spec.Suspended = true
+		if err := r.Update(context.Background(), release); err != nil {
+			t.Fatal(err)
+		}
+	}
+	testbed := newReleaseTestbed(t, fmt.Sprintf(afterRenderPackage, "", ""), "", afterRenderContext,
+		withObjects(t, readyHelmRelease(), childHelmRelease("demo-old")), suspended)
+	if got := testbed.reconcile(t); got.err != nil {
+		t.Fatal(got.err)
+	}
+	testbed.expectHelmReleases(t, "suspended", map[string]string{"demo-old": "present"})
+}
