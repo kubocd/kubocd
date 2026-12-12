@@ -63,7 +63,7 @@ func (r *ReleaseReconciler) reconcileDelete(op *releaseOperation, helmRepository
 	op.logger.V(0).Info("Deleting release")
 
 	// ------------------------------------------------------------ Step 1: the HelmReleases
-	helmReleases, err := r.deleteChildHelmReleases(op)
+	helmReleases, err := r.deleteChildHelmReleases(op, r.reader(), nil)
 	if err != nil {
 		return r.failDeletion(op, err)
 	}
@@ -124,10 +124,10 @@ func absentKind(err error) bool {
 // deleteChildHelmReleases deletes the HelmReleases the Release controls that no other one still present depends on,
 // and returns the names of those still present. HelmReleases that depend on each other in a cycle are deleted
 // together, once no HelmRelease out of the cycle depends on one of them. While a HelmRelease under uninstallation
-// depends on one that is gone, no other one is deleted.
-func (r *ReleaseReconciler) deleteChildHelmReleases(op *releaseOperation) ([]string, error) {
+// depends on one that is gone, no other one is deleted. The HelmReleases in keep are left alone.
+func (r *ReleaseReconciler) deleteChildHelmReleases(op *releaseOperation, reader client.Reader, keep map[string]bool) ([]string, error) {
 	list := &fluxv2.HelmReleaseList{}
-	if err := r.reader().List(op.ctx, list, client.InNamespace(op.release.Namespace)); absentKind(err) {
+	if err := reader.List(op.ctx, list, client.InNamespace(op.release.Namespace)); absentKind(err) {
 		return nil, nil
 	} else if err != nil {
 		return nil, fmt.Errorf("could not list the HelmReleases of the Release: %s", apiError(err))
@@ -135,7 +135,7 @@ func (r *ReleaseReconciler) deleteChildHelmReleases(op *releaseOperation) ([]str
 	children := make([]*fluxv2.HelmRelease, 0, len(list.Items))
 	present := make(map[string]bool)
 	for i := range list.Items {
-		if metav1.IsControlledBy(&list.Items[i], op.release) {
+		if metav1.IsControlledBy(&list.Items[i], op.release) && !keep[list.Items[i].Name] {
 			children = append(children, &list.Items[i])
 			present[list.Items[i].Name] = true
 		}
@@ -149,7 +149,7 @@ func (r *ReleaseReconciler) deleteChildHelmReleases(op *releaseOperation) ([]str
 	for _, child := range children {
 		for _, dependency := range child.Spec.DependsOn {
 			namespace := misc.Ternary(dependency.Namespace == "", child.Namespace, dependency.Namespace)
-			if namespace != op.release.Namespace || dependency.Name == child.Name {
+			if namespace != op.release.Namespace || dependency.Name == child.Name || keep[dependency.Name] {
 				continue
 			}
 			if present[dependency.Name] {
