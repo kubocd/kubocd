@@ -56,6 +56,10 @@ func BaseDefaulter(schema KuboSchema) (interface{}, error) {
 }
 
 func defaulterHandleNode(path string, node map[string]interface{}) (interface{}, error) {
+	// A default declared on the node wins over the one built from its properties or its type.
+	if defaultVal, ok := node["default"]; ok {
+		return defaultVal, nil
+	}
 	properties, ok := node["properties"]
 	if ok {
 		propertiesMap, ok := properties.(map[string]interface{})
@@ -90,16 +94,8 @@ func defaulterHandleNode(path string, node map[string]interface{}) (interface{},
 		t, ok = t.(string)
 		if ok && t == "array" {
 			// It is an array
-			if defaultVal, ok := node["default"]; ok {
-				return defaultVal, nil
-			}
 			return make([]interface{}, 0), nil
 		}
-	}
-	// It is a simple type
-	defaultVal, ok := node["default"]
-	if ok {
-		return defaultVal, nil
 	}
 	return nil, nil
 }
