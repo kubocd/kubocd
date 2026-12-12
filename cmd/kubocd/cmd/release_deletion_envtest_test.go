@@ -96,9 +96,6 @@ func newDeletionFixture(t *testing.T) *deletionFixture {
 			Spec: kubocdv1alpha1.ClaimSpec{Contract: "postgres", Target: kubocdv1alpha1.ClaimTarget{Provisioner: "pg"}}}),
 		owned(&kubocdv1alpha1.Connection{ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "app-api",
 			Finalizers: []string{holdFinalizer}}, Spec: kubocdv1alpha1.ConnectionSpec{Contract: "service"}}),
-		&kubocdv1alpha1.ClusterConnection{ObjectMeta: metav1.ObjectMeta{Name: "kcd-apps-app-api",
-			Finalizers: []string{holdFinalizer}}, Spec: kubocdv1alpha1.ClusterConnectionSpec{Contract: "service",
-			ParentRelease: &kubocdv1alpha1.ParentReleaseRef{Namespace: "apps", Name: "app"}}},
 		owned(&sourcev1.OCIRepository{ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "kcd-app"}}),
 	}
 	for _, object := range objects {
@@ -112,10 +109,10 @@ func newDeletionFixture(t *testing.T) *deletionFixture {
 		t.Fatal(err)
 	}
 	index := func(o client.Object) []string {
-		return controller.OutputClusterConnectionReleaseKeys(o.(*kubocdv1alpha1.ClusterConnection))
+		return controller.OutputConnectionReleaseKeys(o.(*kubocdv1alpha1.Connection))
 	}
-	indexName := controller.ReleaseIndexOnOutputClusterConnection
-	err = informers.IndexField(ctx, &kubocdv1alpha1.ClusterConnection{}, indexName, index)
+	indexName := controller.ReleaseIndexOnOutputConnection
+	err = informers.IndexField(ctx, &kubocdv1alpha1.Connection{}, indexName, index)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -213,7 +210,7 @@ func (f *deletionFixture) expectSources(t *testing.T, step string, want string) 
 
 // TestADeletedReleaseUninstallsInOrder runs once for each child of the second step as the last one to go.
 func TestADeletedReleaseUninstallsInOrder(t *testing.T) {
-	for last, kind := range []string{"HelmRepository", "Claim", "Connection", "ClusterConnection"} {
+	for last, kind := range []string{"HelmRepository", "Claim", "Connection"} {
 		t.Run(kind+" last", func(t *testing.T) { deleteInOrder(t, last) })
 	}
 }
@@ -253,7 +250,6 @@ func deleteInOrder(t *testing.T, last int) {
 		&sourcev1.HelmRepository{ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "kcd-app"}},
 		&kubocdv1alpha1.Claim{ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "app-db"}},
 		&kubocdv1alpha1.Connection{ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "app-api"}},
-		&kubocdv1alpha1.ClusterConnection{ObjectMeta: metav1.ObjectMeta{Name: "kcd-apps-app-api"}},
 	}
 	f.reconcileUntil(t, "the other children deleted", func() bool {
 		for _, object := range held {

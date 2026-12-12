@@ -43,6 +43,18 @@ func mergeFromWithUID(object client.Object) client.Patch {
 	return client.MergeFrom(base)
 }
 
+// mergeFromWithUIDAndResourceVersion is client.MergeFrom carrying both UID and
+// resourceVersion. On CRD /status patches, the Kubernetes API server verifies
+// metadata.resourceVersion before statusStrategy.PrepareForUpdate restores
+// ObjectMeta, so optimistic locking prevents stale status writes against both
+// updated objects and deleted-and-recreated objects of the same name at
+// generation 1.
+func mergeFromWithUIDAndResourceVersion(object client.Object) client.Patch {
+	base := object.DeepCopyObject().(client.Object)
+	base.SetUID("")
+	return client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{})
+}
+
 // apiWithheld stands for the message of a failed request to the API server,
 // which can quote a value of the object, or a name built from rendered text.
 const apiWithheld = "message withheld, as it can quote the object"
@@ -65,8 +77,7 @@ var apiReasons = map[metav1.StatusReason]bool{
 
 // apiSections are, for the metadata, the spec and the status of an object, the
 // names of the fields that the kinds the controller writes declare.
-var apiSections = declaredFields(&fluxv2.HelmRelease{}, &kv1alpha1.Release{}, &kv1alpha1.Connection{},
-	&kv1alpha1.ClusterConnection{})
+var apiSections = declaredFields(&fluxv2.HelmRelease{}, &kv1alpha1.Release{}, &kv1alpha1.Connection{})
 
 // apiError describes a failed request to the API server by the reason of the
 // answer and the fields at fault, without its message.

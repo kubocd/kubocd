@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/yaml"
@@ -16,10 +17,8 @@ import (
 
 type BuildInputModelHelper interface {
 	client.Client
-	FindOutputConnectionsFromRelease(ctx context.Context, release types.NamespacedName) ([]kv1alpha1.Connection, ReconcileError)
-	FindOutputClusterConnectionsFromRelease(ctx context.Context, release types.NamespacedName) ([]kv1alpha1.ClusterConnection, ReconcileError)
+	FindOutputConnectionsFromRelease(ctx context.Context, release *kv1alpha1.Release) ([]kv1alpha1.Connection, ReconcileError)
 	FindConnectionsFromContract(ctx context.Context, namespace string, contract string) ([]kv1alpha1.Connection, ReconcileError)
-	FindClusterConnectionsFromContract(ctx context.Context, contract string) ([]kv1alpha1.ClusterConnection, ReconcileError)
 }
 
 type BuildInputModelResult struct {
@@ -35,8 +34,10 @@ type BuildInputModelResult struct {
 	Messages []string
 }
 
-// BuildInputModel build the '.Inputs' in the data model for rendering values.
-func BuildInputModel(ctx context.Context, helper BuildInputModelHelper, inputs []*kubopackage.InputRendered) (*BuildInputModelResult, ReconcileError) {
+// BuildInputModel builds '.Inputs' in the data model for rendering values.
+// Cross-namespace consumption is restricted to explicit connectionRef inputs
+// authorized by Connection.spec.allowedNamespaces and governed by a live ClusterContract.
+func BuildInputModel(ctx context.Context, helper BuildInputModelHelper, consumerNamespace string, inputs []*kubopackage.InputRendered) (*BuildInputModelResult, ReconcileError) {
 	resultCollector := &BuildInputModelResult{
 		InputModel:                make(map[string]interface{}),
 		InputListModel:            make(map[string]interface{}),
@@ -46,79 +47,62 @@ func BuildInputModel(ctx context.Context, helper BuildInputModelHelper, inputs [
 	}
 	for idx, input := range inputs {
 		if input.ConnectionRef.Name != "" {
-			// ----------------------------------------------------------Connection is explicit.
-			err := bimHandleConnectionRef(ctx, idx, input, helper, resultCollector)
+			err := bimHandleConnectionRef(ctx, idx, consumerNamespace, input, helper, resultCollector)
 			if err != nil {
 				return resultCollector, err
 			}
 		} else if input.ReleaseRef.Name != "" {
-			err := bimHandleReleaseRef(ctx, idx, input, helper, resultCollector)
+			err := bimHandleReleaseRef(ctx, idx, consumerNamespace, input, helper, resultCollector)
 			if err != nil {
 				return resultCollector, err
 			}
 		} else if input.GetContractLookupNamespace() != "" {
-			// ---------------------------------------------------------- We lookup connections by contract
-			err := bimHandleContractConnection(ctx, idx, input, helper, resultCollector)
+			err := bimHandleContractConnection(ctx, idx, consumerNamespace, input, helper, resultCollector)
 			if err != nil {
 				return resultCollector, err
 			}
 		} else {
-			// Should never happen, See input rendering
+			// Should never happen, see input rendering
 			return nil, NewReconcileError(fmt.Errorf("input[%d]: Missing information", idx), true, "InputError")
 		}
 	}
 	return resultCollector, nil
 }
 
-func bimHandleConnectionRef(ctx context.Context, idx int, input *kubopackage.InputRendered, helper BuildInputModelHelper, resultCollector *BuildInputModelResult) ReconcileError {
-
-	var bimFetchConnectionRef = func(kind kv1alpha1.Kind) (kv1alpha1.ConnectionFacade, ReconcileError) {
-		var connectionFacade kv1alpha1.ConnectionFacade
-		if kind == kv1alpha1.KindConnection {
-			connectionFacade = &kv1alpha1.Connection{}
-		} else {
-			connectionFacade = &kv1alpha1.ClusterConnection{}
-		}
-		nsName := types.NamespacedName{Namespace: input.ConnectionRef.Namespace, Name: input.ConnectionRef.Name}
-		err := helper.Get(ctx, nsName, connectionFacade)
-		if err != nil {
-			if k8serrors.IsNotFound(err) {
-				// We set in the status list even if not found or in error. As we want to be notified if created.
-				resultCollector.WatchedInputConnections = append(resultCollector.WatchedInputConnections, kv1alpha1.InputConnectionReference{
-					Kind:      connectionFacade.GetKind(),
-					Name:      nsName.Name,
-					Namespace: nsName.Namespace,
-				})
-				return nil, nil
-			}
-			return nil, NewReconcileError(fmt.Errorf("input#%d: could not get the %s: %s", idx+1, kind, apiError(err)), false, "")
-		}
-		if connectionFacade.GetContract() != input.Contract {
-			return connectionFacade, NewReconcileError(fmt.Errorf("input#%d: the connection has another contract than the input", idx+1), false, "")
-		}
-		return connectionFacade, nil
+func bimHandleConnectionRef(ctx context.Context, idx int, consumerNamespace string, input *kubopackage.InputRendered, helper BuildInputModelHelper, resultCollector *BuildInputModelResult) ReconcileError {
+	ns := input.ConnectionRef.Namespace
+	if ns == "" {
+		ns = consumerNamespace
 	}
-
-	collectionFacades := make([]kv1alpha1.ConnectionFacade, 0, 2)
-	if input.Kind == "" || input.Kind == kv1alpha1.KindConnection {
-		cf, err := bimFetchConnectionRef(kv1alpha1.KindConnection)
-		if err != nil {
-			return err
+	nsName := types.NamespacedName{Namespace: ns, Name: input.ConnectionRef.Name}
+	connection := &kv1alpha1.Connection{}
+	err := helper.Get(ctx, nsName, connection)
+	if err != nil {
+		if k8serrors.IsNotFound(err) {
+			// Record watch reference even if missing so creation triggers reconciliation.
+			resultCollector.WatchedInputConnections = append(resultCollector.WatchedInputConnections, kv1alpha1.InputConnectionReference{
+				Kind:      kv1alpha1.KindConnection,
+				Name:      nsName.Name,
+				Namespace: nsName.Namespace,
+			})
+			return bimFilterConnection(ctx, helper, consumerNamespace, nil, idx, input, resultCollector)
 		}
-		if cf != nil {
-			collectionFacades = append(collectionFacades, cf)
-		}
+		return NewReconcileError(fmt.Errorf("input#%d: could not get the %s: %s", idx+1, kv1alpha1.KindConnection, apiError(err)), false, "")
 	}
-	if input.Kind == "" || input.Kind == kv1alpha1.KindClusterConnection {
-		cf, err := bimFetchConnectionRef(kv1alpha1.KindClusterConnection)
-		if err != nil {
-			return err
-		}
-		if cf != nil {
-			collectionFacades = append(collectionFacades, cf)
-		}
+	// Anti-oracle gate: a cross-namespace Connection that does not allow consumerNamespace
+	// must behave identically to NotFound (same status, message, and optional handling).
+	if !connection.AllowsNamespace(consumerNamespace) {
+		resultCollector.WatchedInputConnections = append(resultCollector.WatchedInputConnections, kv1alpha1.InputConnectionReference{
+			Kind:      kv1alpha1.KindConnection,
+			Name:      nsName.Name,
+			Namespace: nsName.Namespace,
+		})
+		return bimFilterConnection(ctx, helper, consumerNamespace, nil, idx, input, resultCollector)
 	}
-	return bimFilterConnection(collectionFacades, idx, input, resultCollector)
+	if connection.Spec.Contract != input.Contract {
+		return NewReconcileError(fmt.Errorf("input#%d: the connection has another contract than the input", idx+1), false, "")
+	}
+	return bimFilterConnection(ctx, helper, consumerNamespace, []*kv1alpha1.Connection{connection}, idx, input, resultCollector)
 }
 
 // listError describes a failed lookup of the connections of an input by the
@@ -127,73 +111,100 @@ func listError(idx int, kind kv1alpha1.Kind, rErr ReconcileError) ReconcileError
 	return NewReconcileError(fmt.Errorf("input#%d: could not list the %ss: %s", idx+1, kind, apiError(rErr.GetBaseError())), rErr.IsFatal(), rErr.GetEventReason())
 }
 
-func bimHandleReleaseRef(ctx context.Context, idx int, input *kubopackage.InputRendered, helper BuildInputModelHelper, resultCollector *BuildInputModelResult) ReconcileError {
-	collectionFacades := make([]kv1alpha1.ConnectionFacade, 0, 5)
-	if input.Kind == "" || input.Kind == kv1alpha1.KindConnection {
-		cnx, err := helper.FindOutputConnectionsFromRelease(ctx, types.NamespacedName{Namespace: input.ReleaseRef.Namespace, Name: input.ReleaseRef.Name})
-		if err != nil {
-			return listError(idx, kv1alpha1.KindConnection, err)
-		}
-		for i := range cnx {
-			collectionFacades = append(collectionFacades, &cnx[i])
-		}
+func bimHandleReleaseRef(ctx context.Context, idx int, consumerNamespace string, input *kubopackage.InputRendered, helper BuildInputModelHelper, resultCollector *BuildInputModelResult) ReconcileError {
+	ns := input.ReleaseRef.Namespace
+	if ns == "" {
+		ns = consumerNamespace
 	}
-	if input.Kind == "" || input.Kind == kv1alpha1.KindClusterConnection {
-		cnx, err := helper.FindOutputClusterConnectionsFromRelease(ctx, types.NamespacedName{Namespace: input.ReleaseRef.Namespace, Name: input.ReleaseRef.Name})
-		if err != nil {
-			return listError(idx, kv1alpha1.KindClusterConnection, err)
-		}
-		for i := range cnx {
-			collectionFacades = append(collectionFacades, &cnx[i])
-		}
+	if ns != consumerNamespace {
+		return NewReconcileError(fmt.Errorf("input#%d: %w: cross-namespace releaseRef is not allowed", idx+1, kubopackage.ErrNamespaceBoundary), true, "NamespaceBoundary")
 	}
-	return bimFilterConnection(collectionFacades, idx, input, resultCollector)
+	targetRelease := &kv1alpha1.Release{}
+	if err := helper.Get(ctx, types.NamespacedName{Namespace: ns, Name: input.ReleaseRef.Name}, targetRelease); err != nil {
+		if k8serrors.IsNotFound(err) {
+			return bimFilterConnection(ctx, helper, consumerNamespace, nil, idx, input, resultCollector)
+		}
+		return NewReconcileError(fmt.Errorf("input#%d: could not get the Release: %s", idx+1, apiError(err)), false, "")
+	}
+	cnx, err := helper.FindOutputConnectionsFromRelease(ctx, targetRelease)
+	if err != nil {
+		return listError(idx, kv1alpha1.KindConnection, err)
+	}
+	candidates := make([]*kv1alpha1.Connection, 0, len(cnx))
+	for i := range cnx {
+		if !metav1.IsControlledBy(&cnx[i], targetRelease) {
+			continue
+		}
+		candidates = append(candidates, &cnx[i])
+	}
+	return bimFilterConnection(ctx, helper, consumerNamespace, candidates, idx, input, resultCollector)
 }
 
-func bimHandleContractConnection(ctx context.Context, idx int, input *kubopackage.InputRendered, helper BuildInputModelHelper, resultCollector *BuildInputModelResult) ReconcileError {
-	collectionFacades := make([]kv1alpha1.ConnectionFacade, 0, 5)
-	if input.Kind == "" || input.Kind == kv1alpha1.KindConnection {
-		cnx, err := helper.FindConnectionsFromContract(ctx, input.GetContractLookupNamespace(), input.Contract)
-		if err != nil {
-			return listError(idx, kv1alpha1.KindConnection, err)
-		}
-		for i := range cnx {
-			collectionFacades = append(collectionFacades, &cnx[i])
-		}
+func bimHandleContractConnection(ctx context.Context, idx int, consumerNamespace string, input *kubopackage.InputRendered, helper BuildInputModelHelper, resultCollector *BuildInputModelResult) ReconcileError {
+	ns := input.GetContractLookupNamespace()
+	if ns != consumerNamespace {
+		return NewReconcileError(fmt.Errorf("input#%d: %w: cross-namespace contract discovery is not allowed", idx+1, kubopackage.ErrNamespaceBoundary), true, "NamespaceBoundary")
 	}
-	if input.Kind == "" || input.Kind == kv1alpha1.KindClusterConnection {
-		cnx, err := helper.FindClusterConnectionsFromContract(ctx, input.Contract)
-		if err != nil {
-			return listError(idx, kv1alpha1.KindClusterConnection, err)
-		}
-		for i := range cnx {
-			collectionFacades = append(collectionFacades, &cnx[i])
-		}
+	cnx, err := helper.FindConnectionsFromContract(ctx, ns, input.Contract)
+	if err != nil {
+		return listError(idx, kv1alpha1.KindConnection, err)
 	}
-	return bimFilterConnection(collectionFacades, idx, input, resultCollector)
+	candidates := make([]*kv1alpha1.Connection, 0, len(cnx))
+	for i := range cnx {
+		candidates = append(candidates, &cnx[i])
+	}
+	return bimFilterConnection(ctx, helper, consumerNamespace, candidates, idx, input, resultCollector)
 }
 
-// Called in case of search by Release or by contract
-func bimFilterConnection(connections []kv1alpha1.ConnectionFacade, idx int, input *kubopackage.InputRendered, resultCollector *BuildInputModelResult) ReconcileError {
-	electedConnections := make([]kv1alpha1.ConnectionFacade, 0, len(connections))
+// isConnectionEligible checks whether connection is ready for consumerNamespace.
+// Cross-namespace consumption additionally verifies live ClusterContract governance
+// (no shadowing local Contract) and validates current values against that ClusterContract.
+func isConnectionEligible(ctx context.Context, reader client.Reader, consumerNamespace string, connection *kv1alpha1.Connection) (bool, error) {
+	if !connection.IsReady() {
+		return false, nil
+	}
+	if connection.Namespace == consumerNamespace {
+		return true, nil
+	}
+	contract, err := findContract(ctx, reader, connection)
+	if err != nil {
+		return false, err
+	}
+	if contract == nil || contract.GetKind() != kv1alpha1.KindClusterContract {
+		return false, nil
+	}
+	if err := checkConnection(contract, connection); err != nil {
+		return false, nil
+	}
+	return true, nil
+}
+
+func bimFilterConnection(ctx context.Context, helper BuildInputModelHelper, consumerNamespace string, connections []*kv1alpha1.Connection, idx int, input *kubopackage.InputRendered, resultCollector *BuildInputModelResult) ReconcileError {
+	electedConnections := make([]*kv1alpha1.Connection, 0, len(connections))
 	possibleConnectionNames := make([]string, 0, len(connections))
 	for _, connection := range connections {
-		if connection.GetContract() != input.Contract {
+		if !connection.AllowsNamespace(consumerNamespace) {
+			continue
+		}
+		if connection.Spec.Contract != input.Contract {
 			continue
 		}
 		if input.ReleaseRef.Name != "" && input.ReleaseRef.Output != "" {
-			// Must filter also on output
-			if input.ReleaseRef.Output != connection.GetOutputName() {
+			if input.ReleaseRef.Output != connection.Spec.OutputName {
 				continue
 			}
 		}
-		possibleConnectionNames = append(possibleConnectionNames, connection.GetName())
+		possibleConnectionNames = append(possibleConnectionNames, connection.Name)
 		resultCollector.WatchedInputConnections = append(resultCollector.WatchedInputConnections, kv1alpha1.InputConnectionReference{
-			Kind:      connection.GetKind(),
-			Name:      connection.GetName(),
-			Namespace: connection.GetNamespace(),
+			Kind:      kv1alpha1.KindConnection,
+			Name:      connection.Name,
+			Namespace: connection.Namespace,
 		})
-		if connection.GetStatusPhase() == kv1alpha1.ConnectionPhaseReady {
+		eligible, err := isConnectionEligible(ctx, helper, consumerNamespace, connection)
+		if err != nil {
+			return NewReconcileError(fmt.Errorf("input#%d: %w", idx+1, err), false, "")
+		}
+		if eligible {
 			electedConnections = append(electedConnections, connection)
 		}
 	}
@@ -205,7 +216,7 @@ func bimFilterConnection(connections []kv1alpha1.ConnectionFacade, idx int, inpu
 			} else if input.ConnectionRef.Name != "" {
 				mess = fmt.Sprintf("input#%d: Waiting for connection '%s:%s'", idx+1, input.ConnectionRef.Namespace, input.ConnectionRef.Name)
 			} else if input.GetContractLookupNamespace() != "" {
-				mess = fmt.Sprintf("input#%d: Waiting for a connection with contract '%s' in namespace '%s' or cluster scoped", idx+1, input.Contract, input.GetContractLookupNamespace())
+				mess = fmt.Sprintf("input#%d: Waiting for a connection with contract '%s' in namespace '%s'", idx+1, input.Contract, input.GetContractLookupNamespace())
 			} else {
 				mess = fmt.Sprintf("input#%d: Waiting for a connection with contract '%s'", idx+1, input.Contract)
 			}
@@ -221,37 +232,34 @@ func bimFilterConnection(connections []kv1alpha1.ConnectionFacade, idx int, inpu
 			resultCollector.Messages = append(resultCollector.Messages, fmt.Sprintf("input#%d: Too many possible connections: %s", idx+1, strings.Join(possibleConnectionNames, ",")))
 			return nil
 		}
-		// len(electedConnections) == 1, by construction
 		values, err := parseValue(idx, electedConnections[0])
 		if err != nil {
 			return err
 		}
 		resultCollector.InputModel[input.Alias] = values
 		resultCollector.EffectiveInputConnections[idx] = kv1alpha1.InputConnectionReference{
-			Kind:      electedConnections[0].GetKind(),
-			Name:      electedConnections[0].GetName(),
-			Namespace: electedConnections[0].GetNamespace(),
+			Kind:      kv1alpha1.KindConnection,
+			Name:      electedConnections[0].Name,
+			Namespace: electedConnections[0].Namespace,
 		}
 		return nil
 	}
 	sort.Slice(electedConnections, func(i, j int) bool {
-		if electedConnections[i].GetPriority() == electedConnections[j].GetPriority() {
-			return electedConnections[i].GetName() > electedConnections[j].GetName()
+		if electedConnections[i].Spec.Priority == electedConnections[j].Spec.Priority {
+			return electedConnections[i].Name > electedConnections[j].Name
 		}
-		return electedConnections[i].GetPriority() > electedConnections[j].GetPriority()
+		return electedConnections[i].Spec.Priority > electedConnections[j].Spec.Priority
 	})
-	// Set the elected value (Higher priority)
 	values, err := parseValue(idx, electedConnections[0])
 	if err != nil {
 		return err
 	}
 	resultCollector.InputModel[input.Alias] = values
 	resultCollector.EffectiveInputConnections[idx] = kv1alpha1.InputConnectionReference{
-		Kind:      electedConnections[0].GetKind(),
-		Name:      electedConnections[0].GetName(),
-		Namespace: electedConnections[0].GetNamespace(),
+		Kind:      kv1alpha1.KindConnection,
+		Name:      electedConnections[0].Name,
+		Namespace: electedConnections[0].Namespace,
 	}
-	// And set the list of connectors
 	inputList := make([]map[string]interface{}, len(electedConnections))
 	for i, electedConnection := range electedConnections {
 		values, err := parseValue(idx, electedConnection)
@@ -264,7 +272,7 @@ func bimFilterConnection(connections []kv1alpha1.ConnectionFacade, idx int, inpu
 	return nil
 }
 
-func parseValue(idx int, conn kv1alpha1.ConnectionFacade) (map[string]interface{}, ReconcileError) {
+func parseValue(idx int, conn *kv1alpha1.Connection) (map[string]interface{}, ReconcileError) {
 	values := make(map[string]interface{})
 	if conn.GetValuesRaw() != nil {
 		err := yaml.UnmarshalStrict(conn.GetValuesRaw(), &values)

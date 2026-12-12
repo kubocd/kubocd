@@ -61,6 +61,18 @@ spec:
             type: object
           spec:
             properties:
+              allowedNamespaces:
+                description: |-
+                  Namespaces explicitly allowed to consume this Connection across namespaces.
+                  Private to the Connection's own namespace when omitted or empty.
+                items:
+                  maxLength: 63
+                  minLength: 1
+                  pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
+                  type: string
+                maxItems: 256
+                type: array
+                x-kubernetes-list-type: set
               contract:
                 description: Define the service type and allow validation of rendered
                   'values'
@@ -97,12 +109,17 @@ spec:
                 type: string
               message:
                 type: string
+              observedGeneration:
+                description: ObservedGeneration is the .metadata.generation of the
+                  Connection this status was written for.
+                format: int64
+                type: integer
               parent:
                 description: Name of the owner release (In case of managed connection).
                   To be displayed to the user
                 type: string
               phase:
-                description: ConnectionPhase is used both for Connection and ClusterConnection
+                description: ConnectionPhase describes the validation state of a Connection.
                 type: string
             required:
             - phase

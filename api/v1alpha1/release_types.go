@@ -128,12 +128,17 @@ type ReleaseSpec struct {
 	// Default: false
 	CreateNamespace bool `json:"createNamespace"`
 
-	// The namespace to deploy in. (May also be a partial name for a multi-namespaces package)
-	// Not required, as it can be setup another way, depending on the package
-	// (i.e. the package has a fixed namespace, or several ones).
+	// The namespace to deploy into. Defaults to Release.metadata.namespace.
+	// Passed through to the underlying deployment driver (Flux HelmRelease or Argo CD).
 	// +kubebuilder:validation:Optional
 	// Default: Release.metadata.namespace
 	TargetNamespace string `json:"targetNamespace,omitempty"`
+
+	// Namespaces explicitly allowed to consume each managed output Connection of this Release, keyed by output name.
+	// Outputs not listed remain private to the Release namespace.
+	// +kubebuilder:validation:Optional
+	// +kubebuilder:validation:MaxProperties=64
+	OutputAllowedNamespaces map[string]AllowedNamespaces `json:"outputAllowedNamespaces,omitempty"`
 
 	// List of roles fulfilled by this release. (appended to the one of the underlying package)
 	// +kubebuilder:validation:Optional
@@ -167,7 +172,6 @@ const ReleasePhaseWaitDependencies = ReleasePhase("WAIT_DEPS")
 const ReleasePhaseWaitInputConnections = ReleasePhase("WAIT_ICNX")
 const ReleasePhaseWaitClaims = ReleasePhase("WAIT_CLAIM")
 const ReleasePhaseSuspended = ReleasePhase("SUSPENDED")
-const ReleasePhaseWaitConditions = ReleasePhase("WAIT_COND")
 const ReleasePhaseDeleting = ReleasePhase("DELETING")
 
 // HelmReleaseState describe the observed state of a child HelmRelease
@@ -177,7 +181,7 @@ type HelmReleaseState struct {
 }
 
 type InputConnectionReference struct {
-	Kind      Kind   `json:"kind"` // Connection or ClusterConnection
+	Kind      Kind   `json:"kind"`
 	Name      string `json:"name"`
 	Namespace string `json:"namespace"`
 }
@@ -195,7 +199,7 @@ type ReleaseProvisioner struct {
 	Values *apiextensionsv1.JSON `json:"values,omitempty"`
 }
 
-// ReleaseOutputConnection describe the state of a managed (output) connection or clusterConnection, inside Release status
+// ReleaseOutputConnection describes the state of a managed output Connection inside Release status.
 type ReleaseOutputConnection struct {
 	Kind      Kind            `json:"kind"`
 	Name      string          `json:"name"`

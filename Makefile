@@ -299,6 +299,57 @@ chart-wh: chart-wh-yaml crds ## Build and push webhook helm chart
 .PHONY: charts
 charts: display chart-ctrl chart-wh ## Build and push both charts
 
+.PHONY: verify-charts
+verify-charts: ## Lint charts in a temporary directory and verify controller RBAC rules
+	@set -eu; \
+	tmpdir="$$(mktemp -d)"; \
+	trap 'rm -rf "$$tmpdir"' EXIT; \
+	cp -R helm/kubocd-ctrl helm/kubocd-wh "$$tmpdir/"; \
+	for chart in kubocd-ctrl kubocd-wh; do \
+		printf '# Generated for local verification\napiVersion: v2\nname: %s\nversion: %s\nsources:\n  - https://github.com/kubocd/kubocd\nappVersion: %s\nannotations:\n  kubotal_image_repository: registry.local/exec/kubocd\n' \
+			"$$chart" "$(HELM_VERSION)" "$(APP_VERSION)" > "$$tmpdir/$$chart/Chart.yaml"; \
+	done; \
+	helm lint "$$tmpdir/kubocd-ctrl" "$$tmpdir/kubocd-wh"; \
+	printf 'controller:\n  featureGates:\n    connections: null\n' > "$$tmpdir/null-connections.yaml"; \
+	for extra in "" "--set controller.featureGates.connections=true" "-f $$tmpdir/null-connections.yaml" "--set controller.featureGates.replications=false"; do \
+		rendered="$$(helm template test "$$tmpdir/kubocd-ctrl" $$extra)"; \
+		rbac_docs="$$(printf '%s\n' "$$rendered" | awk '/^---/{in_role=0; next} /^kind:[[:space:]]*(ClusterRole|Role)[[:space:]]*$$/{in_role=1} in_role{print}')"; \
+		if ! printf '%s\n' "$$rbac_docs" | grep -Eq '^[[:space:]]*-[[:space:]]*releases[[:space:]]*$$'; then \
+			echo "ERROR: Expected ClusterRole releases rule missing in kubocd-ctrl (args: $$extra)" >&2; \
+			exit 1; \
+		fi; \
+		if printf '%s\n' "$$rbac_docs" | grep -Eq '^[[:space:]]*-[[:space:]]*["'"'"']?(secrets|configmaps|replications(/.*)?|clusterconnections(/.*)?|pods|namespaces|\*)["'"'"']?[[:space:]]*$$'; then \
+			echo "ERROR: Forbidden RBAC resource found in kubocd-ctrl (args: $$extra)" >&2; \
+			exit 1; \
+		fi; \
+		if printf '%s\n' "$$rendered" | grep -q 'replications='; then \
+			echo "ERROR: Removed replications feature gate emitted in kubocd-ctrl args (args: $$extra)" >&2; \
+			exit 1; \
+		fi; \
+		if printf '%s\n' "$$rendered" | grep -q 'connections=<nil>'; then \
+			echo "ERROR: Null connections feature gate rendered as <nil> (args: $$extra)" >&2; \
+			exit 1; \
+		fi; \
+	done; \
+	if rep_err="$$(helm template test "$$tmpdir/kubocd-ctrl" --set controller.featureGates.replications=true 2>&1)"; then \
+		echo "ERROR: controller.featureGates.replications=true must fail chart rendering" >&2; \
+		exit 1; \
+	elif ! printf '%s\n' "$$rep_err" | grep -q 'controller.featureGates.replications was removed'; then \
+		echo "ERROR: controller.featureGates.replications=true failed with unexpected error: $$rep_err" >&2; \
+		exit 1; \
+	fi; \
+	ctx_rendered="$$(helm template test "$$tmpdir/kubocd-ctrl" --set 'contexts[0].name=shared' --set 'contexts[0].namespace=contexts' --set 'contexts[0].allowedNamespaces[0]=team-a' --set 'contexts[0].context.env=dev')"; \
+	if ! printf '%s\n' "$$ctx_rendered" | grep -Eq '^[[:space:]]*allowedNamespaces:[[:space:]]*$$'; then \
+		echo "ERROR: kubocd-ctrl contexts.yaml must render allowedNamespaces" >&2; \
+		exit 1; \
+	fi; \
+	wh_rendered="$$(helm template test "$$tmpdir/kubocd-wh" --set webhook.certificateName=custom-cert --set webhook.secretName=custom-secret)"; \
+	if ! printf '%s\n' "$$wh_rendered" | grep -q 'cert-manager.io/inject-ca-from: default/custom-cert'; then \
+		echo "ERROR: kubocd-wh inject-ca-from annotation must reference certificateName" >&2; \
+		exit 1; \
+	fi; \
+	echo "verify-charts passed: helm lint, helm template, and RBAC checks succeeded."
+
 ##@ Dependencies
 
 ## Location to install dependencies to

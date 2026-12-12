@@ -26,6 +26,7 @@ import (
 	"github.com/go-logr/logr"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/client-go/tools/record"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -83,7 +84,7 @@ func (r *ClaimReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl
 			r.Event(claim, "Warning", "Unbound", reason)
 		}
 	}
-	if err := r.Status().Patch(ctx, claim, client.MergeFrom(previous)); err != nil {
+	if err := r.Status().Patch(ctx, claim, mergeFromWithUIDAndResourceVersion(previous)); err != nil {
 		return ctrl.Result{}, fmt.Errorf("could not update the Claim status: %s", apiError(err))
 	}
 	return ctrl.Result{}, nil
@@ -93,6 +94,9 @@ func (r *ClaimReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl
 // name the connection and the requirement, never a value of the connection.
 func (r *ClaimReconciler) bindingError(ctx context.Context, claim *kv1alpha1.Claim) (string, error) {
 	name := claim.Spec.Target.Connection
+	if len(validation.IsDNS1123Subdomain(name)) > 0 {
+		return "target connection name is invalid", nil
+	}
 	connection := &kv1alpha1.Connection{}
 	if err := r.Get(ctx, types.NamespacedName{Namespace: claim.Namespace, Name: name}, connection); err != nil {
 		if apierrors.IsNotFound(err) {
@@ -103,7 +107,7 @@ func (r *ClaimReconciler) bindingError(ctx context.Context, claim *kv1alpha1.Cla
 	if connection.Spec.Contract != claim.Spec.Contract {
 		return fmt.Sprintf("connection '%s' follows the contract '%s', not '%s'", name, connection.Spec.Contract, claim.Spec.Contract), nil
 	}
-	if connection.Status.Phase != kv1alpha1.ConnectionPhaseReady {
+	if !connection.IsReady() {
 		return fmt.Sprintf("connection '%s' is not ready", name), nil
 	}
 	contract, err := findContract(ctx, r, connection)

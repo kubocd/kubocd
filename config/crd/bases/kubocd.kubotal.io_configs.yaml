@@ -324,6 +324,18 @@ spec:
               specPatch:
                 description: Allow to patch the HelmRelease.spec for all modules
                 x-kubernetes-preserve-unknown-fields: true
+              trustedRoleNamespaces:
+                description: |-
+                  Namespaces whose READY Releases may fulfill role dependencies for Releases in other namespaces.
+                  Empty by default so Release roles are scoped to their own namespace unless explicitly trusted by platform admins.
+                items:
+                  maxLength: 63
+                  minLength: 1
+                  pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
+                  type: string
+                maxItems: 256
+                type: array
+                x-kubernetes-list-type: set
             type: object
           status:
             description: ConfigStatus defines the observed state of Config.

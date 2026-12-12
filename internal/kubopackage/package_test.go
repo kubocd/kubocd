@@ -34,12 +34,12 @@ func groomManifest(t *testing.T, manifest string) error {
 	return pck.Groom(nil, tmpl.PackageFunctions(false))
 }
 
-func TestConditionsParseErrorNamesTheField(t *testing.T) {
+func TestOutputsParseErrorNamesTheField(t *testing.T) {
 	err := groomManifest(t, `
 apiVersion: v1alpha1
 name: demo
 tag: 0.1.0
-conditions: "{{ if }}"
+outputs: "{{ if }}"
 modules:
   - name: main
     source:
@@ -48,8 +48,8 @@ modules:
         chart: demo
         version: 1.0.0
 `)
-	if err == nil || !strings.Contains(err.Error(), "'conditions'") {
-		t.Fatalf("expected an error naming 'conditions', got %v", err)
+	if err == nil || !strings.Contains(err.Error(), "'outputs'") {
+		t.Fatalf("expected an error naming 'outputs', got %v", err)
 	}
 }
 

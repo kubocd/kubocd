@@ -119,9 +119,12 @@ func (r *ContextReconciler) reconcile2(ctx context.Context, req ctrl.Request, lo
 			if err != nil {
 				if errors.IsNotFound(err) {
 					// Not retried: the watch of the parents reconciles the child when the parent comes
-					return r.reportError(op, NewReconcileError(fmt.Errorf("parent '%s' not found", parent.String()), true, "MissingParent"))
+					return r.reportError(op, NewReconcileError(fmt.Errorf("parent '%s' not found or not accessible", parent.String()), true, "MissingParent"))
 				}
 				return r.reportError(op, NewReconcileError(fmt.Errorf("could not get parent '%s': %w", parent.String(), err), false, "GetParent"))
+			}
+			if !parentContext.AllowsNamespace(kcontext.Namespace) {
+				return r.reportError(op, NewReconcileError(fmt.Errorf("parent '%s' not found or not accessible", parent.String()), true, "MissingParent"))
 			}
 			if parentContext.Status.Phase != kv1alpha1.ContextPhaseReady {
 				return r.reportError(op, NewReconcileError(fmt.Errorf("parent '%s' is in error", parent.String()), false, "ParentError"))
@@ -156,38 +159,45 @@ func (r *ContextReconciler) reconcile2(ctx context.Context, req ctrl.Request, lo
 
 // parentCycle follows the parents of the Context, then theirs, and returns the
 // path that leads back to the Context, such as apps:a -> apps:b -> apps:a, or
-// "" when none does. A parent that cannot be read ends its branch: the loop on
-// the parents of the Context, or the Context whose parent it is, reports it.
+// "" when none does. A parent that cannot be read or is not accessible to its
+// child namespace ends its branch: the loop on the parents of the Context, or
+// the Context whose parent it is, reports it.
 func parentCycle(ctx context.Context, reader client.Reader, kcontext *kv1alpha1.Context) string {
 	self := kv1alpha1.NamespacedName{Namespace: kcontext.Namespace, Name: kcontext.Name}
 	explored := make(map[kv1alpha1.NamespacedName]bool)
-	var walk func(path []kv1alpha1.NamespacedName, parents []kv1alpha1.NamespacedName) []kv1alpha1.NamespacedName
-	walk = func(path []kv1alpha1.NamespacedName, parents []kv1alpha1.NamespacedName) []kv1alpha1.NamespacedName {
+	var walk func(path []kv1alpha1.NamespacedName, childNamespace string, parents []kv1alpha1.NamespacedName) []kv1alpha1.NamespacedName
+	walk = func(path []kv1alpha1.NamespacedName, childNamespace string, parents []kv1alpha1.NamespacedName) []kv1alpha1.NamespacedName {
 		for _, parent := range parents {
 			if parent == self {
-				return append(slices.Clip(path), parent)
+				if kcontext.AllowsNamespace(childNamespace) {
+					return append(slices.Clip(path), parent)
+				}
+				continue
 			}
 			if explored[parent] {
 				continue
 			}
-			explored[parent] = true
 			parentContext := &kv1alpha1.Context{}
 			if err := reader.Get(ctx, parent.ToObjectKey(), parentContext); err != nil {
 				continue
 			}
+			if !parentContext.AllowsNamespace(childNamespace) {
+				continue
+			}
+			explored[parent] = true
 			grandParents := slices.Clone(parentContext.Spec.Parents)
 			for i := range grandParents {
 				if grandParents[i].Namespace == "" {
 					grandParents[i].Namespace = parentContext.Namespace
 				}
 			}
-			if cycle := walk(append(slices.Clip(path), parent), grandParents); cycle != nil {
+			if cycle := walk(append(slices.Clip(path), parent), parentContext.Namespace, grandParents); cycle != nil {
 				return cycle
 			}
 		}
 		return nil
 	}
-	cycle := walk([]kv1alpha1.NamespacedName{self}, kcontext.Spec.Parents)
+	cycle := walk([]kv1alpha1.NamespacedName{self}, kcontext.Namespace, kcontext.Spec.Parents)
 	names := make([]string, len(cycle))
 	for i := range cycle {
 		names[i] = cycle[i].String()
@@ -196,6 +206,9 @@ func parentCycle(ctx context.Context, reader client.Reader, kcontext *kv1alpha1.
 }
 
 func groomContext(kcontext *kv1alpha1.Context, logger logr.Logger) ReconcileError {
+	if err := kv1alpha1.ValidateAllowedNamespaces(kcontext.Spec.AllowedNamespaces); err != nil {
+		return NewReconcileError(err, true, "InvalidAllowedNamespaces")
+	}
 	for i := range kcontext.Spec.Parents {
 		child := &kcontext.Spec.Parents[i]
 		if child.Namespace == "" {
@@ -216,9 +229,14 @@ func groomContext(kcontext *kv1alpha1.Context, logger logr.Logger) ReconcileErro
 }
 
 // If error is 'fatal', this means it is due to something which can't be fixed with retry (i.e: invalid image).
-// In such case, set status.phase = ERROR, log and don't retry
+// In such case, set status.phase = ERROR, clear any stale merged status.context, log and don't retry.
 func (r *ContextReconciler) reportError(op *contextOperation, rErr ReconcileError) (ctrl.Result, error) {
-	err2 := r.updatePhase(op, kv1alpha1.ContextPhaseError, false)
+	force := false
+	if op.kcontext.Status.Context != nil {
+		op.kcontext.Status.Context = nil
+		force = true
+	}
+	err2 := r.updatePhase(op, kv1alpha1.ContextPhaseError, force)
 	if err2 != nil {
 		return ctrl.Result{}, rErr // Will retry
 	}

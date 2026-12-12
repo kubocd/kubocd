@@ -20,7 +20,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
-	"encoding/json"
 	"fmt"
 	"io"
 	kapi "kubocd/api/v1alpha1"
@@ -45,9 +44,7 @@ import (
 	sourcev1 "github.com/fluxcd/source-controller/api/v1"
 	"github.com/go-logr/logr"
 	"github.com/spf13/cobra"
-	v1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
@@ -59,8 +56,6 @@ var renderParams struct {
 	namespace       string
 	debug           bool
 	trace           bool
-	conditionLimits controller.ConditionLimits
-	skipConditions  bool
 	allowDNSLookups bool
 
 	ociRepositoryOptions controller.OCIRepositoryOptions
@@ -69,7 +64,6 @@ var renderParams struct {
 var renderLog logr.Logger
 
 func init() {
-	registerConditionFlags(renderCmd, &renderParams.conditionLimits)
 	renderCmd.PersistentFlags().BoolVar(&renderParams.sourceOptions.AllowInsecureCredentials,
 		"allowInsecureCredentials", false, oci.CredentialHelp)
 	renderParams.sourceOptions.ArchiveLimits = registerArchiveFlags(renderCmd)
@@ -93,8 +87,6 @@ func init() {
 	renderCmd.PersistentFlags().StringVarP(&renderParams.namespace, "namespace", "n", "default", "Value to set if release.metadata.namespace is empty")
 	renderCmd.PersistentFlags().BoolVar(&renderParams.debug, "debug", false, "Enable debug logging")
 	renderCmd.PersistentFlags().BoolVar(&renderParams.trace, "trace", false, "Enable trace logging")
-	renderCmd.PersistentFlags().BoolVarP(&renderParams.skipConditions, "skipConditions", "s", false,
-		"Skip condition evaluation; core Secret/ConfigMap and Release target namespace restrictions still apply")
 	renderCmd.PersistentFlags().BoolVar(&renderParams.allowDNSLookups, "allowDNSLookups", false,
 		"Let the package templates resolve host names with resolveDNS, as the controller option of the same name")
 }
@@ -116,10 +108,6 @@ var renderCmd = &cobra.Command{
 	Preview a Release using an alternate package manifest.
 	$ kubocd render releases/podinfo1.yaml packages/podinfo-p01.yaml`,
 	PersistentPreRun: func(cmd *cobra.Command, args []string) {
-		if err := renderParams.conditionLimits.Validate(); err != nil {
-			_, _ = fmt.Fprintln(os.Stderr, err)
-			os.Exit(2)
-		}
 		// ------------------------------------------- Setup working folder
 		if renderParams.workDir == "" {
 			dir, err := os.UserHomeDir()
@@ -328,7 +316,7 @@ var renderCmd = &cobra.Command{
 				Client: k8sClient,
 			}
 
-			buildInputModelResult, err := controller.BuildInputModel(context.Background(), helper, inputs)
+			buildInputModelResult, err := controller.BuildInputModel(context.Background(), helper, release.Namespace, inputs)
 			if err != nil {
 				return err
 			}
@@ -349,6 +337,9 @@ var renderCmd = &cobra.Command{
 			rendered, err := pkgContainer.Package.Render(model, release)
 			if err != nil {
 				return fmt.Errorf("could not render package: %w", err)
+			}
+			if err := controller.ValidateOutputAllowedNamespacesAgainstOutputs(release, rendered.Outputs); err != nil {
+				return err
 			}
 			rendered.Inputs = inputsRendered // Just for the dump.
 			cmn.Dump(output, "rendered.yaml", rendered)
@@ -381,21 +372,6 @@ var renderCmd = &cobra.Command{
 			controller.PopulateHelmRepository(helmRepository, release, repoUrl)
 			cmn.Dump(output, "helmRepository.yaml", helmRepository)
 
-			// -------------------------------------------------------------------- Check conditions
-			if !renderParams.skipConditions {
-				for idx, condition := range rendered.Conditions {
-					fmt.Printf("Check condition %d\n", idx)
-					ok, message, reconcileError := controller.CheckConditionWithLimits(context.Background(), k8sClient, condition,
-						renderParams.conditionLimits)
-					if reconcileError != nil {
-						return fmt.Errorf("condition#%d: error: %w", idx, reconcileError)
-					}
-					if !ok {
-						return fmt.Errorf("condition#%d: : %s", idx, message)
-					}
-				}
-			}
-
 			// ---------------------------------------------------------------------- Generate stuff by module
 			err = previewModulesAt(target, chartsDir, release, pkgContainer, rendered, helmRepositoryName, configStore, runHelm,
 				os.Stderr)
@@ -404,57 +380,25 @@ var renderCmd = &cobra.Command{
 			}
 			// --------------------------------------------------------------------- Generate output connections
 			for idx, outputRendered := range rendered.Outputs {
-				if outputRendered.Kind == kapi.KindClusterConnection {
-					connection := &kapi.ClusterConnection{
-						TypeMeta: metav1.TypeMeta{
-							APIVersion: kapi.GroupVersion.String(),
-							Kind:       string(kapi.KindClusterConnection),
-						},
-						ObjectMeta: metav1.ObjectMeta{
-							Name: controller.BuildClusterConnectionName(release.Name, release.Namespace, outputRendered.Name),
-						},
-					}
-					valuesTxt, err := json.Marshal(outputRendered.Values)
-					if err != nil {
-						return fmt.Errorf("output[%d]: could not encode the values: %w", idx, err)
-					}
-					connection.Spec.Values = &v1.JSON{Raw: valuesTxt}
-					connection.Spec.Contract = outputRendered.Contract
-					connection.Spec.Description = outputRendered.Description
-					connection.Spec.Priority = outputRendered.Priority
-					connection.Spec.OutputName = outputRendered.Name
-					connection.Spec.ParentRelease = &kapi.ParentReleaseRef{
-						Name:      release.Name,
+				allowedNamespaces, err := kapi.NormalizeAllowedNamespaces(release.Spec.OutputAllowedNamespaces[outputRendered.Name])
+				if err != nil {
+					return fmt.Errorf("output[%d]: %w", idx, err)
+				}
+				connection := &kapi.Connection{
+					TypeMeta: metav1.TypeMeta{
+						APIVersion: kapi.GroupVersion.String(),
+						Kind:       string(kapi.KindConnection),
+					},
+					ObjectMeta: metav1.ObjectMeta{
 						Namespace: release.Namespace,
-					}
-
-					if err := cmn.DumpAppend(target, "outputClusterConnections.yaml", connection); err != nil {
-						return fmt.Errorf("output[%d]: could not append connection: %w", idx, err)
-					}
-				} else {
-					connection := &kapi.Connection{
-						TypeMeta: metav1.TypeMeta{
-							APIVersion: kapi.GroupVersion.String(),
-							Kind:       string(kapi.KindConnection),
-						},
-						ObjectMeta: metav1.ObjectMeta{
-							Namespace: release.Namespace,
-							Name:      controller.BuildConnectionName(release.Name, outputRendered.Name),
-						},
-					}
-					valuesTxt, err := json.Marshal(outputRendered.Values)
-					if err != nil {
-						return fmt.Errorf("output[%d]: could not encode the values: %w", idx, err)
-					}
-					connection.Spec.Values = &v1.JSON{Raw: valuesTxt}
-					connection.Spec.Contract = outputRendered.Contract
-					connection.Spec.Description = outputRendered.Description
-					connection.Spec.Priority = outputRendered.Priority
-					connection.Spec.OutputName = outputRendered.Name
-
-					if err := cmn.DumpAppend(target, "outputConnections.yaml", connection); err != nil {
-						return fmt.Errorf("output[%d]: could not append connection: %w", idx, err)
-					}
+						Name:      controller.BuildConnectionName(release.Name, outputRendered.Name),
+					},
+				}
+				if err := controller.PopulateConnection(connection, outputRendered, allowedNamespaces); err != nil {
+					return fmt.Errorf("output[%d]: %w", idx, err)
+				}
+				if err := cmn.DumpAppend(target, "outputConnections.yaml", connection); err != nil {
+					return fmt.Errorf("output[%d]: could not append connection: %w", idx, err)
 				}
 			}
 
@@ -675,53 +619,20 @@ func (h *buildInputModelHelper) FindConnectionsFromContract(ctx context.Context,
 	return result, nil
 }
 
-func (h *buildInputModelHelper) FindClusterConnectionsFromContract(ctx context.Context, contract string) ([]kapi.ClusterConnection, controller.ReconcileError) {
-	// No field indexer is configured for the render command, so we list all clusterConnections
-	// filter on the contract
-	clusterConnections := kapi.ClusterConnectionList{}
-	err := h.List(ctx, &clusterConnections, &client.ListOptions{})
-	if err != nil {
-		return nil, controller.NewReconcileError(fmt.Errorf("FindClusterConnectionsFromContract(): unable to list clusterConnections: %w", err), false, "")
-	}
-	result := make([]kapi.ClusterConnection, 0, len(clusterConnections.Items))
-	for _, connection := range clusterConnections.Items {
-		if connection.Spec.Contract == contract {
-			result = append(result, connection)
-		}
-	}
-	return result, nil
-}
-
-func (h *buildInputModelHelper) FindOutputConnectionsFromRelease(ctx context.Context, release types.NamespacedName) ([]kapi.Connection, controller.ReconcileError) {
+func (h *buildInputModelHelper) FindOutputConnectionsFromRelease(
+	ctx context.Context, release *kapi.Release,
+) ([]kapi.Connection, controller.ReconcileError) {
 	// No field indexer is configured for the render command, so we list all connections
-	// in the release namespace and filter on the controller owner reference name.
+	// in the release namespace and filter by controller owner reference.
 	connections := kapi.ConnectionList{}
 	err := h.List(ctx, &connections, &client.ListOptions{Namespace: release.Namespace})
 	if err != nil {
 		return nil, controller.NewReconcileError(fmt.Errorf("FindOutputConnectionFromRelease(): unable to list connections: %w", err), false, "")
 	}
 	result := make([]kapi.Connection, 0, len(connections.Items))
-	for _, connection := range connections.Items {
-		owner := metav1.GetControllerOf(&connection)
-		if owner != nil && owner.Name == release.Name {
-			result = append(result, connection)
-		}
-	}
-	return result, nil
-}
-
-func (h *buildInputModelHelper) FindOutputClusterConnectionsFromRelease(ctx context.Context, release types.NamespacedName) ([]kapi.ClusterConnection, controller.ReconcileError) {
-	// No field indexer is configured for the render command, so we list all clusterConnections
-	// in the release namespace and filter on the controller owner reference name.
-	clusterConnections := kapi.ClusterConnectionList{}
-	err := h.List(ctx, &clusterConnections, &client.ListOptions{})
-	if err != nil {
-		return nil, controller.NewReconcileError(fmt.Errorf("FindOutputClusterConnectionsFromRelease(): unable to list clusterConnections: %w", err), false, "")
-	}
-	result := make([]kapi.ClusterConnection, 0, len(clusterConnections.Items))
-	for _, connection := range clusterConnections.Items {
-		if connection.Spec.ParentRelease != nil && connection.Spec.ParentRelease.Name == release.Name && connection.Spec.ParentRelease.Namespace == release.Namespace {
-			result = append(result, connection)
+	for i := range connections.Items {
+		if metav1.IsControlledBy(&connections.Items[i], release) {
+			result = append(result, connections.Items[i])
 		}
 	}
 	return result, nil

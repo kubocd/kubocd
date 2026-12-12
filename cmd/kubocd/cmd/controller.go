@@ -40,18 +40,14 @@ import (
 
 	"github.com/go-logr/logr"
 	"github.com/spf13/cobra"
-	corev1 "k8s.io/api/core/v1"
-	"k8s.io/client-go/util/workqueue"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/certwatcher"
 	"sigs.k8s.io/controller-runtime/pkg/client"
-	ctrlcontroller "sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/healthz"
 	"sigs.k8s.io/controller-runtime/pkg/metrics/filters"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
-	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 )
 
 var controllerRootLog logr.Logger
@@ -78,7 +74,6 @@ var controllerParams struct {
 
 	allowDNSLookups bool
 
-	conditionLimits       controller.ConditionLimits
 	packageLimits         controller.PackageLimits
 	maxCachedPackages     int
 	maxCachedPackagesSize int64
@@ -106,7 +101,6 @@ func newReleaseReconciler(mgr ctrl.Manager, packageFetcher *controller.PackageFe
 		ConfigStore:          theConfigStore,
 		RoleStore:            roleStore,
 		AllowDNSLookups:      controllerParams.allowDNSLookups,
-		ConditionLimits:      &controllerParams.conditionLimits,
 		ConnectionsGate:      controllerParams.gates[featureGateConnections],
 		OCIRepositoryOptions: controllerParams.ociRepositoryOptions,
 	}
@@ -116,9 +110,8 @@ func newReleaseReconciler(mgr ctrl.Manager, packageFetcher *controller.PackageFe
 // removed, in any future release without prior notice and without a migration path.
 
 const featureGateConnections = "connections"
-const featureGateReplications = "replications"
 
-var knownFeatureGates = []string{featureGateConnections, featureGateReplications}
+var knownFeatureGates = []string{featureGateConnections}
 
 // parseFeatureGates convert the '--featureGates' entries ('<name>=<bool>') in a map, with all known gates defined.
 func parseFeatureGates(entries []string) (map[string]bool, error) {
@@ -144,7 +137,6 @@ func parseFeatureGates(entries []string) (map[string]bool, error) {
 }
 
 func init() {
-	registerConditionFlags(controllerCmd, &controllerParams.conditionLimits)
 	controllerCmd.PersistentFlags().BoolVar(&controllerParams.ociRepositoryOptions.AllowRedirectVerifyDrop,
 		"allowRedirectVerifyDrop", false,
 		"Allow a matching packageRedirect without verify to remove Release signature verification.")
@@ -210,10 +202,6 @@ var controllerCmd = &cobra.Command{
 	Short: "Run controller",
 	Args:  cobra.NoArgs,
 	PersistentPreRun: func(cmd *cobra.Command, args []string) {
-		if err := controllerParams.conditionLimits.Validate(); err != nil {
-			_, _ = fmt.Fprintln(os.Stderr, err)
-			os.Exit(2)
-		}
 		var err error
 		controllerRootLog, err = misc.HandleLog(&controllerParams.logConfig)
 		if err != nil {
@@ -354,52 +342,6 @@ var controllerCmd = &cobra.Command{
 		}
 		roleStore := rolestore.New(theConfigStore, controllerRootLog.WithName("roleStore"))
 
-		// --------------------------------------------------------------- EXPERIMENTAL 'replications' feature gate
-		// Nothing outside of the Replication controller uses its index or its map functions, so the whole subsystem
-		// is gated. When off, the cluster wide Secret/ConfigMap watches are not set up either.
-
-		if controllerParams.gates[featureGateReplications] {
-			controllerRootLog.Info("EXPERIMENTAL feature gate is activated", "gate", featureGateReplications)
-
-			// ----------------------------------------------------------------------------- Replication controller setup
-
-			// Create an index to retrieve a Replication from a Secret/ConfigMap in an efficient way.
-			// A Replication is indexed on both its source and its destination, as a modification of any of
-			// them must be reverted/propagated.
-			err = mgr.GetFieldIndexer().IndexField(context.Background(), &kubocdv1alpha1.Replication{}, controller.ResourceIndexOnReplication, func(rawObj client.Object) []string {
-				return controller.ReplicationResourceKeys(rawObj.(*kubocdv1alpha1.Replication))
-			})
-			if err != nil {
-				setupLog.Error(err, "Unable to index Replication by resource")
-				os.Exit(1)
-			}
-
-			replicationReconciler := &controller.ReplicationReconciler{
-				Client:        mgr.GetClient(),
-				EventRecorder: mgr.GetEventRecorderFor("replication"),
-				Logger:        controllerRootLog.WithName("replicationReconciler"),
-			}
-
-			err = ctrl.NewControllerManagedBy(mgr).
-				For(&kubocdv1alpha1.Replication{}).
-				Named("kubocd-replication-controller").
-				// Same as the controller-runtime default, but with the delay capped to our reconcile period,
-				// instead of the default 1000s. This way, a Replication waiting for an external condition
-				// (typically its destination namespace to be created) is retried at least every period.
-				WithOptions(ctrlcontroller.Options{
-					RateLimiter: workqueue.NewTypedItemExponentialFailureRateLimiter[reconcile.Request](time.Millisecond*5, controller.ReplicationReconcilePeriod),
-				}).
-				Watches(&corev1.Secret{}, handler.EnqueueRequestsFromMapFunc(
-					findReplicationFromResource(mgr.GetClient(), controllerRootLog, controller.KindSecret))).
-				Watches(&corev1.ConfigMap{}, handler.EnqueueRequestsFromMapFunc(
-					findReplicationFromResource(mgr.GetClient(), controllerRootLog, controller.KindConfigMap))).
-				Complete(replicationReconciler)
-			if err != nil {
-				setupLog.Error(err, "unable to create controller", "controller", "replication")
-				os.Exit(1)
-			}
-		}
-
 		// ------------------------------------------------------------------------------- Connection subsystem indexes
 		// These indexes are also used by the Release controller, to lookup its input connections. So, they are
 		// registered even when the 'connections' feature gate is off, for the lookup to return an empty list
@@ -416,19 +358,8 @@ var controllerCmd = &cobra.Command{
 			os.Exit(1)
 		}
 
-		// Create an index to retrieve a ClusterConnection from a Contract in an efficient way
-		// index connection by contract
-		err = mgr.GetFieldIndexer().IndexField(context.Background(), &kubocdv1alpha1.ClusterConnection{}, controller.ContractIndexOnClusterConnection, func(rawObj client.Object) []string {
-			clusterConnection := rawObj.(*kubocdv1alpha1.ClusterConnection)
-			return []string{clusterConnection.Spec.Contract}
-		})
-		if err != nil {
-			setupLog.Error(err, "Unable to index clusterConnection by Contract")
-			os.Exit(1)
-		}
-
 		// ---------------------------------------------------------------- EXPERIMENTAL 'connections' feature gate
-		// The Contract/Connection reconcilers are only started when the gate is on. Without them, no (Cluster)Connection
+		// The Contract/Connection reconcilers are only started when the gate is on. Without them, no Connection
 		// is ever validated, so none reaches the READY state and no Release consumes one.
 
 		if controllerParams.gates[featureGateConnections] {
@@ -489,25 +420,6 @@ var controllerCmd = &cobra.Command{
 				os.Exit(1)
 			}
 
-			// --------------------------------------------------------------------- ClusterConnection controller setup
-
-			clusterConnectionReconciler := &controller.ClusterConnectionReconciler{
-				Client:        mgr.GetClient(),
-				EventRecorder: mgr.GetEventRecorderFor("clusterConnection"),
-				Logger:        controllerRootLog.WithName("clusterConnectionReconciler"),
-			}
-
-			err = ctrl.NewControllerManagedBy(mgr).
-				For(&kubocdv1alpha1.ClusterConnection{}).
-				Named("kubocd-cluster-connection-controller").
-				Watches(&kubocdv1alpha1.ClusterContract{}, handler.EnqueueRequestsFromMapFunc(
-					findClusterConnectionFromClusterContract(mgr.GetClient(), controllerRootLog))).
-				Complete(clusterConnectionReconciler)
-			if err != nil {
-				setupLog.Error(err, "unable to create controller", "controller", "clusterConnection")
-				os.Exit(1)
-			}
-
 			// --------------------------------------------------------------------------------- Claim controller setup
 
 			if err := indexClaims(mgr.GetFieldIndexer()); err != nil {
@@ -518,9 +430,8 @@ var controllerCmd = &cobra.Command{
 			claimReconciler := &controller.ClaimReconciler{
 				Client: mgr.GetClient(),
 				//nolint:staticcheck // ClaimReconciler uses record.EventRecorder for core/v1 events.
-				EventRecorder:   mgr.GetEventRecorderFor("claim"),
-				Logger:          controllerRootLog.WithName("claimReconciler"),
-				ConditionLimits: &controllerParams.conditionLimits,
+				EventRecorder: mgr.GetEventRecorderFor("claim"),
+				Logger:        controllerRootLog.WithName("claimReconciler"),
 			}
 
 			err = ctrl.NewControllerManagedBy(mgr).
@@ -624,20 +535,6 @@ var controllerCmd = &cobra.Command{
 		})
 		if err != nil {
 			setupLog.Error(err, "Unable to index Connection by Release")
-			os.Exit(1)
-		}
-
-		// ---------------------------------------------------------------------------- Misc index creation
-		// Create an index to retrieve ClusterConnections from a release in an efficient way
-		// index clusterConnection by owner release (output connection)
-		//
-		// Used by func (r *ReleaseReconciler) FindOutputClusterConnectionFromRelease(ctx context.Context, release client.Object) []string
-		//
-		err = mgr.GetFieldIndexer().IndexField(context.Background(), &kubocdv1alpha1.ClusterConnection{}, controller.ReleaseIndexOnOutputClusterConnection, func(rawObj client.Object) []string {
-			return controller.OutputClusterConnectionReleaseKeys(rawObj.(*kubocdv1alpha1.ClusterConnection))
-		})
-		if err != nil {
-			setupLog.Error(err, "Unable to index ClusterConnection by Release")
 			os.Exit(1)
 		}
 

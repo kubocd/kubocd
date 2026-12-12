@@ -12,6 +12,10 @@ spec:
   {{- with .protected }}
   protected: {{ . }}
   {{- end }}
+  {{- with .allowedNamespaces }}
+  allowedNamespaces:
+{{- toYaml . | nindent 4 }}
+  {{- end }}
   {{- with .parents }}
   parents:
 {{- toYaml . | nindent 4 }}

@@ -55,8 +55,6 @@ func releaseController(mgr ctrl.Manager, reconciler reconcile.Reconciler, config
 		Owns(&fluxv2.HelmRelease{}).
 		Owns(&kubocdv1alpha1.Connection{}).
 		Owns(&kubocdv1alpha1.Claim{}).
-		Watches(&kubocdv1alpha1.ClusterConnection{}, handler.EnqueueRequestsFromMapFunc(
-			findReleaseFromOutputClusterConnection(mgr.GetClient(), logger))).
 		Watches(&kubocdv1alpha1.Context{}, handler.EnqueueRequestsFromMapFunc(
 			findReleaseFromContext(mgr.GetClient(), configStore, logger))).
 		Watches(&kubocdv1alpha1.Config{}, handler.EnqueueRequestsFromMapFunc(
@@ -65,19 +63,15 @@ func releaseController(mgr ctrl.Manager, reconciler reconcile.Reconciler, config
 			findReleaseFromConfig(mgr.GetClient(), logger)))).
 		Watches(&kubocdv1alpha1.Connection{}, handler.EnqueueRequestsFromMapFunc(
 			findReleaseFromWatchedInputConnection(mgr.GetClient(), logger))).
-		Watches(&kubocdv1alpha1.ClusterConnection{}, handler.EnqueueRequestsFromMapFunc(
-			findReleaseFromWatchedInputClusterConnection(mgr.GetClient(), logger))).
 		Complete(reconciler)
 }
 
 // The indexes of the cache, on Releases and Contexts, that the map functions
 // below read.
 const (
-	outputClusterConnectionIndexOnRelease       = "outputClusterConnectionIndexOnRelease"
-	watchedInputConnectionIndexOnRelease        = "watchedInputConnectionIndexOnRelease"
-	watchedInputClusterConnectionIndexOnRelease = "watchedInputClusterConnectionIndexOnRelease"
-	contextIndexOnRelease                       = "contextIndexOnRelease"
-	parentIndexOnChild                          = "parentIndexOnChild"
+	watchedInputConnectionIndexOnRelease = "watchedInputConnectionIndexOnRelease"
+	contextIndexOnRelease                = "contextIndexOnRelease"
+	parentIndexOnChild                   = "parentIndexOnChild"
 )
 
 // indexReleases creates the indexes of the Releases that the map functions
@@ -89,35 +83,13 @@ func indexReleases(indexer client.FieldIndexer) error {
 		name    string
 		extract client.IndexerFunc
 	}{
-		// Releases by output ClusterConnections
-		{outputClusterConnectionIndexOnRelease, func(rawObj client.Object) []string {
-			release := rawObj.(*kubocdv1alpha1.Release)
-			clusterConnections := make([]string, 0, len(release.Status.OutputConnectionByName))
-			for _, clusterConnection := range release.Status.OutputConnectionByName {
-				if clusterConnection.Kind == kubocdv1alpha1.KindClusterConnection {
-					clusterConnections = append(clusterConnections, clusterConnection.Name)
-				}
-			}
-			return clusterConnections
-		}},
 		// Releases by input Connections
 		{watchedInputConnectionIndexOnRelease, func(rawObj client.Object) []string {
 			release := rawObj.(*kubocdv1alpha1.Release)
-			connections := make([]string, len(release.Status.WatchedInputConnections))
-			for idx, connection := range release.Status.WatchedInputConnections {
+			connections := make([]string, 0, len(release.Status.WatchedInputConnections))
+			for _, connection := range release.Status.WatchedInputConnections {
 				if connection.Kind == kubocdv1alpha1.KindConnection {
-					connections[idx] = fmt.Sprintf("%s:%s", connection.Namespace, connection.Name)
-				}
-			}
-			return connections
-		}},
-		// Releases by input ClusterConnections
-		{watchedInputClusterConnectionIndexOnRelease, func(rawObj client.Object) []string {
-			release := rawObj.(*kubocdv1alpha1.Release)
-			connections := make([]string, len(release.Status.WatchedInputConnections))
-			for idx, connection := range release.Status.WatchedInputConnections {
-				if connection.Kind == kubocdv1alpha1.KindClusterConnection {
-					connections[idx] = connection.Name
+					connections = append(connections, fmt.Sprintf("%s:%s", connection.Namespace, connection.Name))
 				}
 			}
 			return connections
@@ -176,24 +148,16 @@ func selecting(index string, value string) client.ListOption {
 	return &client.ListOptions{FieldSelector: fields.OneTermEqualSelector(index, value)}
 }
 
-// findReplicationFromResource maps a Secret or a ConfigMap, of the kind given,
-// to the Replications whose source or destination it is. The event does not
-// carry the kind, so each watched kind gets its own map function.
-func findReplicationFromResource(reader client.Reader, logger logr.Logger, kind string) handler.MapFunc {
-	return func(ctx context.Context, resource client.Object) []reconcile.Request {
-		key := controller.ResourceKey(resource.GetNamespace(), kind, resource.GetName())
-		return requestsFromList(ctx, reader, logger.WithValues("kind", kind), &kubocdv1alpha1.ReplicationList{},
-			"findReplicationFromResource(): Unable to find replications", selecting(controller.ResourceIndexOnReplication, key))
-	}
-}
-
-// findConnectionFromContract maps a Contract or a ClusterContract to the
-// Connections that name it.
+// findConnectionFromContract maps a Contract (in its own namespace) or a
+// ClusterContract (cluster-wide) to the Connections that name it.
 func findConnectionFromContract(reader client.Reader, logger logr.Logger) handler.MapFunc {
 	return func(ctx context.Context, contract client.Object) []reconcile.Request {
+		options := []client.ListOption{selecting(controller.ContractIndexOnConnection, contract.GetName())}
+		if ns := contract.GetNamespace(); ns != "" {
+			options = append(options, client.InNamespace(ns))
+		}
 		return requestsFromList(ctx, reader, logger, &kubocdv1alpha1.ConnectionList{},
-			"findConnectionFromContract(): Unable to find contract bindings",
-			selecting(controller.ContractIndexOnConnection, contract.GetName()))
+			"findConnectionFromContract(): Unable to find contract bindings", options...)
 	}
 }
 
@@ -237,34 +201,16 @@ func findClaimFromConnection(reader client.Reader, logger logr.Logger) handler.M
 	}
 }
 
-// findClaimFromContract maps a Contract or a ClusterContract to the Claims
-// that name it and a connection.
+// findClaimFromContract maps a Contract (in its own namespace) or a
+// ClusterContract (cluster-wide) to the Claims that name it and a connection.
 func findClaimFromContract(reader client.Reader, logger logr.Logger) handler.MapFunc {
 	return func(ctx context.Context, contract client.Object) []reconcile.Request {
+		options := []client.ListOption{selecting(controller.ClaimIndexOnContract, contract.GetName())}
+		if ns := contract.GetNamespace(); ns != "" {
+			options = append(options, client.InNamespace(ns))
+		}
 		return requestsFromList(ctx, reader, logger, &kubocdv1alpha1.ClaimList{},
-			"findClaimFromContract(): Unable to find claim bindings",
-			selecting(controller.ClaimIndexOnContract, contract.GetName()))
-	}
-}
-
-// findClusterConnectionFromClusterContract maps a ClusterContract to the
-// ClusterConnections that name it.
-func findClusterConnectionFromClusterContract(reader client.Reader, logger logr.Logger) handler.MapFunc {
-	return func(ctx context.Context, clusterContract client.Object) []reconcile.Request {
-		return requestsFromList(ctx, reader, logger, &kubocdv1alpha1.ClusterConnectionList{},
-			"findClusterConnectionFromClusterContract(): Unable to find contract bindings",
-			selecting(controller.ContractIndexOnClusterConnection, clusterContract.GetName()))
-	}
-}
-
-// findReleaseFromOutputClusterConnection maps a ClusterConnection to the
-// Release whose output it is. It stands for an owner reference, which cannot
-// cross namespaces.
-func findReleaseFromOutputClusterConnection(reader client.Reader, logger logr.Logger) handler.MapFunc {
-	return func(ctx context.Context, clusterConnection client.Object) []reconcile.Request {
-		return requestsFromList(ctx, reader, logger, &kubocdv1alpha1.ReleaseList{},
-			"findReleaseFromOutputClusterConnection(): Unable to find ClusterConnection bindings",
-			selecting(outputClusterConnectionIndexOnRelease, clusterConnection.GetName()))
+			"findClaimFromContract(): Unable to find claim bindings", options...)
 	}
 }
 
@@ -276,16 +222,6 @@ func findReleaseFromWatchedInputConnection(reader client.Reader, logger logr.Log
 		return requestsFromList(ctx, reader, logger, &kubocdv1alpha1.ReleaseList{},
 			"findReleaseFromWatchedInputConnection(): Unable to find Connection bindings",
 			selecting(watchedInputConnectionIndexOnRelease, key))
-	}
-}
-
-// findReleaseFromWatchedInputClusterConnection maps a ClusterConnection to the
-// Releases that watch it as an input.
-func findReleaseFromWatchedInputClusterConnection(reader client.Reader, logger logr.Logger) handler.MapFunc {
-	return func(ctx context.Context, connection client.Object) []reconcile.Request {
-		return requestsFromList(ctx, reader, logger, &kubocdv1alpha1.ReleaseList{},
-			"findReleaseFromWatchedInputClusterConnection(): Unable to find ClusterConnection bindings",
-			selecting(watchedInputClusterConnectionIndexOnRelease, connection.GetName()))
 	}
 }
 

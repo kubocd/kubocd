@@ -136,12 +136,9 @@ func newReleaseTestbed(t *testing.T, manifest string, parameters string, context
 	restMapper.Add(kv1alpha1.GroupVersion.WithKind("Context"), apimeta.RESTScopeNamespace)
 	restMapper.Add(corev1.SchemeGroupVersion.WithKind("ConfigMap"), apimeta.RESTScopeNamespace)
 	k8sClient := fake.NewClientBuilder().WithScheme(scheme).WithRESTMapper(restMapper).WithObjects(append(objects, release)...).
-		WithStatusSubresource(&kv1alpha1.Release{}, &kv1alpha1.Connection{}, &kv1alpha1.ClusterConnection{}).
+		WithStatusSubresource(&kv1alpha1.Release{}, &kv1alpha1.Connection{}).
 		WithIndex(&kv1alpha1.Connection{}, ReleaseIndexOnOutputConnection, func(o client.Object) []string {
 			return OutputConnectionReleaseKeys(o.(*kv1alpha1.Connection))
-		}).
-		WithIndex(&kv1alpha1.ClusterConnection{}, ReleaseIndexOnOutputClusterConnection, func(o client.Object) []string {
-			return OutputClusterConnectionReleaseKeys(o.(*kv1alpha1.ClusterConnection))
 		}).Build()
 
 	serverRoot := t.TempDir()

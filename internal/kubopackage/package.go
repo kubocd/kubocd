@@ -18,6 +18,7 @@ package kubopackage
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	kv1alpha1 "kubocd/api/v1alpha1"
 	"kubocd/internal/configstore"
@@ -27,7 +28,13 @@ import (
 	"kubocd/internal/tmpl"
 	"maps"
 	"slices"
+	"strings"
+
+	"k8s.io/apimachinery/pkg/util/validation"
 )
+
+// ErrNamespaceBoundary identifies a package or HelmRelease spec violating namespace or chart-source boundaries.
+var ErrNamespaceBoundary = errors.New("namespace boundary violation")
 
 // KcdTemplateMap A template where expected result is a map[string]interface{}.
 // Maybe a string or a map[string]interface{}
@@ -94,8 +101,6 @@ type Package struct {
 	TemplateHeader string `json:"templateHeader,omitempty"`
 	// List of inputs referencing connections.
 	Inputs KcdTemplateObjectList `json:"inputs,omitempty"`
-	// List of conditions
-	Conditions KcdTemplateObjectList `json:"conditions,omitempty"`
 	// List of outputs, to generate connections
 	Outputs KcdTemplateObjectList `json:"outputs,omitempty"`
 	// The provisioners the package runs, published in the status of the Release
@@ -172,15 +177,18 @@ func (pck *Package) Groom(configSore configstore.ConfigStore, functions tmpl.Fun
 	moduleByName := make(map[string]*Module)
 	for idx := range pck.Modules {
 		module := pck.Modules[idx]
-		err := pck.Modules[idx].groom(pck, idx, configSore, functions)
+		if module == nil {
+			return fmt.Errorf("module[%d]: module entry cannot be null", idx)
+		}
+		err := module.groom(pck, idx, configSore, functions)
 		if err != nil {
-			return fmt.Errorf("module '%s': %w", pck.Modules[idx].Name, err)
+			return fmt.Errorf("module '%s': %w", module.Name, err)
 		}
 		_, ok := moduleByName[module.Name]
 		if ok {
 			return fmt.Errorf("duplicate module name: %s", module.Name)
 		}
-		moduleByName[module.Name] = pck.Modules[idx]
+		moduleByName[module.Name] = module
 	}
 	pck.templates = &packageTemplates{}
 	pck.templates.description, err = tmpl.New("", string(pck.Description), pck.TemplateHeader, functions)
@@ -213,11 +221,6 @@ func (pck *Package) Groom(configSore configstore.ConfigStore, functions tmpl.Fun
 		return fmt.Errorf("could not parse 'outputs' template: %w", err)
 	}
 
-	pck.templates.conditions, err = tmpl.NewFromAny("", pck.Conditions, pck.TemplateHeader, functions)
-	if err != nil {
-		return fmt.Errorf("could not parse 'conditions' template: %w", err)
-	}
-
 	pck.templates.provisioners, err = tmpl.NewFromAny("", pck.Provisioners, pck.TemplateHeader, functions)
 	if err != nil {
 		return fmt.Errorf("could not parse 'provisioners' template: %w", err)
@@ -234,7 +237,6 @@ type packageTemplates struct {
 	description  tmpl.Tmpl
 	outputs      tmpl.Tmpl
 	inputs       tmpl.Tmpl
-	conditions   tmpl.Tmpl
 	provisioners tmpl.Tmpl
 }
 
@@ -249,7 +251,6 @@ type Rendered struct {
 	ModuleRenderedByName map[string]*ModuleRendered
 	Description          string
 	Inputs               []*InputRendered // Warning: Lifecycle is different. Computed in advance
-	Conditions           []*ConditionRendered
 	Outputs              []*OutputRendered
 	Provisioners         []kv1alpha1.ReleaseProvisioner
 }
@@ -289,14 +290,6 @@ func (ir *InputRendered) GetContractLookupNamespace() string {
 	return ir.contractLookupNamespace
 }
 
-type ConditionRendered struct {
-	Group     string         `json:"group"`
-	Kind      kv1alpha1.Kind `json:"kind"`
-	Name      string         `json:"name"`
-	Namespace string         `json:"namespace"`
-	Cel       string         `json:"cel"`
-}
-
 func (pck *Package) Render(model map[string]interface{}, release *kv1alpha1.Release) (*Rendered, error) {
 	r := &Rendered{
 		ModuleRenderedByName: make(map[string]*ModuleRendered),
@@ -321,12 +314,21 @@ func (pck *Package) Render(model map[string]interface{}, release *kv1alpha1.Rele
 	if err != nil {
 		return nil, fmt.Errorf("could not render 'description' template: %w", err)
 	}
+	effectiveTargetNamespace := release.Spec.TargetNamespace
+	if effectiveTargetNamespace == "" {
+		effectiveTargetNamespace = release.Namespace
+	}
 	for _, module := range pck.Modules {
-		//fmt.Printf("*********************** module.name %s\n", module.Name)
-		r.ModuleRenderedByName[module.Name], err = module.Render(model)
+		mr, err := module.Render(model)
 		if err != nil {
 			return nil, fmt.Errorf("module '%s': %w", module.Name, err)
 		}
+		if mr.TargetNamespace == "" {
+			mr.TargetNamespace = effectiveTargetNamespace
+		} else if mr.TargetNamespace != effectiveTargetNamespace {
+			return nil, fmt.Errorf("module '%s': %w: module targetNamespace must match the Release targetNamespace", module.Name, ErrNamespaceBoundary)
+		}
+		r.ModuleRenderedByName[module.Name] = mr
 	}
 	// Render intra module dependencies
 	for _, module := range pck.Modules {
@@ -350,6 +352,9 @@ func (pck *Package) Render(model map[string]interface{}, release *kv1alpha1.Rele
 	r.Outputs = a
 	// ------- Adjust each output
 	for idx, ro := range r.Outputs {
+		if ro == nil {
+			return nil, fmt.Errorf("output[%d]: output entry cannot be null", idx)
+		}
 		// WARNING: This works for []*OutputRendered. []OutputRendered will be bogus.
 		if ro.Contract == "" {
 			return nil, fmt.Errorf("output[%d]: 'contract' is a required parameters", idx)
@@ -363,8 +368,8 @@ func (pck *Package) Render(model map[string]interface{}, release *kv1alpha1.Rele
 		if ro.Kind == "" {
 			ro.Kind = kv1alpha1.KindConnection
 		}
-		if ro.Kind != kv1alpha1.KindConnection && ro.Kind != kv1alpha1.KindClusterConnection {
-			return nil, fmt.Errorf("output[%d]: 'kind' Must be one of 'Connection' or 'ClusterConnection'", idx)
+		if ro.Kind != kv1alpha1.KindConnection {
+			return nil, fmt.Errorf("output[%d]: 'kind' must be 'Connection'", idx)
 		}
 		if ro.Priority == 0 {
 			ro.Priority = 100
@@ -385,33 +390,6 @@ func (pck *Package) Render(model map[string]interface{}, release *kv1alpha1.Rele
 		return nil, err
 	}
 
-	// ------------------------- Render conditions
-	conditions := make([]*ConditionRendered, 0)
-	err = pck.templates.conditions.RenderInto(model, &conditions)
-	if err != nil {
-		return nil, fmt.Errorf("could not render 'conditions' template: %w", err)
-	}
-	r.Conditions = conditions
-
-	targetNamespace := release.Spec.TargetNamespace
-	if targetNamespace == "" {
-		targetNamespace = release.Namespace
-	}
-	for idx, condition := range r.Conditions {
-		kind, err := condition.CoreKind()
-		if err != nil {
-			return nil, fmt.Errorf("condition[%d]: %w", idx, err)
-		}
-		if condition.Namespace != "" && condition.Namespace != targetNamespace {
-			return nil, fmt.Errorf("condition[%d]: %w", idx, ErrConditionPolicy)
-		}
-		if condition.Name == "" {
-			return nil, fmt.Errorf("condition[%d]: name is a required parameters", idx)
-		}
-		condition.Kind = kind
-		condition.Namespace = targetNamespace
-	}
-
 	return r, nil
 }
 
@@ -422,31 +400,39 @@ func (pck *Package) RenderInputs(model map[string]interface{}, defaultNamespace 
 		return nil, fmt.Errorf("could not render 'inputs' template: %w", err)
 	}
 
-	//fmt.Printf("***************************************** Rendering %d inputs\n%v\n", len(result), result)
-
 	for idx, ir := range result {
+		if ir == nil {
+			return nil, fmt.Errorf("input[%d]: input entry cannot be null", idx)
+		}
 		if ir.Alias == "" {
 			ir.Alias = ir.Contract
 		}
 		if ir.Contract == "" {
 			return nil, fmt.Errorf("input[%d]: contract is required", idx)
 		}
-		if ir.Kind != "" && ir.Kind != kv1alpha1.KindConnection && ir.Kind != kv1alpha1.KindClusterConnection {
-			return nil, fmt.Errorf("input[%d]: 'kind' must be one of 'Connection' or 'ClusterConnection'", idx)
+		if ir.Kind != "" && ir.Kind != kv1alpha1.KindConnection {
+			return nil, fmt.Errorf("input[%d]: 'kind' must be 'Connection'", idx)
 		}
 		if ir.ConnectionRef.Name != "" {
+			if strings.Contains(ir.ConnectionRef.Name, "/") {
+				return nil, fmt.Errorf("input[%d]: connectionRef.name must not contain '/' (use connectionRef.namespace)", idx)
+			}
+			if len(validation.IsDNS1123Subdomain(ir.ConnectionRef.Name)) > 0 {
+				return nil, fmt.Errorf("input[%d]: connectionRef.name is not a valid connection name", idx)
+			}
 			if ir.ConnectionRef.Namespace == "" {
-				if ir.Kind == "" || ir.Kind == kv1alpha1.KindConnection {
-					ir.ConnectionRef.Namespace = defaultNamespace
-				} // else "" is ok
-			} else {
-				if ir.Kind == kv1alpha1.KindClusterConnection {
-					return nil, fmt.Errorf("input[%d]: connectionRef.namespace must be empty if kind is ClusterConnection", idx)
-				}
+				ir.ConnectionRef.Namespace = defaultNamespace
+			} else if len(validation.IsDNS1123Label(ir.ConnectionRef.Namespace)) > 0 {
+				return nil, fmt.Errorf("input[%d]: connectionRef.namespace is not a valid namespace name", idx)
 			}
 		}
-		if ir.ReleaseRef.Name != "" && ir.ReleaseRef.Namespace == "" {
-			ir.ReleaseRef.Namespace = defaultNamespace
+		if ir.ReleaseRef.Name != "" {
+			if ir.ReleaseRef.Namespace == "" {
+				ir.ReleaseRef.Namespace = defaultNamespace
+			}
+			if ir.ReleaseRef.Namespace != defaultNamespace {
+				return nil, fmt.Errorf("input[%d]: %w: cross-namespace releaseRef is not allowed", idx, ErrNamespaceBoundary)
+			}
 		}
 
 		x := misc.CountNonZero(ir.ConnectionRef.Name, ir.ReleaseRef.Name)
@@ -454,20 +440,20 @@ func (pck *Package) RenderInputs(model map[string]interface{}, defaultNamespace 
 			return nil, fmt.Errorf("input[%d]: 0 or one of 'connectionRef.name' or 'releaseRef.name' sub element may be specified", idx)
 		}
 		if x == 0 {
-			// No name specified. Search will fallback by contract on specified or default namespace
-			x := misc.CountNonZero(ir.ConnectionRef.Namespace, ir.ReleaseRef.Namespace)
-			if x > 1 {
+			// No name specified. Search falls back by contract within the Release namespace only.
+			nsCount := misc.CountNonZero(ir.ConnectionRef.Namespace, ir.ReleaseRef.Namespace)
+			if nsCount > 1 {
 				return nil, fmt.Errorf("input[%d]: only one of 'connectionRef.namespace' or 'releaseRef.namespace' sub element may be specified", idx)
 			}
-			if x == 0 {
+			if nsCount == 0 {
 				ir.contractLookupNamespace = defaultNamespace
+			} else if ir.ConnectionRef.Namespace != "" {
+				ir.contractLookupNamespace = ir.ConnectionRef.Namespace
 			} else {
-				// x == 1
-				if ir.ConnectionRef.Namespace != "" {
-					ir.contractLookupNamespace = ir.ConnectionRef.Namespace
-				} else {
-					ir.contractLookupNamespace = ir.ReleaseRef.Namespace
-				}
+				ir.contractLookupNamespace = ir.ReleaseRef.Namespace
+			}
+			if ir.contractLookupNamespace != defaultNamespace {
+				return nil, fmt.Errorf("input[%d]: %w: cross-namespace contract discovery is not allowed", idx, ErrNamespaceBoundary)
 			}
 		}
 	}

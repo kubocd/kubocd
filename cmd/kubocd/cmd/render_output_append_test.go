@@ -23,6 +23,7 @@ func newRenderOutputFixture(t *testing.T) ociCommandFixture {
 		t.Fatal(err)
 	}
 	release = []byte(strings.ReplaceAll(string(release), "insecure: true", "insecure: false"))
+	release = append(release, []byte("  outputAllowedNamespaces:\n    first:\n      - team-b\n      - team-a\n")...)
 	if err := os.WriteFile(f.release, release, 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -36,11 +37,6 @@ func newRenderOutputFixture(t *testing.T) ociCommandFixture {
     contract: endpoint
     values:
       address: first.example
-  - name: shared
-    kind: ClusterConnection
-    contract: endpoint
-    values:
-      address: shared.example
   - name: second
     kind: Connection
     contract: endpoint
@@ -74,34 +70,24 @@ func runRenderOutputCommand(t *testing.T, f ociCommandFixture, cwd, output strin
 }
 
 func TestRenderOutputAppendRefusesEscapingLinks(t *testing.T) {
-	for _, tc := range []struct {
-		file  string
-		index int
-	}{
-		{"outputConnections.yaml", 0},
-		{"outputClusterConnections.yaml", 1},
-	} {
-		t.Run(tc.file, func(t *testing.T) {
-			f := newRenderOutputFixture(t)
-			cwd := t.TempDir()
-			victim := filepath.Join(t.TempDir(), "victim")
-			if err := os.WriteFile(victim, []byte("keep\n"), 0600); err != nil {
-				t.Fatal(err)
-			}
-			if err := os.Symlink(victim, filepath.Join(cwd, tc.file)); err != nil {
-				t.Fatal(err)
-			}
-			output, err := runRenderOutputCommand(t, f, cwd, "")
-			data, readErr := os.ReadFile(victim)
-			if readErr != nil || string(data) != "keep\n" {
-				t.Error("render changed the outside victim")
-			}
-			want := fmt.Sprintf("ERROR: output[%d]: could not append connection: "+
-				"path %q is not inside its trusted parent directory",
-				tc.index, "./"+tc.file)
-			assertRenderOutputFailure(t, output, err, want)
-		})
+	f := newRenderOutputFixture(t)
+	cwd := t.TempDir()
+	victim := filepath.Join(t.TempDir(), "victim")
+	if err := os.WriteFile(victim, []byte("keep\n"), 0600); err != nil {
+		t.Fatal(err)
 	}
+	if err := os.Symlink(victim, filepath.Join(cwd, "outputConnections.yaml")); err != nil {
+		t.Fatal(err)
+	}
+	output, err := runRenderOutputCommand(t, f, cwd, "")
+	data, readErr := os.ReadFile(victim)
+	if readErr != nil || string(data) != "keep\n" {
+		t.Error("render changed the outside victim")
+	}
+	want := fmt.Sprintf("ERROR: output[0]: could not append connection: "+
+		"path %q is not inside its trusted parent directory",
+		"./outputConnections.yaml")
+	assertRenderOutputFailure(t, output, err, want)
 }
 
 func assertRenderOutputFailure(t *testing.T, output string, err error, want string) {
@@ -130,7 +116,6 @@ func TestRenderOutputAppendDocuments(t *testing.T) {
 				t.Fatalf("render: %v\n%s", err, text)
 			}
 			assertRenderOutputDocuments(t, directory, "outputConnections.yaml", "Connection", []string{"first", "second"})
-			assertRenderOutputDocuments(t, directory, "outputClusterConnections.yaml", "ClusterConnection", []string{"shared"})
 		})
 	}
 }
@@ -155,6 +140,7 @@ func assertRenderOutputDocuments(t *testing.T, directory, file, kind string, nam
 			Spec struct {
 				Contract, OutputName string
 				Values               map[string]string
+				AllowedNamespaces    []string `json:"allowedNamespaces"`
 			} `json:"spec"`
 		}
 		if err := yaml.Unmarshal([]byte(documents[i+1]), &doc); err != nil {
@@ -164,10 +150,14 @@ func assertRenderOutputDocuments(t *testing.T, directory, file, kind string, nam
 			doc.Spec.Contract != "endpoint" || doc.Spec.OutputName != name || doc.Spec.Values["address"] != name+".example" {
 			t.Fatalf("unexpected document %d in %s: %+v", i, file, doc)
 		}
-		wantName, wantNamespace := "kcd-demo-"+name, "default"
-		if kind == "ClusterConnection" {
-			wantName, wantNamespace = "kcd-default-demo-"+name, ""
+		wantAllowed := []string(nil)
+		if name == "first" {
+			wantAllowed = []string{"team-a", "team-b"}
 		}
+		if strings.Join(doc.Spec.AllowedNamespaces, ",") != strings.Join(wantAllowed, ",") {
+			t.Fatalf("unexpected allowedNamespaces for %s: got %v, want %v", name, doc.Spec.AllowedNamespaces, wantAllowed)
+		}
+		wantName, wantNamespace := "kcd-demo-"+name, "default"
 		if doc.Metadata.Name != wantName || doc.Metadata.Namespace != wantNamespace {
 			t.Fatalf("unexpected metadata in %s: %+v", file, doc.Metadata)
 		}

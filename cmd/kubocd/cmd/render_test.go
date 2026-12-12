@@ -14,6 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
+//nolint:goconst // test inputs read better inline
 package cmd
 
 import (
@@ -28,7 +29,9 @@ import (
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/rest"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -54,8 +57,7 @@ modules:
         version: 1.0.0
 `
 
-// renderedInputs renders the inputs given, the Context holding namespace as
-// ns, as kubocd render does for a Release of the namespace apps.
+// renderedInputs renders the inputs given with namespace as the Release namespace.
 func renderedInputs(t *testing.T, inputs string, namespace string) []*kubopackage.InputRendered {
 	t.Helper()
 	pck := &kubopackage.Package{}
@@ -68,7 +70,7 @@ func renderedInputs(t *testing.T, inputs string, namespace string) []*kubopackag
 		t.Fatalf("invalid test package: %v", err)
 	}
 	model := map[string]interface{}{"Context": map[string]interface{}{"ns": namespace}}
-	rendered, err := container.Package.RenderInputs(model, "apps")
+	rendered, err := container.Package.RenderInputs(model, namespace)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -81,7 +83,7 @@ func unreachedAPIServer(t *testing.T) client.Client {
 	t.Helper()
 	mapper := meta.NewDefaultRESTMapper(nil)
 	mapper.Add(kapi.GroupVersion.WithKind(string(kapi.KindConnection)), meta.RESTScopeNamespace)
-	mapper.Add(kapi.GroupVersion.WithKind(string(kapi.KindClusterConnection)), meta.RESTScopeRoot)
+	mapper.Add(kapi.GroupVersion.WithKind("Release"), meta.RESTScopeNamespace)
 	c, err := client.New(&rest.Config{Host: "http://127.0.0.1:1"}, client.Options{Scheme: scheme, Mapper: mapper})
 	if err != nil {
 		t.Fatal(err)
@@ -90,24 +92,23 @@ func unreachedAPIServer(t *testing.T) client.Client {
 }
 
 // refusingAPIServer refuses every list, as RBAC would, quoting the namespace.
-func refusingAPIServer(*testing.T) client.Client {
-	return interceptor.NewClient(fake.NewClientBuilder().WithScheme(scheme).Build(), interceptor.Funcs{
-		List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
-			listOptions := client.ListOptions{}
-			listOptions.ApplyOptions(opts)
-			resource := schema.GroupResource{Group: kapi.GroupVersion.Group, Resource: "connections"}
-			if _, ok := list.(*kapi.ClusterConnectionList); ok {
-				resource.Resource = "clusterconnections"
-			}
-			scope := "at the cluster scope"
-			if listOptions.Namespace != "" {
-				scope = fmt.Sprintf("in the namespace %q", listOptions.Namespace)
-			}
-			refusal := fmt.Errorf("User \"operator\" cannot list resource %q in API group %q %s",
-				resource.Resource, resource.Group, scope)
-			return apierrors.NewForbidden(resource, "", refusal)
-		},
-	})
+func refusingAPIServer(namespace string) func(*testing.T) client.Client {
+	return func(*testing.T) client.Client {
+		other := &kapi.Release{
+			ObjectMeta: metav1.ObjectMeta{Namespace: namespace, Name: "other", UID: types.UID("uid-other")},
+		}
+		return interceptor.NewClient(fake.NewClientBuilder().WithScheme(scheme).WithObjects(other).Build(), interceptor.Funcs{
+			List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+				listOptions := client.ListOptions{}
+				listOptions.ApplyOptions(opts)
+				resource := schema.GroupResource{Group: kapi.GroupVersion.Group, Resource: "connections"}
+				scope := fmt.Sprintf("in the namespace %q", listOptions.Namespace)
+				refusal := fmt.Errorf("User \"operator\" cannot list resource %q in API group %q %s",
+					resource.Resource, resource.Group, scope)
+				return apierrors.NewForbidden(resource, "", refusal)
+			},
+		})
+	}
 }
 
 func TestRenderGivesARefusedInputLookupWithoutTheRequest(t *testing.T) {
@@ -119,17 +120,10 @@ func TestRenderGivesARefusedInputLookupWithoutTheRequest(t *testing.T) {
 		byContract = `  - contract: database
     connectionRef:
       namespace: "{{ .Context.ns }}"`
-		clusterByRelease = `  - contract: database
-    kind: ClusterConnection
-    releaseRef:
-      name: other
-      namespace: "{{ .Context.ns }}"`
-		clusterByContract = `  - contract: database
-    kind: ClusterConnection`
-		connections        = "input#1: could not list the Connections: "
-		clusterConnections = "input#1: could not list the ClusterConnections: "
-		failed             = "the request to the API server failed, message withheld, as it can quote the object"
-		answered           = "the API server answered Forbidden, message withheld, as it can quote the object"
+		connections = "input#1: could not list the Connections: "
+		releaseGet  = "input#1: could not get the Release: "
+		failed      = "the request to the API server failed, message withheld, as it can quote the object"
+		answered    = "the API server answered Forbidden, message withheld, as it can quote the object"
 	)
 	cases := map[string]struct {
 		inputs    string
@@ -138,29 +132,24 @@ func TestRenderGivesARefusedInputLookupWithoutTheRequest(t *testing.T) {
 		want      string
 	}{
 		"lookup by Release, namespace refused by client-go": {
-			byRelease, renderCanary + "/x", unreachedAPIServer, connections + failed},
+			byRelease, renderCanary + "/x", unreachedAPIServer, releaseGet + failed},
 		"lookup by contract, namespace refused by client-go": {
 			byContract, renderCanary + "/x", unreachedAPIServer, connections + failed},
 		"lookup by Release, refused by the API server": {
-			byRelease, renderCanary, refusingAPIServer, connections + answered},
+			byRelease, renderCanary, refusingAPIServer(renderCanary), connections + answered},
 		"lookup by contract, refused by the API server": {
-			byContract, renderCanary, refusingAPIServer, connections + answered},
-		"cluster lookup by Release, refused by the API server": {
-			clusterByRelease, renderCanary, refusingAPIServer, clusterConnections + answered},
-		"cluster lookup by contract, refused by the API server": {
-			clusterByContract, renderCanary, refusingAPIServer, clusterConnections + answered},
+			byContract, renderCanary, refusingAPIServer(renderCanary), connections + answered},
 	}
 	for name, c := range cases {
 		t.Run(name, func(t *testing.T) {
 			k8sClient := c.client(t)
-			if strings.Contains(c.inputs, ".Context.ns") {
-				raw := k8sClient.List(context.Background(), &kapi.ConnectionList{}, client.InNamespace(c.namespace))
-				if raw == nil || !strings.Contains(raw.Error(), renderCanary) {
-					t.Fatalf("the refusal %v does not quote the namespace", raw)
-				}
+			raw := k8sClient.List(context.Background(), &kapi.ConnectionList{}, client.InNamespace(c.namespace))
+			if raw == nil || !strings.Contains(raw.Error(), renderCanary) {
+				t.Fatalf("the refusal %v does not quote the namespace", raw)
 			}
 			helper := &buildInputModelHelper{Client: k8sClient}
-			_, err := controller.BuildInputModel(context.Background(), helper, renderedInputs(t, c.inputs, c.namespace))
+			inputs := renderedInputs(t, c.inputs, c.namespace)
+			_, err := controller.BuildInputModel(context.Background(), helper, c.namespace, inputs)
 			if err == nil || err.Error() != c.want {
 				t.Fatalf("got error %v, want %q", err, c.want)
 			}

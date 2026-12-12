@@ -48,7 +48,6 @@ rules:
       - kubocd.kubotal.io
     resources:
       - connections
-      - clusterconnections
       - claims
     verbs:
       - get
@@ -57,39 +56,6 @@ rules:
       - create
       - patch
       - delete
-  {{- if .Values.controller.featureGates.replications }}
-  # The rules below are granted only when the 'replications' feature gate is on, as the replication
-  # controller needs them. The Secret/ConfigMap one is the only rule on these kinds: it also lets the
-  # conditions of a package read them.
-  - apiGroups:
-      - kubocd.kubotal.io
-    resources:
-      - replications
-    verbs:
-      - get
-      - list
-      - watch
-      - update
-  - apiGroups:
-      - kubocd.kubotal.io
-    resources:
-      - replications/status
-    verbs:
-      - patch
-  # To duplicate Secret/ConfigMap across namespaces
-  - apiGroups:
-      - ""
-    resources:
-      - secrets
-      - configmaps
-    verbs:
-      - get
-      - list
-      - watch
-      - create
-      - update
-      - delete
-  {{- end }}
   - apiGroups:
       - kubocd.kubotal.io
     resources:
@@ -107,7 +73,6 @@ rules:
       - kubocd.kubotal.io
     resources:
       - connections/status
-      - clusterconnections/status
       - contracts/status
       - clustercontracts/status
       - claims/status

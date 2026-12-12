@@ -51,7 +51,6 @@ func (in *NamespacedName) IsNil() bool {
 type Kind string
 
 const KindConnection = Kind("Connection")
-const KindClusterConnection = Kind("ClusterConnection")
 
 const KindContract = Kind("Contract")
 const KindClusterContract = Kind("ClusterContract")

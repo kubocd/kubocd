@@ -67,10 +67,9 @@ type ReleaseReconciler struct {
 	PackageCache    cache.Cache
 	ConfigStore     configstore.ConfigStore
 	RoleStore       rolestore.RoleStore
-	ConditionLimits *ConditionLimits
 	AllowDNSLookups bool
 	ConnectionsGate bool // On when the controllers that check connections run
-	// APIReader reads the child HelmReleases, Claims, Connections, ClusterConnections and Flux sources around the
+	// APIReader reads the child HelmReleases, Claims, Connections and Flux sources around the
 	// cache during a deletion. The Client reads them when it is nil.
 	APIReader      client.Reader
 	statusFailures statusFailures
@@ -109,21 +108,20 @@ var _ BuildInputModelHelper = &ReleaseReconciler{}
 
 // Just a container to avoid messy parameters passing
 type releaseOperation struct {
-	request                        ctrl.Request
-	ctx                            context.Context
-	logger                         logr.Logger
-	release                        *kv1alpha1.Release
-	pckContainer                   *kubopackage.PckContainer
-	ociRepositoryName              string
-	helmRepositoryName             string
-	helmReleaseStates              map[string]kv1alpha1.HelmReleaseState        // To collect values for user display
-	outputConnectionByName         map[string]kv1alpha1.ReleaseOutputConnection // To collect values for user display and index by connection. Host both Connection and ClusterConnection
-	outputConnectionK8sName        map[string]struct{}                          // To prevent orphan deletion
-	outputClusterConnectionK8sName map[string]struct{}                          // To prevent orphan deletion
-	claimNames                     map[string]struct{}                          // To prevent orphan deletion
-	helmReleaseNameByModuleName    map[string]string
-	roles                          []string
-	dependencies                   []string
+	request                     ctrl.Request
+	ctx                         context.Context
+	logger                      logr.Logger
+	release                     *kv1alpha1.Release
+	pckContainer                *kubopackage.PckContainer
+	ociRepositoryName           string
+	helmRepositoryName          string
+	helmReleaseStates           map[string]kv1alpha1.HelmReleaseState        // To collect values for user display
+	outputConnectionByName      map[string]kv1alpha1.ReleaseOutputConnection // To collect values for user display
+	outputConnectionK8sName     map[string]struct{}                          // To prevent orphan deletion
+	claimNames                  map[string]struct{}                          // To prevent orphan deletion
+	helmReleaseNameByModuleName map[string]string
+	roles                       []string
+	dependencies                []string
 }
 
 // ReconcileError is a specialized error. Will allow to:
@@ -238,6 +236,13 @@ func (r *ReleaseReconciler) reconcile2(ctx context.Context, req ctrl.Request, lo
 		release.Status.EffectiveInputConnections = make([]kv1alpha1.InputConnectionReference, 0)
 	}
 
+	// Sync output Connection grants before deletion, finalizer, validation, Suspended, or WAIT_*
+	// returns so revocations and drift corrections propagate immediately, including while a
+	// terminating Release is waiting on child finalizers.
+	if reconcileError := r.syncOwnedOutputConnectionGrants(op); reconcileError != nil {
+		return r.reportError(op, reconcileError, false)
+	}
+
 	if !release.DeletionTimestamp.IsZero() {
 		r.RoleStore.UnRegisterRelease(req.NamespacedName)
 		if !controllerutil.ContainsFinalizer(release, global.FinalizerName) {
@@ -258,9 +263,12 @@ func (r *ReleaseReconciler) reconcile2(ctx context.Context, req ctrl.Request, lo
 		return ctrl.Result{}, nil // we reschedule, to avoid an 'object has been modified' on next status update
 	}
 
-	// Validate user durations before grooming and reconciliation
+	// Validate user durations and output allowlists before grooming and reconciliation
 	if err := release.Spec.ValidateDurations(); err != nil {
 		return r.reportError(op, NewReconcileError(err, true, "InvalidDuration"), false)
+	}
+	if err := ValidateOutputAllowedNamespacesSyntax(release); err != nil {
+		return r.reportError(op, NewReconcileError(err, true, "InvalidOutputAllowedNamespaces"), false)
 	}
 	GroomRelease(release, logger, r.ConfigStore)
 
@@ -441,7 +449,11 @@ func (r *ReleaseReconciler) reconcile2(ctx context.Context, req ctrl.Request, lo
 	// -------------------------------------------------------------------- Render inputs
 	inputs, err := op.pckContainer.Package.RenderInputs(model, release.Namespace)
 	if err != nil {
-		return r.reportError(op, NewReconcileError(err, true, "Inputs"), forceUpdate)
+		reason := "Inputs"
+		if errors.Is(err, kubopackage.ErrNamespaceBoundary) {
+			reason = "NamespaceBoundary"
+		}
+		return r.reportError(op, NewReconcileError(err, true, reason), forceUpdate)
 	}
 	// ------------------------------------------- Generate inputs from connection parameters
 	generatedInputs, refBindings, err := GenerateRefInputs(op.pckContainer.ParamConnectionDecls, op.pckContainer.ContextConnectionDecls, parameters, theContext, release.Namespace, inputs)
@@ -473,9 +485,12 @@ func (r *ReleaseReconciler) reconcile2(ctx context.Context, req ctrl.Request, lo
 	inputs = append(inputs, claimInputs...)
 	refBindings = append(refBindings, claimBindings...)
 	// -------------------------------------------------------------------- Enrich model with inputs
-	buildInputModelResult, err := BuildInputModel(op.ctx, r, inputs)
-	if err != nil {
-		return r.reportError(op, NewReconcileError(err, false, "Inputs"), forceUpdate)
+	buildInputModelResult, reconcileError := BuildInputModel(op.ctx, r, op.release.Namespace, inputs)
+	if reconcileError != nil {
+		if reconcileError.GetEventReason() == "" {
+			reconcileError = NewReconcileError(reconcileError.GetBaseError(), reconcileError.IsFatal(), "Inputs")
+		}
+		return r.reportError(op, reconcileError, forceUpdate)
 	}
 	if !reflect.DeepEqual(buildInputModelResult.WatchedInputConnections, release.Status.WatchedInputConnections) {
 		release.Status.WatchedInputConnections = buildInputModelResult.WatchedInputConnections
@@ -486,10 +501,13 @@ func (r *ReleaseReconciler) reconcile2(ctx context.Context, req ctrl.Request, lo
 		forceUpdate = true
 	}
 	if len(buildInputModelResult.Messages) > 0 {
-		for _, message := range buildInputModelResult.Messages {
-			r.Event(op.release, "Warning", "MissingConnections", message)
+		joined := strings.Join(buildInputModelResult.Messages, " - ")
+		if op.release.Status.Phase != kv1alpha1.ReleasePhaseWaitInputConnections || op.release.Status.Message != joined {
+			for _, message := range buildInputModelResult.Messages {
+				r.Event(op.release, "Warning", "MissingConnections", message)
+			}
 		}
-		r, err := r.updateStatus(op, kv1alpha1.ReleasePhaseWaitInputConnections, strings.Join(buildInputModelResult.Messages, " - "), forceUpdate)
+		r, err := r.updateStatus(op, kv1alpha1.ReleasePhaseWaitInputConnections, joined, forceUpdate)
 		if err != nil {
 			return ctrl.Result{}, err
 		}
@@ -512,11 +530,14 @@ func (r *ReleaseReconciler) reconcile2(ctx context.Context, req ctrl.Request, lo
 	// -------------------------------------------------------------------- Render all values
 	rendered, err := op.pckContainer.Package.Render(model, release)
 	if err != nil {
-		if errors.Is(err, kubopackage.ErrConditionPolicy) {
-			return r.reportError(op, NewReconcileError(fmt.Errorf("error on rendering: %w", err), true, "ConditionError"), forceUpdate)
+		if errors.Is(err, kubopackage.ErrNamespaceBoundary) {
+			return r.reportError(op, NewReconcileError(fmt.Errorf("error on rendering: %w", err), true, "NamespaceBoundary"), forceUpdate)
 		}
 		return r.reportError(op, NewReconcileError(fmt.Errorf("error on rendering: %w", err), errors.Is(err, tmpl.ErrLimit), "Rendering"),
 			forceUpdate)
+	}
+	if err := ValidateOutputAllowedNamespacesAgainstOutputs(release, rendered.Outputs); err != nil {
+		return r.reportError(op, NewReconcileError(err, true, "InvalidOutputAllowedNamespaces"), forceUpdate)
 	}
 	// --------------------------------------------------- Store some rendered values to status
 	if !reflect.DeepEqual(rendered.Usage, op.release.Status.Usage) {
@@ -574,33 +595,6 @@ func (r *ReleaseReconciler) reconcile2(ctx context.Context, req ctrl.Request, lo
 		return ctrl.Result{
 			RequeueAfter: time.Second * 5,
 		}, nil
-	}
-
-	// ---------------------------------------------------- Check our conditions in green state
-	limits := DefaultConditionLimits
-	if r.ConditionLimits != nil {
-		limits = *r.ConditionLimits
-	}
-	for idx, condition := range rendered.Conditions {
-		ok, message, reconcileError := CheckConditionWithLimits(op.ctx, r, condition, limits)
-		if reconcileError != nil {
-			return r.reportError(op, atPlace(fmt.Sprintf("condition[%d]", idx), reconcileError), forceUpdate)
-		}
-		if !ok {
-			message := fmt.Sprintf("Waiting for cond.#%d: %s", idx+1, message)
-			r.Event(op.release, "Normal", "UnsetCondition", message)
-			r, err := r.updateStatus(op, kv1alpha1.ReleasePhaseWaitConditions, message, forceUpdate)
-			if err != nil {
-				return ctrl.Result{}, err
-			}
-			if r.RequeueAfter > 0 {
-				// It is a Requeue due to update status error
-				return r, nil
-			}
-			return ctrl.Result{
-				RequeueAfter: time.Second * 5,
-			}, nil
-		}
 	}
 
 	// -------------------------------------------------------- Now, we are ready to spawn the helmRelease(s)
@@ -686,16 +680,9 @@ func (r *ReleaseReconciler) reconcile2(ctx context.Context, req ctrl.Request, lo
 	*/
 	op.outputConnectionByName = make(map[string]kv1alpha1.ReleaseOutputConnection)
 	op.outputConnectionK8sName = make(map[string]struct{})
-	op.outputClusterConnectionK8sName = make(map[string]struct{})
 	for idx, outputRendered := range rendered.Outputs {
-		var reconcileError ReconcileError
-		if outputRendered.Kind == kv1alpha1.KindClusterConnection {
-			clusterConnectionName := BuildClusterConnectionName(op.release.Name, op.release.Namespace, outputRendered.Name)
-			_, reconcileError = r.handleOutputClusterConnection(op, clusterConnectionName, outputRendered)
-		} else {
-			connectionName := BuildConnectionName(op.release.Name, outputRendered.Name)
-			_, reconcileError = r.handleOutputConnection(op, connectionName, outputRendered)
-		}
+		connectionName := BuildConnectionName(op.release.Name, outputRendered.Name)
+		_, reconcileError := r.handleOutputConnection(op, connectionName, outputRendered)
 		if reconcileError != nil {
 			return r.reportError(op, atPlace(fmt.Sprintf("output[%d]", idx), reconcileError), forceUpdate)
 		}
@@ -744,37 +731,23 @@ func (r *ReleaseReconciler) reconcile2(ctx context.Context, req ctrl.Request, lo
 	}
 	// ---------------------------------------------------------- Find orphan connection, and delete them
 	//
-	outputConnections, listErr := r.FindOutputConnectionsFromRelease(ctx, types.NamespacedName{Namespace: release.GetNamespace(), Name: release.Name})
+	outputConnections, listErr := r.FindOutputConnectionsFromRelease(ctx, release)
 	if listErr != nil {
 		return r.reportError(op, NewReconcileError(fmt.Errorf("could not list its Connections: %s", apiError(listErr.GetBaseError())), false,
 			"ConnectionAccess"), forceUpdate)
 	}
-	for _, connection := range outputConnections {
+	for i := range outputConnections {
+		connection := &outputConnections[i]
+		if !metav1.IsControlledBy(connection, release) {
+			continue
+		}
 		_, ok := op.outputConnectionK8sName[connection.Name]
 		if !ok {
-			// Connection with ownerReference on ourselves, but not managed. Delete it
+			// Connection controlled by this Release, but no longer declared. Delete it.
 			logger.V(0).Info("Deleting orphan connection", "name", connection.Name)
-			err := r.Delete(ctx, &connection)
+			err := r.Delete(ctx, connection, client.Preconditions{UID: &connection.UID})
 			if err != nil {
 				logger.Error(errors.New(apiError(err)), "unable to delete connection", "connection", connection.Name)
-			}
-		}
-	}
-	// ---------------------------------------------------------- Find orphan clusterConnection, and delete them
-	//
-	outputClusterConnections, listErr := r.FindOutputClusterConnectionsFromRelease(ctx, types.NamespacedName{Namespace: release.GetNamespace(), Name: release.Name})
-	if listErr != nil {
-		return r.reportError(op, NewReconcileError(fmt.Errorf("could not list its ClusterConnections: %s", apiError(listErr.GetBaseError())),
-			false, "ClusterConnectionAccess"), forceUpdate)
-	}
-	for _, clusterConnection := range outputClusterConnections {
-		_, ok := op.outputClusterConnectionK8sName[clusterConnection.Name]
-		if !ok {
-			// Connection with ownerReference on ourselves, but not managed. Delete it
-			logger.V(0).Info("Deleting orphan clusterConnection", "name", clusterConnection.Name)
-			err := r.Delete(ctx, &clusterConnection)
-			if err != nil {
-				logger.Error(errors.New(apiError(err)), "unable to delete clusterConnection", "clusterConnection", clusterConnection.Name)
 			}
 		}
 	}
@@ -847,19 +820,19 @@ func (r *ReleaseReconciler) updateStatus(op *releaseOperation, phase kv1alpha1.R
 const ReleaseIndexOnOutputConnection = "releaseIndexOnOutputConnection"
 
 // OutputConnectionReleaseKeys returns the keys of a Connection in the index
-// ReleaseIndexOnOutputConnection: the name of the Release that controls it.
+// ReleaseIndexOnOutputConnection: the UID of the Release that controls it.
 func OutputConnectionReleaseKeys(connection *kv1alpha1.Connection) []string {
 	owner := metav1.GetControllerOf(connection)
-	if owner == nil {
+	if owner == nil || owner.APIVersion != kv1alpha1.GroupVersion.String() || owner.Kind != "Release" || owner.UID == "" {
 		return []string{}
 	}
-	return []string{owner.Name}
+	return []string{string(owner.UID)}
 }
 
-func (r *ReleaseReconciler) FindOutputConnectionsFromRelease(ctx context.Context, release types.NamespacedName) ([]kv1alpha1.Connection, ReconcileError) {
+func (r *ReleaseReconciler) FindOutputConnectionsFromRelease(ctx context.Context, release *kv1alpha1.Release) ([]kv1alpha1.Connection, ReconcileError) {
 	connections := kv1alpha1.ConnectionList{}
 	listOps := &client.ListOptions{
-		FieldSelector: fields.OneTermEqualSelector(ReleaseIndexOnOutputConnection, release.Name),
+		FieldSelector: fields.OneTermEqualSelector(ReleaseIndexOnOutputConnection, string(release.UID)),
 		Namespace:     release.Namespace,
 	}
 	err := r.List(ctx, &connections, listOps)
@@ -869,35 +842,13 @@ func (r *ReleaseReconciler) FindOutputConnectionsFromRelease(ctx context.Context
 		}
 		return []kv1alpha1.Connection{}, nil
 	}
-	return connections.Items, nil
-}
-
-const ReleaseIndexOnOutputClusterConnection = "ReleaseIndexOnOutputClusterConnection"
-
-// OutputClusterConnectionReleaseKeys returns the keys of a ClusterConnection in
-// the index ReleaseIndexOnOutputClusterConnection: the namespace and the name
-// of its parent Release.
-func OutputClusterConnectionReleaseKeys(clusterConnection *kv1alpha1.ClusterConnection) []string {
-	parent := clusterConnection.Spec.ParentRelease
-	if parent == nil {
-		return []string{}
-	}
-	return []string{fmt.Sprintf("%s:%s", parent.Namespace, parent.Name)}
-}
-
-func (r *ReleaseReconciler) FindOutputClusterConnectionsFromRelease(ctx context.Context, release types.NamespacedName) ([]kv1alpha1.ClusterConnection, ReconcileError) {
-	clusterConnections := kv1alpha1.ClusterConnectionList{}
-	listOps := &client.ListOptions{
-		FieldSelector: fields.OneTermEqualSelector(ReleaseIndexOnOutputClusterConnection, fmt.Sprintf("%s:%s", release.Namespace, release.Name)),
-	}
-	err := r.List(ctx, &clusterConnections, listOps)
-	if err != nil {
-		if !apierrors.IsNotFound(err) {
-			return nil, NewReconcileError(fmt.Errorf("FindOutputClusterConnectionsFromRelease(): Unable to find release bindings: %w", err), false, "")
+	owned := make([]kv1alpha1.Connection, 0, len(connections.Items))
+	for i := range connections.Items {
+		if metav1.IsControlledBy(&connections.Items[i], release) {
+			owned = append(owned, connections.Items[i])
 		}
-		return []kv1alpha1.ClusterConnection{}, nil
 	}
-	return clusterConnections.Items, nil
+	return owned, nil
 }
 
 const ContractIndexOnConnection = "contractIndexOnConnection"
@@ -915,20 +866,4 @@ func (r *ReleaseReconciler) FindConnectionsFromContract(ctx context.Context, nam
 		}
 	}
 	return connections.Items, nil
-}
-
-const ContractIndexOnClusterConnection = "contractIndexOnClusterConnection"
-
-func (r *ReleaseReconciler) FindClusterConnectionsFromContract(ctx context.Context, contract string) ([]kv1alpha1.ClusterConnection, ReconcileError) {
-	clusterConnections := &kv1alpha1.ClusterConnectionList{}
-	listOps := &client.ListOptions{
-		FieldSelector: fields.OneTermEqualSelector(ContractIndexOnClusterConnection, contract),
-	}
-	err := r.List(ctx, clusterConnections, listOps)
-	if err != nil {
-		if !apierrors.IsNotFound(err) {
-			return nil, NewReconcileError(fmt.Errorf("FindClusterConnectionsFromContract(): Unable to find contract bindings: %w", err), false, "")
-		}
-	}
-	return clusterConnections.Items, nil
 }

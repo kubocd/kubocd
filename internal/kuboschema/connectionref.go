@@ -71,17 +71,15 @@ func desugarConnectionRef(path string, node map[string]interface{}) (map[string]
 	return node, required, nil
 }
 
-// connectionKind reads the optional 'kind' restriction and stores it in the
-// marker. Absent means "look both kinds up", which is only ambiguous when the
-// same name (or connection type) is carried by a Connection AND a ClusterConnection.
+// connectionKind reads the optional 'kind' restriction and stores it in the marker.
 func connectionKind(path string, node map[string]interface{}, marker map[string]interface{}) error {
 	kind, ok := node["kind"]
 	if !ok {
 		return nil
 	}
 	kindStr, isStr := kind.(string)
-	if !isStr || (kindStr != "Connection" && kindStr != "ClusterConnection") {
-		return fmt.Errorf("node '%s': 'kind' must be 'Connection' or 'ClusterConnection'", path)
+	if !isStr || kindStr != "Connection" {
+		return fmt.Errorf("node '%s': 'kind' must be 'Connection'", path)
 	}
 	marker["kind"] = kindStr
 	return nil
@@ -111,7 +109,7 @@ type ConnectionDecl struct {
 	Required bool
 	// The default template ("" if none)
 	Default string
-	// Restrict the lookup to one kind ("" = both)
+	// Restrict the lookup to one kind ("Connection" or "")
 	KindFilter string
 }
 

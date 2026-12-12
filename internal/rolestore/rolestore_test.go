@@ -18,6 +18,7 @@ limitations under the License.
 package rolestore_test
 
 import (
+	"strings"
 	"testing"
 
 	"kubocd/api/v1alpha1"
@@ -131,4 +132,70 @@ func TestDependencyChecksDuringPublicationsReadOneConfigurationEach(t *testing.T
 	}
 	close(stop)
 	<-done
+}
+
+func TestRoleStoreIsolatesRolesByNamespaceAndHonorsTrustedRoleNamespaces(t *testing.T) {
+	store := loadedStore(t, &v1alpha1.ConfigList{Items: []v1alpha1.Config{{
+		ObjectMeta: metav1.ObjectMeta{Name: "conf", Namespace: "kubocd"},
+		Spec: v1alpha1.ConfigSpec{
+			ClusterRoles:          []string{"cluster-dns"},
+			TrustedRoleNamespaces: v1alpha1.AllowedNamespaces{"platform"},
+		},
+	}}})
+	roles := rolestore.New(store, logr.Discard())
+
+	// Same-namespace provider satisfies same-namespace requester.
+	roles.RegisterRelease(types.NamespacedName{Namespace: "tenant-a", Name: "pg"}, []string{"postgres"})
+	// Foreign untrusted namespace provider attempts to spoof a role.
+	roles.RegisterRelease(types.NamespacedName{Namespace: "tenant-evil", Name: "spoof"}, []string{"vault", "postgres"})
+	// Trusted platform namespace provider advertises a shared role.
+	roles.RegisterRelease(types.NamespacedName{Namespace: "platform", Name: "sso"}, []string{"oidc"})
+
+	reqA := types.NamespacedName{Namespace: "tenant-a", Name: "app"}
+	reqB := types.NamespacedName{Namespace: "tenant-b", Name: "app"}
+
+	if got := roles.MissingDependency(reqA, []string{"postgres", "oidc", "cluster-dns"}); got != "" {
+		t.Fatalf("tenant-a missing %q, want none (local + trusted + clusterRole)", got)
+	}
+	if got := roles.MissingDependency(reqA, []string{"vault"}); got != "vault" {
+		t.Fatalf("foreign untrusted namespace spoofed role 'vault': got missing=%q", got)
+	}
+	if got := roles.MissingDependency(reqB, []string{"postgres"}); got != "postgres" {
+		t.Fatalf("tenant-a role leaked to tenant-b: got missing=%q", got)
+	}
+	if got := roles.MissingDependency(reqB, []string{"oidc", "cluster-dns"}); got != "" {
+		t.Fatalf("tenant-b missing %q, want none (trusted + clusterRole)", got)
+	}
+
+	// Revoking trustedRoleNamespaces immediately hides platform roles from other namespaces.
+	if err := store.AddConfigs(&v1alpha1.ConfigList{Items: []v1alpha1.Config{{
+		ObjectMeta: metav1.ObjectMeta{Name: "conf", Namespace: "kubocd"},
+		Spec:       v1alpha1.ConfigSpec{},
+	}}}, "kubocd"); err != nil {
+		t.Fatal(err)
+	}
+	if got := roles.MissingDependency(reqA, []string{"oidc"}); got != "oidc" {
+		t.Fatalf("revoked trustedRoleNamespaces still satisfied 'oidc': got missing=%q", got)
+	}
+	if got := roles.MissingDependency(types.NamespacedName{Namespace: "platform", Name: "consumer"}, []string{"oidc"}); got != "" {
+		t.Fatalf("same-namespace role in platform failed: got missing=%q", got)
+	}
+}
+
+func TestConfigStoreRejectsInvalidTrustedRoleNamespaces(t *testing.T) {
+	const canary = "CANARY_BAD_NS"
+	for _, bad := range []string{"*", "BAD", "a/b", canary} {
+		store := configstore.New()
+		err := store.AddConfigs(&v1alpha1.ConfigList{Items: []v1alpha1.Config{{
+			ObjectMeta: metav1.ObjectMeta{Name: "conf", Namespace: "kubocd"},
+			Spec:       v1alpha1.ConfigSpec{TrustedRoleNamespaces: v1alpha1.AllowedNamespaces{bad}},
+		}}}, "kubocd")
+		if err == nil {
+			t.Errorf("AddConfigs accepted invalid trustedRoleNamespaces entry %q", bad)
+			continue
+		}
+		if bad == canary && strings.Contains(err.Error(), canary) {
+			t.Errorf("AddConfigs error %q leaked invalid entry value", err.Error())
+		}
+	}
 }

@@ -21,25 +21,115 @@ import (
 	"fmt"
 	kv1alpha1 "kubocd/api/v1alpha1"
 	"kubocd/internal/kubopackage"
+	"maps"
+	"slices"
 
 	v1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
+// syncOwnedOutputConnectionGrants reconciles spec.allowedNamespaces on every Connection controlled by
+// op.release against op.release.Spec.OutputAllowedNamespaces. It runs early in reconciliation so
+// grant revocations and drift corrections take effect even when the Release is suspended or failing.
+// Invalid allowlist entries fail closed by revoking grants to nil on the owned Connection.
+func (r *ReleaseReconciler) syncOwnedOutputConnectionGrants(op *releaseOperation) ReconcileError {
+	connections := &kv1alpha1.ConnectionList{}
+	if err := r.List(op.ctx, connections, client.InNamespace(op.release.Namespace)); err != nil {
+		if apierrors.IsNotFound(err) || absentKind(err) {
+			return nil
+		}
+		return NewReconcileError(fmt.Errorf("could not list its Connections: %s", apiError(err)), false, "ConnectionAccess")
+	}
+	for i := range connections.Items {
+		connection := &connections.Items[i]
+		if !metav1.IsControlledBy(connection, op.release) {
+			continue
+		}
+		var desired kv1alpha1.AllowedNamespaces
+		if connection.Spec.OutputName != "" && len(op.release.Spec.OutputAllowedNamespaces) <= kv1alpha1.MaxOutputAllowedNamespaces {
+			if raw, ok := op.release.Spec.OutputAllowedNamespaces[connection.Spec.OutputName]; ok {
+				normalized, err := kv1alpha1.NormalizeAllowedNamespaces(raw)
+				if err != nil {
+					// Fail closed under stale CRDs: clear existing grants immediately.
+					desired = nil
+				} else {
+					desired = normalized
+				}
+			}
+		}
+		if slices.Equal(connection.Spec.AllowedNamespaces, desired) {
+			continue
+		}
+		patch := mergeFromWithUID(connection)
+		connection.Spec.AllowedNamespaces = desired
+		if err := r.Patch(op.ctx, connection, patch); err != nil {
+			if apierrors.IsNotFound(err) {
+				continue
+			}
+			return NewReconcileError(fmt.Errorf("error while syncing Connection grants: %s", apiError(err)), false, "ConnectionPatch")
+		}
+		op.logger.V(0).Info("Synced output Connection allowedNamespaces", "name", connection.Name, "output", connection.Spec.OutputName)
+	}
+	return nil
+}
+
+// ValidateOutputAllowedNamespacesSyntax validates Release.spec.outputAllowedNamespaces syntax and bounds.
+func ValidateOutputAllowedNamespacesSyntax(release *kv1alpha1.Release) error {
+	if len(release.Spec.OutputAllowedNamespaces) > kv1alpha1.MaxOutputAllowedNamespaces {
+		return fmt.Errorf("spec.outputAllowedNamespaces exceeds the maximum of %d entries", kv1alpha1.MaxOutputAllowedNamespaces)
+	}
+	for _, outputName := range slices.Sorted(maps.Keys(release.Spec.OutputAllowedNamespaces)) {
+		if err := kv1alpha1.ValidateAllowedNamespaces(release.Spec.OutputAllowedNamespaces[outputName]); err != nil {
+			return fmt.Errorf("spec.outputAllowedNamespaces[%q]: %w", outputName, err)
+		}
+	}
+	return nil
+}
+
+// ValidateOutputAllowedNamespacesAgainstOutputs validates syntax, bounds, and that every configured
+// key matches a rendered package output name (including rejecting any key when renderedOutputs is nil or empty).
+func ValidateOutputAllowedNamespacesAgainstOutputs(release *kv1alpha1.Release, renderedOutputs []*kubopackage.OutputRendered) error {
+	if err := ValidateOutputAllowedNamespacesSyntax(release); err != nil {
+		return err
+	}
+	declared := make(map[string]struct{}, len(renderedOutputs))
+	for _, out := range renderedOutputs {
+		declared[out.Name] = struct{}{}
+	}
+	for _, outputName := range slices.Sorted(maps.Keys(release.Spec.OutputAllowedNamespaces)) {
+		if _, ok := declared[outputName]; !ok {
+			return fmt.Errorf("spec.outputAllowedNamespaces: unknown output '%s'", outputName)
+		}
+	}
+	return nil
+}
+
+func desiredOutputAllowedNamespaces(release *kv1alpha1.Release, outputName string) (kv1alpha1.AllowedNamespaces, error) {
+	raw, ok := release.Spec.OutputAllowedNamespaces[outputName]
+	if !ok {
+		return nil, nil
+	}
+	return kv1alpha1.NormalizeAllowedNamespaces(raw)
+}
+
 func (r *ReleaseReconciler) handleOutputConnection(op *releaseOperation, connectionName string, outputRendered *kubopackage.OutputRendered) (*kv1alpha1.Connection, ReconcileError) {
+	allowedNamespaces, err := desiredOutputAllowedNamespaces(op.release, outputRendered.Name)
+	if err != nil {
+		return nil, NewReconcileError(err, true, "InvalidOutputAllowedNamespaces")
+	}
 	connection := &kv1alpha1.Connection{}
-	err := r.Get(op.ctx, types.NamespacedName{Name: connectionName, Namespace: op.release.Namespace}, connection)
-	//fmt.Printf("handleOutputConnection(outputRendered:%s\n)\n", misc.Any2Yaml(outputRendered))
+	err = r.Get(op.ctx, types.NamespacedName{Name: connectionName, Namespace: op.release.Namespace}, connection)
 	if err != nil {
 		if !apierrors.IsNotFound(err) {
 			return nil, NewReconcileError(fmt.Errorf("could not get its Connection: %s", apiError(err)), false, "ConnectionAccess")
 		}
 		// Must create it
 		op.outputConnectionK8sName[connectionName] = struct{}{} // Mark as non-orphan
-		created, err := r.createConnection(op, outputRendered, connectionName)
+		created, err := r.createConnection(op, outputRendered, allowedNamespaces, connectionName)
 		if err != nil {
 			return nil, NewReconcileError(err, false, "ConnectionCreate")
 		}
@@ -54,9 +144,13 @@ func (r *ReleaseReconciler) handleOutputConnection(op *releaseOperation, connect
 		}
 		return created, nil
 	}
-	// Connection exist. Update if needed
+	if !metav1.IsControlledBy(connection, op.release) {
+		//nolint:staticcheck // Kubernetes Kind name starts the message
+		return nil, NewReconcileError(fmt.Errorf("Connection '%s' exists and is not controlled by this Release", connectionName), false, "ConnectionOwner")
+	}
+	// Connection exists and is controlled by this Release. Update if needed.
 	op.outputConnectionK8sName[connectionName] = struct{}{} // Mark as non-orphan
-	changed, err := patchConnection(r, op, connection, outputRendered)
+	changed, err := patchConnection(r, op, connection, outputRendered, allowedNamespaces)
 	if err != nil {
 		return nil, NewReconcileError(err, false, "ConnectionPatch")
 	}
@@ -65,11 +159,15 @@ func (r *ReleaseReconciler) handleOutputConnection(op *releaseOperation, connect
 	} else {
 		op.logger.V(1).Info("Connection unchanged", "name", connectionName, "namespace", op.release.Namespace, "output", outputRendered.Name)
 	}
+	phase := connection.Status.Phase
+	if phase == kv1alpha1.ConnectionPhaseReady && !connection.IsReady() {
+		phase = ""
+	}
 	op.outputConnectionByName[outputRendered.Name] = kv1alpha1.ReleaseOutputConnection{
 		Kind:      connection.GetKind(),
 		Name:      connection.Name,
 		Namespace: connection.Namespace,
-		Phase:     connection.Status.Phase,
+		Phase:     phase,
 		Message:   r.outputConnectionMessage(op, connection),
 	}
 	return connection, nil
@@ -77,11 +175,17 @@ func (r *ReleaseReconciler) handleOutputConnection(op *releaseOperation, connect
 
 // outputConnectionMessage gives the reason why the output connection is not
 // ready, computed again as its controller does, and nothing when its phase
-// is READY or empty. The message of its status is not read: it is free text,
-// which can name properties of the values.
-func (r *ReleaseReconciler) outputConnectionMessage(op *releaseOperation, connection kv1alpha1.ConnectionFacade) string {
-	if phase := connection.GetStatusPhase(); phase == "" || phase == kv1alpha1.ConnectionPhaseReady {
+// is READY (for its current generation) or empty. The message of its status
+// is not read: it is free text, which can name properties of the values.
+func (r *ReleaseReconciler) outputConnectionMessage(op *releaseOperation, connection *kv1alpha1.Connection) string {
+	if connection.Status.Phase == "" || connection.IsReady() {
 		return ""
+	}
+	if connection.Status.Phase == kv1alpha1.ConnectionPhaseReady {
+		return ""
+	}
+	if err := kv1alpha1.ValidateAllowedNamespaces(connection.Spec.AllowedNamespaces); err != nil {
+		return err.Error()
 	}
 	contract, err := findContract(op.ctx, r, connection)
 	if err != nil {
@@ -102,33 +206,29 @@ func (r *ReleaseReconciler) uncheckedConnection() string {
 	return "not checked, as the connections feature gate is off"
 }
 
-func patchConnection(r *ReleaseReconciler, op *releaseOperation, connection *kv1alpha1.Connection, outputRendered *kubopackage.OutputRendered) (bool, error) {
+func patchConnection(r *ReleaseReconciler, op *releaseOperation, connection *kv1alpha1.Connection, outputRendered *kubopackage.OutputRendered, allowedNamespaces kv1alpha1.AllowedNamespaces) (bool, error) {
 	// Store original generation to detect changes
 	originalGeneration := connection.Generation
 
-	// Create a deep copy for the patch operation
-	patch := client.MergeFrom(connection.DeepCopy())
+	patch := mergeFromWithUID(connection)
 
-	// Populate the HelmRelease with updated configuration
-	err := PopulateConnection(connection, outputRendered)
+	err := PopulateConnection(connection, outputRendered, allowedNamespaces)
 	if err != nil {
 		return false, fmt.Errorf("failed to populate its Connection: %w", err)
 	}
 
-	// Apply the patch
 	err = r.Patch(op.ctx, connection, patch)
 	if err != nil {
 		return false, fmt.Errorf("error while patching its Connection: %s", apiError(err))
 	}
-	// Check if the generation changed to determine if an update occurred
 	return originalGeneration != connection.Generation, nil
 }
 
-func (r *ReleaseReconciler) createConnection(op *releaseOperation, outputRendered *kubopackage.OutputRendered, connectionName string) (*kv1alpha1.Connection, error) {
+func (r *ReleaseReconciler) createConnection(op *releaseOperation, outputRendered *kubopackage.OutputRendered, allowedNamespaces kv1alpha1.AllowedNamespaces, connectionName string) (*kv1alpha1.Connection, error) {
 	connection := &kv1alpha1.Connection{}
 	connection.SetName(connectionName)
 	connection.SetNamespace(op.release.Namespace)
-	err := PopulateConnection(connection, outputRendered)
+	err := PopulateConnection(connection, outputRendered, allowedNamespaces)
 	if err != nil {
 		return nil, fmt.Errorf("failed to populate its Connection: %w", err)
 	}
@@ -139,16 +239,10 @@ func (r *ReleaseReconciler) createConnection(op *releaseOperation, outputRendere
 	if err = r.Create(op.ctx, connection); err != nil {
 		return nil, fmt.Errorf("error while creating its Connection: %s", apiError(err))
 	}
-	// This will be set by the connection controller
-	//connection.Status.Parent = op.release.Name
-	//err = r.Status().Update(op.ctx, connection)
-	//if err != nil {
-	//	return fmt.Errorf("error while setting status on connection '%s': %w", connectionName, err)
-	//}
 	return connection, nil
 }
 
-func PopulateConnection(connection *kv1alpha1.Connection, outputRendered *kubopackage.OutputRendered) error {
+func PopulateConnection(connection *kv1alpha1.Connection, outputRendered *kubopackage.OutputRendered, allowedNamespaces kv1alpha1.AllowedNamespaces) error {
 	valuesTxt, err := json.Marshal(outputRendered.Values)
 	if err != nil {
 		return fmt.Errorf("could not encode the values: %w", err)
@@ -158,6 +252,7 @@ func PopulateConnection(connection *kv1alpha1.Connection, outputRendered *kubopa
 	connection.Spec.Description = outputRendered.Description
 	connection.Spec.Priority = outputRendered.Priority
 	connection.Spec.OutputName = outputRendered.Name
+	connection.Spec.AllowedNamespaces = slices.Clone(allowedNamespaces)
 	return nil
 }
 

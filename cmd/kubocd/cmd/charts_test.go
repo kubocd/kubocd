@@ -41,6 +41,8 @@ import (
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"sigs.k8s.io/yaml"
+
+	kubocdv1alpha1 "kubocd/api/v1alpha1"
 )
 
 // renderChart renders the chart of helm/<name> as the release of that name,
@@ -973,6 +975,128 @@ func TestChartsMetricsHonorNameAndNamespaceOverrides(t *testing.T) {
 					t.Errorf("reader binding lost annotations: %v", binding.Annotations)
 				}
 			})
+		}
+	}
+}
+
+func TestControllerChartFeatureGateReplicationsGuard(t *testing.T) {
+	_, err := renderReleaseResult(t, "kubocd-ctrl", "kubocd-ctrl", "kubocd", func(v map[string]interface{}) {
+		gates := v["controller"].(map[string]interface{})["featureGates"].(map[string]interface{})
+		gates["replications"] = true
+	})
+	if err == nil || !strings.Contains(err.Error(), "replications") {
+		t.Fatalf("replications=true: got err %v, want failure mentioning replications", err)
+	}
+	docs := renderRelease(t, "kubocd-ctrl", "kubocd-ctrl", "kubocd", func(v map[string]interface{}) {
+		gates := v["controller"].(map[string]interface{})["featureGates"].(map[string]interface{})
+		gates["connections"] = true
+		gates["replications"] = false
+	})
+	args := deploymentOf(t, docs).Spec.Template.Spec.Containers[0].Args
+	for _, arg := range args {
+		if strings.Contains(arg, "replications") {
+			t.Errorf("Deployment args unexpectedly contain removed replications gate: %v", args)
+		}
+	}
+	if !slices.Contains(args, "--featureGates=connections=true") {
+		t.Errorf("Deployment args missing --featureGates=connections=true: %v", args)
+	}
+}
+
+func TestControllerChartContextsAllowedNamespaces(t *testing.T) {
+	docs := renderChart(t, "kubocd-ctrl", func(v map[string]interface{}) {
+		v["contexts"] = []interface{}{
+			map[string]interface{}{
+				"name":              "shared-ctx",
+				"namespace":         "kubocd",
+				"allowedNamespaces": []interface{}{"team-a", "team-b"},
+				"context":           map[string]interface{}{"env": "prod"},
+			},
+		}
+	})
+	ctxObj := &kubocdv1alpha1.Context{}
+	decodeStrict(t, docs, "Context", "shared-ctx", ctxObj)
+	if !slices.Equal(ctxObj.Spec.AllowedNamespaces, kubocdv1alpha1.AllowedNamespaces{"team-a", "team-b"}) {
+		t.Fatalf("got allowedNamespaces %v, want [team-a team-b]", ctxObj.Spec.AllowedNamespaces)
+	}
+}
+
+func TestWebhookChartCertificateAnnotationAndEmptyRBAC(t *testing.T) {
+	docs := renderRelease(t, "kubocd-wh", "kubocd-wh", "kubocd", func(v map[string]interface{}) {
+		wh := v["webhook"].(map[string]interface{})
+		wh["certificateName"] = "custom-cert"
+		wh["secretName"] = "custom-secret"
+	})
+	cfg := admissionregistrationv1.ValidatingWebhookConfiguration{}
+	decodeStrict(t, docs, "ValidatingWebhookConfiguration", "kubocd-wh-webhook-validating-webhook-configuration", &cfg)
+	if got := cfg.Annotations["cert-manager.io/inject-ca-from"]; got != "kubocd/custom-cert" {
+		t.Errorf("cert-manager.io/inject-ca-from = %q, want %q", got, "kubocd/custom-cert")
+	}
+	role := rbacv1.ClusterRole{}
+	decodeStrict(t, docs, "ClusterRole", "kubocd-wh-webhook", &role)
+	if len(role.Rules) != 0 {
+		t.Errorf("webhook ClusterRole must have empty rules, got %+v", role.Rules)
+	}
+}
+
+func TestChartCRDsMatchConfigCRDBases(t *testing.T) {
+	basesDir := filepath.Join("..", "..", "..", "config", "crd", "bases")
+	entries, err := os.ReadDir(basesDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantCRDs := map[string]map[string]interface{}{}
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".yaml") {
+			continue
+		}
+		raw, err := os.ReadFile(filepath.Join(basesDir, entry.Name()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var doc map[string]interface{}
+		if err := yaml.Unmarshal(raw, &doc); err != nil {
+			t.Fatalf("%s: %v", entry.Name(), err)
+		}
+		meta, _ := doc["metadata"].(map[string]interface{})
+		name, _ := meta["name"].(string)
+		wantCRDs[name] = doc
+	}
+	wantNames := []string{
+		"claims.kubocd.kubotal.io",
+		"clustercontracts.kubocd.kubotal.io",
+		"configs.kubocd.kubotal.io",
+		"connections.kubocd.kubotal.io",
+		"contexts.kubocd.kubotal.io",
+		"contracts.kubocd.kubotal.io",
+		"releases.kubocd.kubotal.io",
+	}
+	if gotNames := slices.Sorted(maps.Keys(wantCRDs)); !slices.Equal(gotNames, wantNames) {
+		t.Fatalf("config/crd/bases CRDs = %v, want %v", gotNames, wantNames)
+	}
+	rawBundle, err := os.ReadFile(filepath.Join("..", "..", "..", "helm", "kubocd-ctrl", "crds", "crds.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotCRDs := map[string]map[string]interface{}{}
+	for _, docStr := range releaseutil.SplitManifests(string(rawBundle)) {
+		var doc map[string]interface{}
+		if err := yaml.Unmarshal([]byte(docStr), &doc); err != nil {
+			t.Fatal(err)
+		}
+		if doc["kind"] != "CustomResourceDefinition" {
+			continue
+		}
+		meta, _ := doc["metadata"].(map[string]interface{})
+		name, _ := meta["name"].(string)
+		gotCRDs[name] = doc
+	}
+	if gotNames := slices.Sorted(maps.Keys(gotCRDs)); !slices.Equal(gotNames, wantNames) {
+		t.Fatalf("helm/kubocd-ctrl/crds/crds.yaml CRDs = %v, want %v", gotNames, wantNames)
+	}
+	for _, name := range wantNames {
+		if !reflect.DeepEqual(gotCRDs[name], wantCRDs[name]) {
+			t.Errorf("CRD %s in helm/kubocd-ctrl/crds/crds.yaml differs from config/crd/bases", name)
 		}
 	}
 }

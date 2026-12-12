@@ -101,51 +101,61 @@ func HandleParameters(release *kv1alpha1.Release, kcontext map[string]interface{
 
 // ComputeContext is aimed to be called by this reconciler, but also by the render CLI command
 func ComputeContext(ctx context.Context, k8sClient client.Client, release *kv1alpha1.Release, store configstore.ConfigStore, defaultContext map[string]interface{}) (map[string]interface{}, []kv1alpha1.NamespacedName, ReconcileError) {
+	type contextEntry struct {
+		ref               kv1alpha1.NamespacedName
+		optional          bool
+		isPlatformDefault bool
+	}
 
-	optionalContexts := make(map[kv1alpha1.NamespacedName]bool)
-
-	contextList := make([]kv1alpha1.NamespacedName, 0, 3)
+	contextList := make([]contextEntry, 0, 3)
 	if !release.Spec.SkipDefaultContext {
-		contextList = append(contextList, store.GetDefaultContexts()...)
+		for _, defCtx := range store.GetDefaultContexts() {
+			contextList = append(contextList, contextEntry{ref: defCtx, isPlatformDefault: true})
+		}
 		for _, nsContextName := range store.GetDefaultNamespaceContexts() {
 			nsContext := kv1alpha1.NamespacedName{
 				Namespace: release.GetNamespace(),
 				Name:      nsContextName,
 			}
-			contextList = append(contextList, nsContext)
-			optionalContexts[nsContext] = true
+			contextList = append(contextList, contextEntry{ref: nsContext, optional: true})
 		}
 	}
-	contextList = append(contextList, release.Spec.Contexts...)
+	for _, ref := range release.Spec.Contexts {
+		if ref.Namespace == "" {
+			ref.Namespace = release.GetNamespace()
+		}
+		contextList = append(contextList, contextEntry{ref: ref})
+	}
 	effectiveContextList := make([]kv1alpha1.NamespacedName, 0, len(contextList))
 	resultContext := defaultContext
-	for _, contextRef := range contextList {
+	for _, entry := range contextList {
 		contextObj := &kv1alpha1.Context{}
-		err := k8sClient.Get(ctx, contextRef.ToObjectKey(), contextObj)
+		err := k8sClient.Get(ctx, entry.ref.ToObjectKey(), contextObj)
 		if err != nil {
 			if k8serrors.IsNotFound(err) {
-				if optionalContexts[contextRef] {
+				if entry.optional {
 					continue // This specific context may not exist. This is not an error
-				} else {
-					return nil, nil, NewReconcileError(fmt.Errorf("context '%s' not found", contextRef.String()), true, "ContextNotFound")
 				}
-			} else {
-				return nil, nil, NewReconcileError(err, false, "ContextRetrieval")
+				return nil, nil, NewReconcileError(fmt.Errorf("context '%s' not found or not accessible", entry.ref.String()), true, "ContextNotFound")
 			}
+			return nil, nil, NewReconcileError(err, false, "ContextRetrieval")
+		}
+		if !entry.isPlatformDefault && !contextObj.AllowsNamespace(release.GetNamespace()) {
+			return nil, nil, NewReconcileError(fmt.Errorf("context '%s' not found or not accessible", entry.ref.String()), true, "ContextNotFound")
 		}
 		if contextObj.Status.Phase != kv1alpha1.ContextPhaseReady {
-			return nil, nil, NewReconcileError(fmt.Errorf("context '%s' is in error", contextRef.String()), true, "ContextRetrieval")
+			return nil, nil, NewReconcileError(fmt.Errorf("context '%s' is in error", entry.ref.String()), true, "ContextRetrieval")
 		}
 		// OK. Merge our info on top
-		ctx := contextObj.Status.Context
-		if ctx == nil {
-			ctx = contextObj.Spec.Context
+		ctxData := contextObj.Status.Context
+		if ctxData == nil {
+			ctxData = contextObj.Spec.Context
 		}
-		resultContext, err = mergeContext(resultContext, ctx)
+		resultContext, err = mergeContext(resultContext, ctxData)
 		if err != nil {
 			return nil, nil, NewReconcileError(fmt.Errorf("unable to merge context: %w", err), true, "ContextMerge")
 		}
-		effectiveContextList = append(effectiveContextList, contextRef)
+		effectiveContextList = append(effectiveContextList, entry.ref)
 	}
 	return resultContext, effectiveContextList, nil
 }

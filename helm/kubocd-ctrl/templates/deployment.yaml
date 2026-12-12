@@ -77,9 +77,16 @@ spec:
             {{- if .Values.controller.allowDNSLookups }}
             - --allowDNSLookups=true
             {{- end }}
+            {{- $featureGates := .Values.controller.featureGates | default dict }}
+            {{- if hasKey $featureGates "replications" }}
+              {{- $rep := index $featureGates "replications" }}
+              {{- if and (not (empty $rep)) (ne (lower (toString $rep)) "false") }}
+                {{- fail "controller.featureGates.replications was removed in v0.6.0. Migrate and delete Replication resources before upgrading, then remove controller.featureGates.replications from your Helm values." }}
+              {{- end }}
+            {{- end }}
             {{- $gates := list }}
-            {{- range $name, $enabled := .Values.controller.featureGates }}
-            {{- $gates = append $gates (printf "%s=%v" $name $enabled) }}
+            {{- if hasKey $featureGates "connections" }}
+              {{- $gates = append $gates (printf "connections=%v" (default false (index $featureGates "connections"))) }}
             {{- end }}
             {{- if $gates }}
             - --featureGates={{ join "," $gates }}

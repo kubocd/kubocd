@@ -59,20 +59,30 @@ func TestGenerateRefKindConnection(t *testing.T) {
 	}
 }
 
-func TestGenerateRefKindClusterConnection(t *testing.T) {
-	params := map[string]interface{}{"metadataDb": "kcd-shared-postgres"}
+func TestGenerateCrossNamespaceRef(t *testing.T) {
+	params := map[string]interface{}{"metadataDb": "platform/kcd-shared-postgres"}
 	decl := refDecl([]string{"metadataDb"}, "database-server", true)
-	decl.KindFilter = "ClusterConnection"
 	gen, _, err := GenerateRefInputs([]kuboschema.ConnectionDecl{decl}, nil, params, nil, "okdp", nil)
 	if err != nil {
 		t.Fatalf("generate failed: %v", err)
 	}
-	if len(gen) != 1 || gen[0].Kind != kv1alpha1.KindClusterConnection {
+	if len(gen) != 1 || gen[0].Kind != kv1alpha1.KindConnection ||
+		gen[0].ConnectionRef.Namespace != "platform" || gen[0].ConnectionRef.Name != "kcd-shared-postgres" {
 		t.Fatalf("unexpected generated input: %+v", gen)
 	}
-	// Cluster-scoped: no namespace, as the hand-written stanza forbids the pair
-	if gen[0].ConnectionRef.Namespace != "" {
-		t.Errorf("a ClusterConnection ref must not carry a namespace, got '%s'", gen[0].ConnectionRef.Namespace)
+}
+
+func TestGenerateInvalidRefRejected(t *testing.T) {
+	for _, bad := range []string{"/pg", "platform/", "a/b/c", "BAD/pg", "platform/BAD", "platform/a..b"} {
+		params := map[string]interface{}{"metadataDb": bad}
+		decl := refDecl([]string{"metadataDb"}, "database-server", true)
+		_, _, err := GenerateRefInputs([]kuboschema.ConnectionDecl{decl}, nil, params, nil, "okdp", nil)
+		if err == nil {
+			t.Errorf("bad ref %q was accepted", bad)
+		}
+		if err != nil && strings.Contains(err.Error(), bad) {
+			t.Errorf("error %q quoted bad ref %q", err.Error(), bad)
+		}
 	}
 }
 
@@ -84,24 +94,25 @@ func TestGenerateRefWithoutKind(t *testing.T) {
 	if err != nil {
 		t.Fatalf("generate failed: %v", err)
 	}
-	if len(gen) != 1 || gen[0].Kind != "" || gen[0].ConnectionRef.Namespace != "okdp" {
-		t.Fatalf("no kind declared: dual lookup and namespace expected, got %+v", gen)
+	if len(gen) != 1 || gen[0].Kind != kv1alpha1.KindConnection || gen[0].ConnectionRef.Namespace != "okdp" {
+		t.Fatalf("expected Connection kind and release namespace, got %+v", gen)
 	}
 }
 
-func TestGenerateContextRefKind(t *testing.T) {
+func TestGenerateContextRefCrossNamespace(t *testing.T) {
 	context := map[string]interface{}{
-		"platform": map[string]interface{}{"oidc": "kcd-keycloak-oidc"},
+		"platform": map[string]interface{}{"oidc": "platform/kcd-keycloak-oidc"},
 	}
 	decl := refDecl([]string{"platform", "oidc"}, "oidc", true)
-	decl.KindFilter = "ClusterConnection"
+	decl.KindFilter = "Connection"
 	gen, _, err := GenerateRefInputs(nil, []kuboschema.ConnectionDecl{decl},
 		map[string]interface{}{}, context, "okdp", nil)
 	if err != nil {
 		t.Fatalf("generate failed: %v", err)
 	}
 	if len(gen) != 1 || gen[0].Alias != "context.platform.oidc" ||
-		gen[0].Kind != kv1alpha1.KindClusterConnection || gen[0].ConnectionRef.Namespace != "" {
+		gen[0].Kind != kv1alpha1.KindConnection || gen[0].ConnectionRef.Namespace != "platform" ||
+		gen[0].ConnectionRef.Name != "kcd-keycloak-oidc" {
 		t.Fatalf("unexpected generated input: %+v", gen)
 	}
 }

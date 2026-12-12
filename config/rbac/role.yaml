@@ -7,18 +7,6 @@ rules:
 - apiGroups:
   - ""
   resources:
-  - configmaps
-  - secrets
-  verbs:
-  - create
-  - delete
-  - get
-  - list
-  - update
-  - watch
-- apiGroups:
-  - ""
-  resources:
   - events
   verbs:
   - create
@@ -38,7 +26,6 @@ rules:
   - kubocd.kubotal.io
   resources:
   - claims
-  - clusterconnections
   - connections
   verbs:
   - create
@@ -51,11 +38,9 @@ rules:
   - kubocd.kubotal.io
   resources:
   - claims/status
-  - clusterconnections/status
   - clustercontracts/status
   - connections/status
   - contracts/status
-  - replications/status
   verbs:
   - patch
 - apiGroups:
@@ -81,7 +66,6 @@ rules:
   - kubocd.kubotal.io
   resources:
   - releases
-  - replications
   verbs:
   - get
   - list

@@ -28,8 +28,10 @@ image:
 
 contexts: []
 #  - name: # TBD
-#    namespace: # Default to .Release.namespace
-#    description: #TBD
+#    namespace: # Required
+#    description: # TBD
+#    protected: false
+#    allowedNamespaces: []
 #    parents: []
 #    context: {}
 
@@ -42,8 +44,12 @@ config:
   #      certSecretRef:
   #        name: # TBD
   #     # Other OciRepositorySpec elements
+    # Roles treated as satisfied cluster-wide, independently of any Release.
     clusterRoles: []
   #    - storage
+    # Namespaces whose Releases may satisfy role dependencies in other namespaces (empty by default, platform-admin only).
+    trustedRoleNamespaces: []
+  #    - kubocd-infra
     defaultContexts: []
   #    - name: cluster
   #      namespace: contexts
@@ -201,8 +207,8 @@ controller:
 
   # -- Hooks for specific configuration. Leave as is for standard usage
   extraEnv:
-  # CEL limits per condition evaluation; 0 disables that limit, negative values are refused.
-  # additionalArgs: ["--conditionCelCostLimit=1000000", "--conditionCelTimeout=1s"]
+  # Additional CLI flags passed directly to the controller command.
+  # additionalArgs: ["--maxPackageArtifactSize=52428800"]
   additionalArgs: []
   disableProbes: false
   extraVolumes: []
@@ -237,11 +243,8 @@ controller:
   # use for production and be ready to modify any application using one of these features.
   #
   # NB: The CRDs of a gated feature are always installed, as helm does not allow conditional CRDs. So a gate only
-  # controls the controller: with 'connections: false', (Cluster)Connection resources can be created, but are never
+  # controls the controller: with 'connections: false', Connection resources can be created, but are never
   # reconciled, and so never used by a Release.
   featureGates:
     # Activate the Contract/Connection subsystem, allowing a Release to publish and consume services.
     connections: false
-    # Activate the Replication subsystem, allowing a Secret/ConfigMap to be copied in other namespaces.
-    # NB: When on, the controller watches Secrets and ConfigMaps cluster wide.
-    replications: false

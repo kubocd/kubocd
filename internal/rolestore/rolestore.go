@@ -18,6 +18,7 @@ package rolestore
 
 import (
 	"kubocd/internal/configstore"
+	"slices"
 	"sync"
 
 	"github.com/go-logr/logr"
@@ -32,7 +33,7 @@ type RoleStore interface {
 
 type roleStore struct {
 	mutex          sync.Mutex
-	rolesByRelease map[string][]string
+	rolesByRelease map[types.NamespacedName][]string
 	configStore    configstore.ConfigStore
 	logger         logr.Logger
 }
@@ -43,7 +44,7 @@ func New(configStore configstore.ConfigStore, logger logr.Logger) RoleStore {
 	return &roleStore{
 		configStore:    configStore,
 		logger:         logger,
-		rolesByRelease: make(map[string][]string),
+		rolesByRelease: make(map[types.NamespacedName][]string),
 	}
 }
 
@@ -52,12 +53,13 @@ func (store *roleStore) isDependencyOK(configuration configstore.Configuration, 
 		store.logger.V(1).Info("dependency OK (cluster role)", "dependency", dependency, "requester", requester.String())
 		return true
 	}
-	for rel, roles := range store.rolesByRelease {
-		for _, r := range roles {
-			if r == dependency {
-				store.logger.V(1).Info("dependency OK", "dependency", dependency, "provider", rel, "requester", requester.String())
-				return true
-			}
+	for provider, roles := range store.rolesByRelease {
+		if provider.Namespace != requester.Namespace && !configuration.IsTrustedRoleNamespace(provider.Namespace) {
+			continue
+		}
+		if slices.Contains(roles, dependency) {
+			store.logger.V(1).Info("dependency OK", "dependency", dependency, "provider", provider.String(), "requester", requester.String())
+			return true
 		}
 	}
 	return false
@@ -82,13 +84,13 @@ func (store *roleStore) MissingDependency(requester types.NamespacedName, depend
 func (store *roleStore) RegisterRelease(namespacedName types.NamespacedName, roles []string) {
 	store.mutex.Lock()
 	defer store.mutex.Unlock()
-	store.rolesByRelease[namespacedName.String()] = roles
+	store.rolesByRelease[namespacedName] = slices.Clone(roles)
 	store.logger.V(1).Info("registered release role(s)", "release", namespacedName, "roles", roles)
 }
 
 func (store *roleStore) UnRegisterRelease(namespacedName types.NamespacedName) {
 	store.mutex.Lock()
 	defer store.mutex.Unlock()
-	delete(store.rolesByRelease, namespacedName.String())
+	delete(store.rolesByRelease, namespacedName)
 	store.logger.V(1).Info("un-registered release role(s)", "release", namespacedName)
 }

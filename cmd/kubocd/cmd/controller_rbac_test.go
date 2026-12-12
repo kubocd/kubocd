@@ -46,13 +46,13 @@ func TestGeneratedControllerRBACMatchesChart(t *testing.T) {
 	assertRBACObjects(t, generated, []string{"ClusterRole/manager-role", "Role/leader-election-role"})
 	chart := renderChart(t, "kubocd-ctrl", func(v map[string]interface{}) {
 		gates := v["controller"].(map[string]interface{})["featureGates"].(map[string]interface{})
-		gates["connections"], gates["replications"] = true, true
+		gates["connections"] = true
 	})
 	generatedMain, chartMain := &rbacv1.ClusterRole{}, &rbacv1.ClusterRole{}
 	decodeStrict(t, generated, "ClusterRole", "manager-role", generatedMain)
 	decodeStrict(t, chart, "ClusterRole", "kubocd-ctrl-controller", chartMain)
 	assertRules(t, generatedMain.Rules, chartMain.Rules)
-	assertRules(t, generatedMain.Rules, controllerRules(true))
+	assertRules(t, generatedMain.Rules, controllerRules())
 	generatedLease, chartLease := &rbacv1.Role{}, &rbacv1.Role{}
 	decodeStrict(t, generated, "Role", "leader-election-role", generatedLease)
 	decodeStrict(t, chart, "Role", "kubocd-ctrl-controller-leader-election", chartLease)
@@ -67,15 +67,16 @@ type authorizationExpectation struct {
 	allowed    bool
 }
 
-func controllerAuthorizationExpectations(replications bool) []authorizationExpectation {
+func controllerAuthorizationExpectations() []authorizationExpectation {
 	allVerbs := strings.Split("get,list,watch,create,update,patch,delete,deletecollection,bind,escalate,impersonate", ",")
-	expected := controllerRules(replications)
-	// Include every removed generated subresource and removed pods access, even ones never granted by the chart.
-	inventory := append(controllerRules(true),
-		rbacRule("", "pods", "list,delete"),
+	expected := controllerRules()
+	// Include every removed resource/subresource and core resource so SAR proves Allowed=false on all of them.
+	inventory := append(slices.Clone(expected),
+		rbacRule("", "secrets,configmaps,pods,namespaces", "get,list,watch,create,update,patch,delete"),
 		rbacRule("kubocd.kubotal.io",
-			"configs/status,configs/finalizers,contexts/finalizers,contracts/finalizers,clustercontracts/finalizers,"+
-				"connections/finalizers,clusterconnections/finalizers,replications/finalizers,claims/finalizers", "update"))
+			"replications,replications/status,clusterconnections,clusterconnections/status,"+
+				"configs/status,configs/finalizers,contexts/finalizers,contracts/finalizers,clustercontracts/finalizers,"+
+				"connections/finalizers,clusterconnections/finalizers,replications/finalizers,claims/finalizers", "get,update"))
 	var result []authorizationExpectation
 	for _, rule := range inventory {
 		for _, resource := range rule.Resources {
@@ -89,7 +90,7 @@ func controllerAuthorizationExpectations(replications bool) []authorizationExpec
 				}
 				name, subresource, _ := strings.Cut(resource, "/")
 				ns := "rbac-foreign"
-				if strings.HasPrefix(name, "cluster") {
+				if strings.HasPrefix(name, "cluster") || name == "namespaces" {
 					ns = ""
 				}
 				result = append(result, authorizationExpectation{attributes: authorizationv1.ResourceAttributes{
@@ -149,61 +150,59 @@ func TestControllerChartAuthorization(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, connections := range []bool{false, true} {
-		for _, replications := range []bool{false, true} {
-			t.Run(fmt.Sprintf("connections=%t/replications=%t", connections, replications), func(t *testing.T) {
-				release := fmt.Sprintf("auth-%t-%t", connections, replications)
-				docs := renderRelease(t, "kubocd-ctrl", release, "rbac-install", func(v map[string]interface{}) {
-					gates := v["controller"].(map[string]interface{})["featureGates"].(map[string]interface{})
-					gates["connections"], gates["replications"] = connections, replications
-				})
-				installControllerRBAC(t, api, docs)
-				subject := "system:serviceaccount:rbac-install:" + release + "-controller"
-				check := func(ctx context.Context, expectation authorizationExpectation) error {
-					review, err := reviewer.AuthorizationV1().SubjectAccessReviews().Create(ctx, &authorizationv1.SubjectAccessReview{
-						Spec: authorizationv1.SubjectAccessReviewSpec{User: subject,
-							Groups: []string{"system:serviceaccounts",
-								"system:serviceaccounts:rbac-install", "system:authenticated"},
-							ResourceAttributes: &expectation.attributes},
-					}, metav1.CreateOptions{})
-					if err != nil {
-						return err
-					}
-					if review.Status.EvaluationError != "" {
-						return fmt.Errorf("SAR evaluation: %s", review.Status.EvaluationError)
-					}
-					if review.Status.Allowed != expectation.allowed {
-						return fmt.Errorf("%+v allowed=%t, want %t: %s", expectation.attributes,
-							review.Status.Allowed, expectation.allowed, review.Status.Reason)
-					}
-					return nil
-				}
-				expectations := controllerAuthorizationExpectations(replications)
-				ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-				defer cancel()
-				var last error
-				err := wait.PollUntilContextCancel(ctx, 50*time.Millisecond, true, func(ctx context.Context) (bool, error) {
-					for _, expectation := range expectations {
-						if !expectation.allowed {
-							continue
-						}
-						if last = check(ctx, expectation); last != nil {
-							return false, nil
-						}
-					}
-					return true, nil
-				})
+		t.Run(fmt.Sprintf("connections=%t", connections), func(t *testing.T) {
+			release := fmt.Sprintf("auth-%t", connections)
+			docs := renderRelease(t, "kubocd-ctrl", release, "rbac-install", func(v map[string]interface{}) {
+				gates := v["controller"].(map[string]interface{})["featureGates"].(map[string]interface{})
+				gates["connections"] = connections
+			})
+			installControllerRBAC(t, api, docs)
+			subject := "system:serviceaccount:rbac-install:" + release + "-controller"
+			check := func(ctx context.Context, expectation authorizationExpectation) error {
+				review, err := reviewer.AuthorizationV1().SubjectAccessReviews().Create(ctx, &authorizationv1.SubjectAccessReview{
+					Spec: authorizationv1.SubjectAccessReviewSpec{User: subject,
+						Groups: []string{"system:serviceaccounts",
+							"system:serviceaccounts:rbac-install", "system:authenticated"},
+						ResourceAttributes: &expectation.attributes},
+				}, metav1.CreateOptions{})
 				if err != nil {
-					t.Fatalf("RBAC did not propagate within 30s: %v; last: %v", err, last)
+					return err
 				}
+				if review.Status.EvaluationError != "" {
+					return fmt.Errorf("SAR evaluation: %s", review.Status.EvaluationError)
+				}
+				if review.Status.Allowed != expectation.allowed {
+					return fmt.Errorf("%+v allowed=%t, want %t: %s", expectation.attributes,
+						review.Status.Allowed, expectation.allowed, review.Status.Reason)
+				}
+				return nil
+			}
+			expectations := controllerAuthorizationExpectations()
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			var last error
+			err := wait.PollUntilContextCancel(ctx, 50*time.Millisecond, true, func(ctx context.Context) (bool, error) {
 				for _, expectation := range expectations {
-					if expectation.allowed {
+					if !expectation.allowed {
 						continue
 					}
-					if err := check(ctx, expectation); err != nil {
-						t.Fatal(err)
+					if last = check(ctx, expectation); last != nil {
+						return false, nil
 					}
 				}
+				return true, nil
 			})
-		}
+			if err != nil {
+				t.Fatalf("RBAC did not propagate within 30s: %v; last: %v", err, last)
+			}
+			for _, expectation := range expectations {
+				if expectation.allowed {
+					continue
+				}
+				if err := check(ctx, expectation); err != nil {
+					t.Fatal(err)
+				}
+			}
+		})
 	}
 }

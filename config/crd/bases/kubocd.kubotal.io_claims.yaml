@@ -81,7 +81,9 @@ spec:
                 properties:
                   connection:
                     description: An existing Connection, in the namespace of the claim
+                    maxLength: 253
                     minLength: 1
+                    pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
                     type: string
                   provisioner:
                     description: A provisioner, which creates the resource and the

@@ -35,7 +35,6 @@ import (
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
-	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/yaml"
@@ -60,15 +59,7 @@ func (h *testInputHelper) FindConnectionsFromContract(ctx context.Context, names
 	return result, nil
 }
 
-func (h *testInputHelper) FindClusterConnectionsFromContract(context.Context, string) ([]kv1alpha1.ClusterConnection, ReconcileError) {
-	return nil, nil
-}
-
-func (h *testInputHelper) FindOutputConnectionsFromRelease(context.Context, types.NamespacedName) ([]kv1alpha1.Connection, ReconcileError) {
-	return nil, nil
-}
-
-func (h *testInputHelper) FindOutputClusterConnectionsFromRelease(context.Context, types.NamespacedName) ([]kv1alpha1.ClusterConnection, ReconcileError) {
+func (h *testInputHelper) FindOutputConnectionsFromRelease(context.Context, *kv1alpha1.Release) ([]kv1alpha1.Connection, ReconcileError) {
 	return nil, nil
 }
 
@@ -163,7 +154,7 @@ func renderRelease(helper BuildInputModelHelper, store configstore.ConfigStore, 
 		return nil, nil, err
 	}
 	inputs = append(inputs, generatedInputs...)
-	result, rerr := BuildInputModel(ctx, helper, inputs)
+	result, rerr := BuildInputModel(ctx, helper, release.Namespace, inputs)
 	if rerr != nil {
 		return nil, nil, rerr
 	}
@@ -227,8 +218,11 @@ func assembledFixture(t *testing.T) (*testInputHelper, configstore.ConfigStore, 
 	t.Helper()
 	clusterContext := &kv1alpha1.Context{
 		ObjectMeta: metav1.ObjectMeta{Name: "cluster", Namespace: "contexts"},
-		Spec:       kv1alpha1.ContextSpec{Context: &apiextensionsv1.JSON{Raw: []byte(`{"domain":"example.com"}`)}},
-		Status:     kv1alpha1.ContextStatus{Phase: kv1alpha1.ContextPhaseReady},
+		Spec: kv1alpha1.ContextSpec{
+			AllowedNamespaces: kv1alpha1.AllowedNamespaces{"apps"},
+			Context:           &apiextensionsv1.JSON{Raw: []byte(`{"domain":"example.com"}`)},
+		},
+		Status: kv1alpha1.ContextStatus{Phase: kv1alpha1.ContextPhaseReady},
 	}
 	helper := newTestHelper(t, clusterContext,
 		readyConnection("pg", "database", `{"host":"pg.apps.svc","port":5432}`),

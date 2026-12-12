@@ -89,8 +89,8 @@ var _ = Describe("Release with a duration out of range", func() {
 
 		informers, err := cache.New(cfg, cache.Options{Scheme: scheme.Scheme})
 		Expect(err).NotTo(HaveOccurred())
-		Expect(informers.IndexField(sctx, &kv1alpha1.ClusterConnection{}, ReleaseIndexOnOutputClusterConnection, func(o client.Object) []string {
-			return OutputClusterConnectionReleaseKeys(o.(*kv1alpha1.ClusterConnection))
+		Expect(informers.IndexField(sctx, &kv1alpha1.Connection{}, ReleaseIndexOnOutputConnection, func(o client.Object) []string {
+			return OutputConnectionReleaseKeys(o.(*kv1alpha1.Connection))
 		})).To(Succeed())
 		informerCtx, stop := context.WithCancel(sctx)
 		defer stop()

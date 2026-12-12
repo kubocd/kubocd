@@ -38,15 +38,6 @@ resources:
   controller: true
   domain: kubotal.io
   group: kubocd
-  kind: ClusterConnection
-  path: kubocd/api/v1alpha1
-  version: v1alpha1
-- api:
-    crdVersion: v1
-    namespaced: false
-  controller: true
-  domain: kubotal.io
-  group: kubocd
   kind: ClusterContract
   path: kubocd/api/v1alpha1
   version: v1alpha1
@@ -75,15 +66,6 @@ resources:
   domain: kubotal.io
   group: kubocd
   kind: Contract
-  path: kubocd/api/v1alpha1
-  version: v1alpha1
-- api:
-    crdVersion: v1
-    namespaced: true
-  controller: true
-  domain: kubotal.io
-  group: kubocd
-  kind: Replication
   path: kubocd/api/v1alpha1
   version: v1alpha1
 - api:

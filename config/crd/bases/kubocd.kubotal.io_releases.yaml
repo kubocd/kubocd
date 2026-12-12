@@ -147,6 +147,24 @@ spec:
                   - module
                   type: object
                 type: array
+              outputAllowedNamespaces:
+                additionalProperties:
+                  description: |-
+                    AllowedNamespaces lists the namespaces allowed to consume a resource across namespaces.
+                    When omitted or empty, only consumers in the resource's own namespace may access it.
+                  items:
+                    maxLength: 63
+                    minLength: 1
+                    pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
+                    type: string
+                  maxItems: 256
+                  type: array
+                  x-kubernetes-list-type: set
+                description: |-
+                  Namespaces explicitly allowed to consume each managed output Connection of this Release, keyed by output name.
+                  Outputs not listed remain private to the Release namespace.
+                maxProperties: 64
+                type: object
               package:
                 description: The package to deploy
                 properties:
@@ -353,9 +371,8 @@ spec:
                 type: boolean
               targetNamespace:
                 description: |-
-                  The namespace to deploy in. (May also be a partial name for a multi-namespaces package)
-                  Not required, as it can be setup another way, depending on the package
-                  (i.e. the package has a fixed namespace, or several ones).
+                  The namespace to deploy into. Defaults to Release.metadata.namespace.
+                  Passed through to the underlying deployment driver (Flux HelmRelease or Argo CD).
                   Default: Release.metadata.namespace
                 type: string
             required:
@@ -482,8 +499,8 @@ spec:
                 type: integer
               outputConnectionByName:
                 additionalProperties:
-                  description: ReleaseOutputConnection describe the state of a managed
-                    (output) connection or clusterConnection, inside Release status
+                  description: ReleaseOutputConnection describes the state of a managed
+                    output Connection inside Release status.
                   properties:
                     kind:
                       type: string
@@ -494,8 +511,8 @@ spec:
                     namespace:
                       type: string
                     phase:
-                      description: ConnectionPhase is used both for Connection and
-                        ClusterConnection
+                      description: ConnectionPhase describes the validation state
+                        of a Connection.
                       type: string
                   required:
                   - kind

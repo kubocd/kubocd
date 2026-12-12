@@ -35,19 +35,17 @@ import (
 )
 
 /*
-This command displays the relationship between Releases, through their Connection/ClusterConnection.
+This command displays the relationship between Releases, through their Connections.
 
 Such relationships are built as a list of Link, by digging inside the Release and the
-Connection/ClusterConnection of the scope. The scope is a set of namespaces (--namespace, which may
-be repeated) or the whole cluster (--all-namespaces). As they are cluster scoped, ClusterConnection
-are part of all the scopes.
+Connection of the scope. The scope is a set of namespaces (--namespace, which may
+be repeated) or the whole cluster (--all-namespaces).
 
 To find the relationships, the following apply:
 - For a Connection, the parent (source) release is in ownerReferences
-- For a ClusterConnection, the parent (source) release is found in spec.parentRelease
 - For a Release, the input (target) connections are found in status.effectiveInputConnections
 
-Connection/ClusterConnection can also exist 'unmanaged', without any parent. And a connection may be
+Connections can also exist 'unmanaged', without any parent. And a connection may be
 used by no release (Such one is only displayed on request, with --unused). In both cases, the
 corresponding side of the Link is empty.
 */
@@ -79,7 +77,7 @@ type Link struct {
 	Connection struct {
 		Kind      v1alpha1.Kind `json:"kind"`
 		Name      string        `json:"name"`
-		Namespace string        `json:"namespace,omitempty"` // Empty if ClusterConnection
+		Namespace string        `json:"namespace,omitempty"`
 	} `json:"connection"`
 	TargetRelease struct {
 		Name      string `json:"name"`
@@ -136,7 +134,7 @@ var connectionsCmd = &cobra.Command{
 	},
 }
 
-// buildLinks lookup all the Connection/ClusterConnection of the scope and, for each of them, bind
+// buildLinks looks up all Connections in the scope and, for each of them, binds
 // the release which owns it (the source) to the releases using it as input (the targets).
 func buildLinks(ctx context.Context, k8sClient client.Client, releaseName string) ([]Link, error) {
 	releases := make([]v1alpha1.Release, 0)
@@ -152,11 +150,6 @@ func buildLinks(ctx context.Context, k8sClient client.Client, releaseName string
 			return nil, fmt.Errorf("unable to list connections: %w", err)
 		}
 		connections = append(connections, connectionList.Items...)
-	}
-	// ClusterConnection are cluster scoped, so they belong to all scopes
-	clusterConnectionList := &v1alpha1.ClusterConnectionList{}
-	if err := k8sClient.List(ctx, clusterConnectionList); err != nil {
-		return nil, fmt.Errorf("unable to list clusterConnections: %w", err)
 	}
 	// ------------------------------------------ Index the releases using a connection as input, by connection
 	targetsByConnection := make(map[string][]v1alpha1.NamespacedName)
@@ -183,16 +176,6 @@ func buildLinks(ctx context.Context, k8sClient client.Client, releaseName string
 		}
 		links = append(links, linksForConnection(v1alpha1.KindConnection, connection.Namespace, connection.Name,
 			connection.Spec.Contract, source, targetsByConnection)...)
-	}
-	for _, clusterConnection := range clusterConnectionList.Items {
-		// The parent release of a ClusterConnection is explicitly referenced in its spec
-		source := v1alpha1.NamespacedName{}
-		if clusterConnection.Spec.ParentRelease != nil {
-			source.Namespace = clusterConnection.Spec.ParentRelease.Namespace
-			source.Name = clusterConnection.Spec.ParentRelease.Name
-		}
-		links = append(links, linksForConnection(v1alpha1.KindClusterConnection, "", clusterConnection.Name,
-			clusterConnection.Spec.Contract, source, targetsByConnection)...)
 	}
 	// ------------------------------------------ Filter on the release and the contract, if provided
 	filtered := make([]Link, 0, len(links))
@@ -227,7 +210,7 @@ func linksForConnection(kind v1alpha1.Kind, namespace, name, contract string, so
 		links[idx].SourceRelease.Name = source.Name // "" if the connection is unmanaged
 		links[idx].Contract = contract
 		links[idx].Connection.Kind = kind
-		links[idx].Connection.Namespace = namespace // "" if ClusterConnection
+		links[idx].Connection.Namespace = namespace
 		links[idx].Connection.Name = name
 		links[idx].TargetRelease.Namespace = target.Namespace
 		links[idx].TargetRelease.Name = target.Name // "" if the connection is used by nobody
@@ -259,8 +242,7 @@ func scopeNamespaces() []string {
 	return namespaces
 }
 
-// connectionKey identify a connection, as referenced by Release.status.effectiveInputConnections.
-// (namespace is empty for a ClusterConnection)
+// connectionKey identifies a connection, as referenced by Release.status.effectiveInputConnections.
 func connectionKey(kind v1alpha1.Kind, namespace, name string) string {
 	return fmt.Sprintf("%s/%s/%s", kind, namespace, name)
 }
@@ -338,8 +320,7 @@ func displayLinksAsTable(links []Link) error {
 	return table.Render()
 }
 
-// displayNamespacedName render a release reference. The namespace is always displayed, as a release
-// may be outside of the scope. (The source release of a ClusterConnection, typically)
+// displayNamespacedName renders a release reference with its namespace.
 func displayNamespacedName(namespace, name string) string {
 	if name == "" {
 		return "-"
@@ -347,10 +328,7 @@ func displayNamespacedName(namespace, name string) string {
 	return fmt.Sprintf("%s:%s", namespace, name)
 }
 
-// displayConnection render a connection reference. A ClusterConnection is displayed inside brackets.
-func displayConnection(kind v1alpha1.Kind, namespace, name string) string {
-	if kind == v1alpha1.KindClusterConnection {
-		return fmt.Sprintf("[%s]", name)
-	}
+// displayConnection renders a connection reference.
+func displayConnection(_ v1alpha1.Kind, namespace, name string) string {
 	return displayNamespacedName(namespace, name)
 }

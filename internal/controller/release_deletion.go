@@ -52,7 +52,7 @@ func (r *ReleaseReconciler) reader() client.Reader {
 // reconcileDelete runs one pass of the deletion of a Release that holds the finalizer of KuboCD, in this order:
 //   - the child HelmReleases, the dependent ones before the ones they depend on, while the Flux sources and the
 //     chart folder they install from stay in place.
-//   - once they are gone, the Claims, output Connections and ClusterConnections, HelmRepository and OCIRepository of
+//   - once they are gone, the Claims, output Connections, HelmRepository and OCIRepository of
 //     the Release.
 //   - the chart folder, then the finalizer.
 //
@@ -219,58 +219,9 @@ func blockedHelmReleases(dependencies map[string][]string) map[string]bool {
 	return blocked
 }
 
-// isOutputClusterConnectionOf reports whether clusterConnection lists release as its parent Release.
-func isOutputClusterConnectionOf(clusterConnection *kv1alpha1.ClusterConnection, release *kv1alpha1.Release) bool {
-	parent := clusterConnection.Spec.ParentRelease
-	return parent != nil && parent.Namespace == release.Namespace && parent.Name == release.Name
-}
-
-// outputClusterConnections lists around the cache the ClusterConnections whose parent is the Release.
-func (r *ReleaseReconciler) outputClusterConnections(op *releaseOperation) ([]kv1alpha1.ClusterConnection, error) {
-	list := &kv1alpha1.ClusterConnectionList{}
-	if err := r.reader().List(op.ctx, list); err != nil {
-		return nil, fmt.Errorf("could not list the ClusterConnections of the Release: %s", apiError(err))
-	}
-	clusterConnections := make([]kv1alpha1.ClusterConnection, 0)
-	for i := range list.Items {
-		if isOutputClusterConnectionOf(&list.Items[i], op.release) {
-			clusterConnections = append(clusterConnections, list.Items[i])
-		}
-	}
-	return clusterConnections, nil
-}
-
-// deleteOutputClusterConnections lists and deletes the ClusterConnections that the Release created, and returns the
-// matched ClusterConnections and the first error once each deletion is tried.
-func (r *ReleaseReconciler) deleteOutputClusterConnections(op *releaseOperation) ([]kv1alpha1.ClusterConnection, error) {
-	clusterConnections, err := r.outputClusterConnections(op)
-	if err != nil {
-		return nil, err
-	}
-	var failed error
-	for i := range clusterConnections {
-		clusterConnection := &clusterConnections[i]
-		if !clusterConnection.DeletionTimestamp.IsZero() {
-			continue
-		}
-		err := r.Delete(op.ctx, clusterConnection, client.Preconditions{UID: &clusterConnection.UID})
-		if err := client.IgnoreNotFound(err); err != nil {
-			op.logger.Error(errors.New(apiError(err)), "Failed to delete ClusterConnection", "clusterConnection", clusterConnection.Name)
-			if failed == nil {
-				failed = fmt.Errorf("could not delete the ClusterConnections of the Release: %s", apiError(err))
-			}
-		}
-	}
-	return clusterConnections, failed
-}
-
-// deleteOtherChildren deletes the Claims, output Connections and ClusterConnections, HelmRepository and
+// deleteOtherChildren deletes the Claims, output Connections, HelmRepository and
 // OCIRepository of the Release, and returns those still present, as '<Kind> <name>'.
 func (r *ReleaseReconciler) deleteOtherChildren(op *releaseOperation) ([]string, error) {
-	clusterConnections, err := r.deleteOutputClusterConnections(op)
-	if err != nil {
-		return nil, err
-	}
 	claims := &kv1alpha1.ClaimList{}
 	if err := r.reader().List(op.ctx, claims, client.InNamespace(op.release.Namespace)); err != nil {
 		return nil, fmt.Errorf("could not list the Claims of the Release: %s", apiError(err))
@@ -315,13 +266,12 @@ func (r *ReleaseReconciler) deleteOtherChildren(op *releaseOperation) ([]string,
 	if failed != nil {
 		return nil, failed
 	}
-	return r.presentChildren(op, children, clusterConnections)
+	return r.presentChildren(op, children)
 }
 
-// presentChildren returns, as '<Kind> <name>', the children the Release controls that are still present, including
-// its ClusterConnections. Each Get uses a fresh empty object so absent JSON fields cannot leave stale metadata.
-func (r *ReleaseReconciler) presentChildren(op *releaseOperation, children []client.Object,
-	clusterConnections []kv1alpha1.ClusterConnection) ([]string, error) {
+// presentChildren returns, as '<Kind> <name>', the children the Release controls that are still present.
+// Each Get uses a fresh empty object so absent JSON fields cannot leave stale metadata.
+func (r *ReleaseReconciler) presentChildren(op *releaseOperation, children []client.Object) ([]string, error) {
 	present := make([]string, 0)
 	for _, child := range children {
 		if !metav1.IsControlledBy(child, op.release) {
@@ -333,16 +283,6 @@ func (r *ReleaseReconciler) presentChildren(op *releaseOperation, children []cli
 			present = append(present, fmt.Sprintf("%s %s", childKind(fresh), fresh.GetName()))
 		} else if err != nil && !apierrors.IsNotFound(err) {
 			return nil, fmt.Errorf("could not get the %s '%s' of the Release: %s", childKind(child), child.GetName(), apiError(err))
-		}
-	}
-	for i := range clusterConnections {
-		clusterConnection := &clusterConnections[i]
-		fresh := &kv1alpha1.ClusterConnection{}
-		err := r.reader().Get(op.ctx, client.ObjectKeyFromObject(clusterConnection), fresh)
-		if err == nil && isOutputClusterConnectionOf(fresh, op.release) {
-			present = append(present, fmt.Sprintf("%s %s", kv1alpha1.KindClusterConnection, fresh.Name))
-		} else if err != nil && !apierrors.IsNotFound(err) {
-			return nil, fmt.Errorf("could not get the %s '%s' of the Release: %s", kv1alpha1.KindClusterConnection, clusterConnection.Name, apiError(err))
 		}
 	}
 	slices.Sort(present)
@@ -358,8 +298,6 @@ func newEmptyObject(object client.Object) client.Object {
 		return &kv1alpha1.Claim{}
 	case *kv1alpha1.Connection:
 		return &kv1alpha1.Connection{}
-	case *kv1alpha1.ClusterConnection:
-		return &kv1alpha1.ClusterConnection{}
 	case *sourcev1.HelmRepository:
 		return &sourcev1.HelmRepository{}
 	case *sourcev1.OCIRepository:
@@ -376,8 +314,6 @@ func childKind(object client.Object) string {
 		return "Claim"
 	case *kv1alpha1.Connection:
 		return "Connection"
-	case *kv1alpha1.ClusterConnection:
-		return string(kv1alpha1.KindClusterConnection)
 	case *sourcev1.HelmRepository:
 		return sourcev1.HelmRepositoryKind
 	case *sourcev1.OCIRepository:

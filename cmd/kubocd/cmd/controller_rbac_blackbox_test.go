@@ -18,27 +18,19 @@ func rbacRule(group, resources, verbs string) rbacv1.PolicyRule {
 		Verbs: strings.Split(verbs, ",")}
 }
 
-func controllerRules(replications bool) []rbacv1.PolicyRule {
-	rules := []rbacv1.PolicyRule{
+func controllerRules() []rbacv1.PolicyRule {
+	return []rbacv1.PolicyRule{
 		rbacRule("kubocd.kubotal.io", "releases", "get,list,watch,update"),
 		rbacRule("kubocd.kubotal.io", "releases/finalizers", "update"),
 		rbacRule("kubocd.kubotal.io", "releases/status,contexts/status", "update"),
 		rbacRule("kubocd.kubotal.io", "contexts,contracts,clustercontracts,configs", "get,list,watch"),
-		rbacRule("kubocd.kubotal.io", "connections,clusterconnections,claims", "get,list,watch,create,patch,delete"),
-		rbacRule("kubocd.kubotal.io",
-			"connections/status,clusterconnections/status,contracts/status,clustercontracts/status,claims/status", "patch"),
+		rbacRule("kubocd.kubotal.io", "connections,claims", "get,list,watch,create,patch,delete"),
+		rbacRule("kubocd.kubotal.io", "connections/status,contracts/status,clustercontracts/status,claims/status", "patch"),
 		rbacRule("source.toolkit.fluxcd.io", "ocirepositories", "get,list,watch,create,patch,delete"),
 		rbacRule("source.toolkit.fluxcd.io", "helmrepositories", "get,list,watch,create,patch,delete"),
 		rbacRule("helm.toolkit.fluxcd.io", "helmreleases", "get,list,watch,create,patch,delete"),
 		rbacRule("", "events", "create,patch"),
 	}
-	if replications {
-		rules = append(rules,
-			rbacRule("kubocd.kubotal.io", "replications", "get,list,watch,update"),
-			rbacRule("kubocd.kubotal.io", "replications/status", "patch"),
-			rbacRule("", "secrets,configmaps", "get,list,watch,create,update,delete"))
-	}
-	return rules
 }
 
 func electionRules() []rbacv1.PolicyRule {
@@ -119,71 +111,83 @@ func assertRBACObjects(t *testing.T, documents map[string]string, names []string
 }
 
 func TestControllerChartExactRBAC(t *testing.T) {
+	forbiddenPrefixes := []string{
+		"/secrets:", "/configmaps:", "/pods:", "/namespaces:",
+		"kubocd.kubotal.io/replications:", "kubocd.kubotal.io/replications/status:",
+		"kubocd.kubotal.io/clusterconnections:", "kubocd.kubotal.io/clusterconnections/status:",
+	}
 	for _, names := range []struct{ release, ns, base, role, sa string }{
 		{"kubocd-ctrl", "kubocd", "", "kubocd-ctrl-controller", "kubocd-ctrl-controller"},
 		{"other", "installation", "custom-base", "custom-role", "custom-account"},
 		{"other", "installation", "custom-base", "custom-base", "custom-base"},
 	} {
 		for _, connections := range []bool{false, true} {
-			for _, replications := range []bool{false, true} {
-				for _, replicas := range []int{1, 2} {
-					name := fmt.Sprintf("%s/%s/connections=%t/replications=%t/replicas=%d",
-						names.ns, names.role, connections, replications, replicas)
-					t.Run(name, func(t *testing.T) {
-						docs := renderRelease(t, "kubocd-ctrl", names.release, names.ns, func(v map[string]interface{}) {
-							c := v["controller"].(map[string]interface{})
-							c["replicaCount"], c["baseNameOverride"] = replicas, names.base
-							if names.role != "custom-base" && names.base != "" {
-								c["clusterRoleName"], c["serviceAccountName"] = names.role, names.sa
-							}
-							c["commonAnnotations"] = map[string]interface{}{"test.example/annotation": "retained"}
-							gates := c["featureGates"].(map[string]interface{})
-							gates["connections"], gates["replications"] = connections, replications
-						})
-						main := &rbacv1.ClusterRole{}
-						decodeStrict(t, docs, "ClusterRole", names.role, main)
-						assertRules(t, main.Rules, controllerRules(replications))
-						for _, tuple := range permissionTuples(t, main.Rules) {
-							if strings.HasPrefix(tuple, "/pods:") {
-								t.Errorf("controller ClusterRole unexpectedly grants pods permission: %s", tuple)
-							}
+			for _, replicas := range []int{1, 2} {
+				name := fmt.Sprintf("%s/%s/connections=%t/replicas=%d",
+					names.ns, names.role, connections, replicas)
+				t.Run(name, func(t *testing.T) {
+					docs := renderRelease(t, "kubocd-ctrl", names.release, names.ns, func(v map[string]interface{}) {
+						c := v["controller"].(map[string]interface{})
+						c["replicaCount"], c["baseNameOverride"] = replicas, names.base
+						if names.role != "custom-base" && names.base != "" {
+							c["clusterRoleName"], c["serviceAccountName"] = names.role, names.sa
 						}
-						if main.Namespace != "" {
-							t.Errorf("ClusterRole has namespace %q", main.Namespace)
-						}
-						election := names.role + "-leader-election"
-						role := &rbacv1.Role{}
-						decodeStrict(t, docs, "Role", election, role)
-						assertRules(t, role.Rules, electionRules())
-						if role.Namespace != names.ns {
-							t.Errorf("Lease Role namespace=%q, want %q", role.Namespace, names.ns)
-						}
-						binding := &rbacv1.RoleBinding{}
-						decodeStrict(t, docs, "RoleBinding", election, binding)
-						if binding.Namespace != names.ns {
-							t.Errorf("Lease binding namespace=%q, want %q", binding.Namespace, names.ns)
-						}
-						assertBinding(t, binding.RoleRef, binding.Subjects, "Role", election, names.sa, names.ns)
-						for _, obj := range []struct{ labels, annotations map[string]string }{
-							{role.Labels, role.Annotations}, {binding.Labels, binding.Annotations},
-						} {
-							if !maps.Equal(obj.labels, main.Labels) || !maps.Equal(obj.annotations, main.Annotations) {
-								t.Errorf("election metadata not propagated: %+v", obj)
-							}
-						}
-						clusterBinding := &rbacv1.ClusterRoleBinding{}
-						bindingName := names.sa + "-" + names.role + "-binding"
-						decodeStrict(t, docs, "ClusterRoleBinding", bindingName, clusterBinding)
-						assertBinding(t, clusterBinding.RoleRef, clusterBinding.Subjects, "ClusterRole", names.role, names.sa, names.ns)
-						sa := &corev1.ServiceAccount{}
-						decodeStrict(t, docs, "ServiceAccount", names.sa, sa)
-						if sa.Namespace != names.ns || deploymentOf(t, docs).Spec.Template.Spec.ServiceAccountName != names.sa {
-							t.Error("deployment and RBAC ServiceAccounts differ")
-						}
-						assertRBACObjects(t, docs, []string{"ServiceAccount/" + names.sa, "ClusterRole/" + names.role,
-							"ClusterRoleBinding/" + bindingName, "Role/" + election, "RoleBinding/" + election})
+						c["commonAnnotations"] = map[string]interface{}{"test.example/annotation": "retained"}
+						gates := c["featureGates"].(map[string]interface{})
+						gates["connections"] = connections
 					})
-				}
+					main := &rbacv1.ClusterRole{}
+					decodeStrict(t, docs, "ClusterRole", names.role, main)
+					assertRules(t, main.Rules, controllerRules())
+					tuples := permissionTuples(t, main.Rules)
+					if len(tuples) != 55 {
+						t.Errorf("got %d ClusterRole permission tuples, want 55", len(tuples))
+					}
+					for _, tuple := range tuples {
+						for _, forbidden := range forbiddenPrefixes {
+							if strings.HasPrefix(tuple, forbidden) {
+								t.Errorf("controller ClusterRole unexpectedly grants forbidden permission: %s", tuple)
+							}
+						}
+					}
+					if main.Namespace != "" {
+						t.Errorf("ClusterRole has namespace %q", main.Namespace)
+					}
+					election := names.role + "-leader-election"
+					role := &rbacv1.Role{}
+					decodeStrict(t, docs, "Role", election, role)
+					assertRules(t, role.Rules, electionRules())
+					if len(permissionTuples(t, role.Rules)) != 3 {
+						t.Errorf("got %d leader-election Role tuples, want 3", len(permissionTuples(t, role.Rules)))
+					}
+					if role.Namespace != names.ns {
+						t.Errorf("Lease Role namespace=%q, want %q", role.Namespace, names.ns)
+					}
+					binding := &rbacv1.RoleBinding{}
+					decodeStrict(t, docs, "RoleBinding", election, binding)
+					if binding.Namespace != names.ns {
+						t.Errorf("Lease binding namespace=%q, want %q", binding.Namespace, names.ns)
+					}
+					assertBinding(t, binding.RoleRef, binding.Subjects, "Role", election, names.sa, names.ns)
+					for _, obj := range []struct{ labels, annotations map[string]string }{
+						{role.Labels, role.Annotations}, {binding.Labels, binding.Annotations},
+					} {
+						if !maps.Equal(obj.labels, main.Labels) || !maps.Equal(obj.annotations, main.Annotations) {
+							t.Errorf("election metadata not propagated: %+v", obj)
+						}
+					}
+					clusterBinding := &rbacv1.ClusterRoleBinding{}
+					bindingName := names.sa + "-" + names.role + "-binding"
+					decodeStrict(t, docs, "ClusterRoleBinding", bindingName, clusterBinding)
+					assertBinding(t, clusterBinding.RoleRef, clusterBinding.Subjects, "ClusterRole", names.role, names.sa, names.ns)
+					sa := &corev1.ServiceAccount{}
+					decodeStrict(t, docs, "ServiceAccount", names.sa, sa)
+					if sa.Namespace != names.ns || deploymentOf(t, docs).Spec.Template.Spec.ServiceAccountName != names.sa {
+						t.Error("deployment and RBAC ServiceAccounts differ")
+					}
+					assertRBACObjects(t, docs, []string{"ServiceAccount/" + names.sa, "ClusterRole/" + names.role,
+						"ClusterRoleBinding/" + bindingName, "Role/" + election, "RoleBinding/" + election})
+				})
 			}
 		}
 	}
@@ -222,7 +226,7 @@ func TestControllerChartMetricsRBAC(t *testing.T) {
 				}
 				main := &rbacv1.ClusterRole{}
 				decodeStrict(t, docs, "ClusterRole", base, main)
-				assertRules(t, main.Rules, controllerRules(false))
+				assertRules(t, main.Rules, controllerRules())
 				assertRBACObjects(t, docs, names)
 			})
 		}

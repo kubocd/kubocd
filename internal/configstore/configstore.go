@@ -36,6 +36,7 @@ import (
 // Configuration reads a configuration that the Configs set.
 type Configuration interface {
 	IsClusterRole(role string) bool
+	IsTrustedRoleNamespace(namespace string) bool
 	GetPackageRedirect(oldUrl string) (packageRedirectSpec *v1alpha1.PackageRedirectSpec, newUrl string)
 	GetImageRedirects() []*v1alpha1.ImageRedirectSpec
 	GetDefaultContexts() []v1alpha1.NamespacedName
@@ -68,6 +69,7 @@ type ConfigStore interface {
 type configuration struct {
 	version                  uint64
 	clusterRoles             map[string]bool
+	trustedRoleNamespaces    map[string]bool
 	packageRedirects         []*v1alpha1.PackageRedirectSpec
 	imageRedirects           []*v1alpha1.ImageRedirectSpec
 	defaultContexts          []v1alpha1.NamespacedName
@@ -100,6 +102,10 @@ func (c *configStore) Current() Configuration {
 
 func (c *configStore) IsClusterRole(role string) bool {
 	return c.current.Load().IsClusterRole(role)
+}
+
+func (c *configStore) IsTrustedRoleNamespace(namespace string) bool {
+	return c.current.Load().IsTrustedRoleNamespace(namespace)
 }
 
 func (c *configStore) GetPackageRedirect(oldUrl string) (packageRedirectSpec *v1alpha1.PackageRedirectSpec, newUrl string) {
@@ -152,6 +158,10 @@ func (c *configStore) Version() uint64 {
 
 func (cfg *configuration) IsClusterRole(role string) bool {
 	return cfg.clusterRoles[role]
+}
+
+func (cfg *configuration) IsTrustedRoleNamespace(namespace string) bool {
+	return cfg.trustedRoleNamespaces[namespace]
 }
 
 // GetPackageRedirect return a redirected url
@@ -210,6 +220,7 @@ func newConfiguration(configList *v1alpha1.ConfigList, defaultNamespace string) 
 	})
 	cfg := &configuration{
 		clusterRoles:             make(map[string]bool),
+		trustedRoleNamespaces:    make(map[string]bool),
 		packageRedirects:         make([]*v1alpha1.PackageRedirectSpec, 0, 10),
 		imageRedirects:           make([]*v1alpha1.ImageRedirectSpec, 0, 10),
 		defaultContexts:          make([]v1alpha1.NamespacedName, 0, 10),
@@ -222,6 +233,12 @@ func newConfiguration(configList *v1alpha1.ConfigList, defaultNamespace string) 
 	for _, config := range configs.Items {
 		for _, role := range config.Spec.ClusterRoles {
 			cfg.clusterRoles[role] = true
+		}
+		if err := v1alpha1.ValidateAllowedNamespaces(config.Spec.TrustedRoleNamespaces); err != nil {
+			return nil, fmt.Errorf("config '%s': trustedRoleNamespaces: %w", config.Name, err)
+		}
+		for _, ns := range config.Spec.TrustedRoleNamespaces {
+			cfg.trustedRoleNamespaces[ns] = true
 		}
 		cfg.packageRedirects = append(cfg.packageRedirects, config.Spec.PackageRedirects...)
 		cfg.imageRedirects = append(cfg.imageRedirects, config.Spec.ImageRedirects...)
@@ -296,6 +313,12 @@ func (cfg *configuration) ObjectMap() map[string]interface{} {
 		clusterRoles = append(clusterRoles, role)
 	}
 	m["clusterRoles"] = clusterRoles
+	trustedRoleNamespaces := make([]string, 0, len(cfg.trustedRoleNamespaces))
+	for ns := range cfg.trustedRoleNamespaces {
+		trustedRoleNamespaces = append(trustedRoleNamespaces, ns)
+	}
+	slices.Sort(trustedRoleNamespaces)
+	m["trustedRoleNamespaces"] = trustedRoleNamespaces
 	return m
 }
 

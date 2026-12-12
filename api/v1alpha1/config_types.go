@@ -103,6 +103,11 @@ type ConfigSpec struct {
 	// Default: []
 	ClusterRoles []string `json:"clusterRoles,omitempty"`
 
+	// Namespaces whose READY Releases may fulfill role dependencies for Releases in other namespaces.
+	// Empty by default so Release roles are scoped to their own namespace unless explicitly trusted by platform admins.
+	// +kubebuilder:validation:Optional
+	TrustedRoleNamespaces AllowedNamespaces `json:"trustedRoleNamespaces,omitempty"`
+
 	// Define context which will be added to all release, except the one with 'skipDefaultContext' flag
 	// +kubebuilder:validation:Optional
 	// Default: []

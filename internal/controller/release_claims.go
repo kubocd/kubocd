@@ -78,6 +78,9 @@ func claimParameters(release string, decls []kuboschema.ClaimDecl, parameters ma
 			return nil, fmt.Errorf("parameter '%s' gives the claim name '%s' of another parameter", alias, name)
 		}
 		names[name] = struct{}{}
+		if target.Connection != "" && len(validation.IsDNS1123Subdomain(target.Connection)) > 0 {
+			return nil, fmt.Errorf("parameter '%s': invalid connection name", alias)
+		}
 		requirements, err := mergeRequirements(decl.Requirements, added)
 		if err != nil {
 			return nil, fmt.Errorf("parameter '%s': %w", alias, err)
@@ -109,6 +112,9 @@ func (r *ReleaseReconciler) handleClaims(op *releaseOperation, parameters map[st
 		if message != "" {
 			messages = append(messages, fmt.Sprintf("claim '%s': %s", param.Name, message))
 			continue
+		}
+		if len(validation.IsDNS1123Subdomain(claim.Status.Connection)) > 0 {
+			return nil, nil, nil, NewReconcileError(fmt.Errorf("claim '%s': bound connection name is invalid", param.Name), true, "ClaimStatus")
 		}
 		input := &kubopackage.InputRendered{Contract: param.Contract, Kind: kv1alpha1.KindConnection, Alias: param.Alias}
 		input.ConnectionRef.Name = claim.Status.Connection
@@ -194,14 +200,14 @@ func (r *ReleaseReconciler) handleClaim(op *releaseOperation, name, contract str
 	}
 	if claim.Spec.Contract != desired.Contract || claim.Spec.Target != desired.Target {
 		// Both are immutable: the claim is replaced
-		if err := client.IgnoreNotFound(r.Delete(op.ctx, claim)); err != nil {
+		if err := client.IgnoreNotFound(r.Delete(op.ctx, claim, client.Preconditions{UID: &claim.UID})); err != nil {
 			return nil, "", NewReconcileError(fmt.Errorf("error while deleting its Claim: %s", apiError(err)), false, "ClaimDelete")
 		}
 		op.logger.V(0).Info("Deleted claim, to replace it", "name", name)
 		return nil, "being replaced", nil
 	}
 	if !sameRequirements(claim.Spec.Requirements, desired.Requirements) {
-		patch := client.MergeFrom(claim.DeepCopy())
+		patch := mergeFromWithUID(claim)
 		claim.Spec.Requirements = desired.Requirements
 		if err := r.Patch(op.ctx, claim, patch); err != nil {
 			return nil, "", NewReconcileError(fmt.Errorf("error while patching its Claim: %s", apiError(err)), false, "ClaimPatch")
@@ -254,7 +260,7 @@ func (r *ReleaseReconciler) deleteOrphanClaims(op *releaseOperation) ReconcileEr
 			continue
 		}
 		op.logger.V(0).Info("Deleting orphan claim", "name", claim.Name)
-		if err := client.IgnoreNotFound(r.Delete(op.ctx, claim)); err != nil {
+		if err := client.IgnoreNotFound(r.Delete(op.ctx, claim, client.Preconditions{UID: &claim.UID})); err != nil {
 			op.logger.Error(errors.New(apiError(err)), "unable to delete claim", "claim", claim.Name)
 		}
 	}

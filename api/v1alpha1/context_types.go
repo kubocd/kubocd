@@ -46,6 +46,12 @@ type ContextSpec struct {
 	// Default: false
 	Protected bool `json:"protected,omitempty"`
 
+	// Namespaces explicitly allowed to read this Context across namespaces (as a Release context or parent Context).
+	// Private to the Context's own namespace when omitted or empty. Automatic injection via Config.spec.defaultContexts
+	// is exempted, whereas explicit Release.spec.contexts entries still require allowedNamespaces.
+	// +kubebuilder:validation:Optional
+	AllowedNamespaces AllowedNamespaces `json:"allowedNamespaces,omitempty"`
+
 	// Context is a map of variables witches will be injected in the data model when rendering package template.
 	// When merging setting, context merge is performed by patching 'oldest' one with the 'newest' one.
 	// The 'oldest' are the deeper in the parents chain.
@@ -88,6 +94,11 @@ type Context struct {
 
 	Spec   ContextSpec   `json:"spec,omitempty"`
 	Status ContextStatus `json:"status,omitempty"`
+}
+
+// AllowsNamespace reports whether consumerNamespace is permitted to read this Context.
+func (c *Context) AllowsNamespace(consumerNamespace string) bool {
+	return c.Spec.AllowedNamespaces.AllowsNamespace(c.Namespace, consumerNamespace)
 }
 
 // +kubebuilder:object:root=true

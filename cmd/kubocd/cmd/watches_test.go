@@ -30,7 +30,6 @@ import (
 
 	"github.com/go-logr/logr"
 	"github.com/go-logr/logr/funcr"
-	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -59,12 +58,7 @@ type mapFunction struct {
 
 func mapFunctions() map[string]mapFunction {
 	named := metav1.ObjectMeta{Namespace: "apps", Name: watchCanary}
-	clusterNamed := metav1.ObjectMeta{Name: watchCanary}
 	return map[string]mapFunction{
-		"findReplicationFromResource": {func(r client.Reader, l logr.Logger) handler.MapFunc {
-			return findReplicationFromResource(r, l, controller.KindSecret)
-		}, &corev1.Secret{ObjectMeta: named}, "findReplicationFromResource(): Unable to find replications",
-			controller.ResourceIndexOnReplication + "=" + controller.ResourceKey("apps", controller.KindSecret, watchCanary)},
 		"findConnectionFromContract": {findConnectionFromContract, &kubocdv1alpha1.Contract{ObjectMeta: named},
 			"findConnectionFromContract(): Unable to find contract bindings",
 			controller.ContractIndexOnConnection + "=" + watchCanary},
@@ -74,22 +68,10 @@ func mapFunctions() map[string]mapFunction {
 		"findClaimFromContract": {findClaimFromContract, &kubocdv1alpha1.Contract{ObjectMeta: named},
 			"findClaimFromContract(): Unable to find claim bindings",
 			controller.ClaimIndexOnContract + "=" + watchCanary},
-		"findClusterConnectionFromClusterContract": {findClusterConnectionFromClusterContract,
-			&kubocdv1alpha1.ClusterContract{ObjectMeta: clusterNamed},
-			"findClusterConnectionFromClusterContract(): Unable to find contract bindings",
-			controller.ContractIndexOnClusterConnection + "=" + watchCanary},
-		"findReleaseFromOutputClusterConnection": {findReleaseFromOutputClusterConnection,
-			&kubocdv1alpha1.ClusterConnection{ObjectMeta: clusterNamed},
-			"findReleaseFromOutputClusterConnection(): Unable to find ClusterConnection bindings",
-			outputClusterConnectionIndexOnRelease + "=" + watchCanary},
 		"findReleaseFromWatchedInputConnection": {findReleaseFromWatchedInputConnection,
 			&kubocdv1alpha1.Connection{ObjectMeta: named},
 			"findReleaseFromWatchedInputConnection(): Unable to find Connection bindings",
 			watchedInputConnectionIndexOnRelease + "=apps:" + watchCanary},
-		"findReleaseFromWatchedInputClusterConnection": {findReleaseFromWatchedInputClusterConnection,
-			&kubocdv1alpha1.ClusterConnection{ObjectMeta: clusterNamed},
-			"findReleaseFromWatchedInputClusterConnection(): Unable to find ClusterConnection bindings",
-			watchedInputClusterConnectionIndexOnRelease + "=" + watchCanary},
 		"findReleaseFromContext": {func(r client.Reader, l logr.Logger) handler.MapFunc {
 			return findReleaseFromContext(r, configstore.New(), l)
 		}, &kubocdv1alpha1.Context{ObjectMeta: named},
@@ -128,12 +110,8 @@ func twoObjects(list client.ObjectList) error {
 	for _, name := range []string{"a", "b"} {
 		var item client.Object
 		switch list.(type) {
-		case *kubocdv1alpha1.ReplicationList:
-			item = &kubocdv1alpha1.Replication{}
 		case *kubocdv1alpha1.ConnectionList:
 			item = &kubocdv1alpha1.Connection{}
-		case *kubocdv1alpha1.ClusterConnectionList:
-			item = &kubocdv1alpha1.ClusterConnection{}
 		case *kubocdv1alpha1.ReleaseList:
 			item = &kubocdv1alpha1.Release{}
 		case *kubocdv1alpha1.ContextList:
@@ -238,8 +216,7 @@ func (f *failingIndexer) IndexField(_ context.Context, _ client.Object, field st
 }
 
 func TestAnIndexOfTheReleasesThatCannotBeCreatedIsReturned(t *testing.T) {
-	names := []string{outputClusterConnectionIndexOnRelease, watchedInputConnectionIndexOnRelease,
-		watchedInputClusterConnectionIndexOnRelease, contextIndexOnRelease}
+	names := []string{watchedInputConnectionIndexOnRelease, contextIndexOnRelease}
 	for _, name := range names {
 		err := indexReleases(&failingIndexer{failing: name})
 		want := "could not create the index " + name + " of the Releases: unable to get the informer"
@@ -250,6 +227,44 @@ func TestAnIndexOfTheReleasesThatCannotBeCreatedIsReturned(t *testing.T) {
 	indexer := &failingIndexer{}
 	if err := indexReleases(indexer); err != nil || !slices.Equal(indexer.created, names) {
 		t.Fatalf("got error %v and the indexes %q, want %q", err, indexer.created, names)
+	}
+}
+
+func TestContractWatchesScopeLocalContractsToNamespace(t *testing.T) {
+	scheme := runtime.NewScheme()
+	if err := kubocdv1alpha1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name   string
+		build  func(client.Reader, logr.Logger) handler.MapFunc
+		object client.Object
+		wantNS string
+	}{
+		{"Connection from local Contract", findConnectionFromContract,
+			&kubocdv1alpha1.Contract{ObjectMeta: metav1.ObjectMeta{Namespace: "team-a", Name: "db"}}, "team-a"},
+		{"Connection from ClusterContract", findConnectionFromContract,
+			&kubocdv1alpha1.ClusterContract{ObjectMeta: metav1.ObjectMeta{Name: "db"}}, ""},
+		{"Claim from local Contract", findClaimFromContract,
+			&kubocdv1alpha1.Contract{ObjectMeta: metav1.ObjectMeta{Namespace: "team-a", Name: "db"}}, "team-a"},
+		{"Claim from ClusterContract", findClaimFromContract,
+			&kubocdv1alpha1.ClusterContract{ObjectMeta: metav1.ObjectMeta{Name: "db"}}, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var gotNS string
+			reader := interceptor.NewClient(fake.NewClientBuilder().WithScheme(scheme).Build(), interceptor.Funcs{
+				List: func(_ context.Context, _ client.WithWatch, _ client.ObjectList, opts ...client.ListOption) error {
+					options := client.ListOptions{}
+					options.ApplyOptions(opts)
+					gotNS = options.Namespace
+					return nil
+				},
+			})
+			_ = tc.build(reader, logr.Discard())(context.Background(), tc.object)
+			if gotNS != tc.wantNS {
+				t.Fatalf("got list namespace %q, want %q", gotNS, tc.wantNS)
+			}
+		})
 	}
 }
 

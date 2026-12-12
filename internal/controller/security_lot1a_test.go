@@ -1,0 +1,1593 @@
+/*
+Copyright 2026 Kubotal
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+//nolint:goconst // test inputs read better inline
+package controller
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	kv1alpha1 "kubocd/api/v1alpha1"
+	"kubocd/internal/configstore"
+	"kubocd/internal/global"
+	"kubocd/internal/kubopackage"
+	"reflect"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	fluxv2 "github.com/fluxcd/helm-controller/api/v2"
+	sourcev1 "github.com/fluxcd/source-controller/api/v1"
+	"github.com/go-logr/logr"
+	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/tools/record"
+	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
+)
+
+// TestFluxHelmReleaseSpecChartAndSourceFieldsAreClassified walks the Flux HelmReleaseSpec
+// type graph so a future Flux upgrade cannot introduce an unchecked chart or source selector
+// field silently.
+func TestFluxHelmReleaseSpecChartAndSourceFieldsAreClassified(t *testing.T) {
+	const (
+		fluxPkg      = "github.com/fluxcd/helm-controller/api/v2"
+		fluxMetaPkg  = "github.com/fluxcd/pkg/apis/meta"
+		kustomizePkg = "github.com/fluxcd/pkg/apis/kustomize"
+	)
+	// Every exported struct field reachable from fluxv2.HelmReleaseSpec whose name or JSON
+	// tag contains "chart", "source", "namespace", or (on HelmChartTemplateSpec) "version"
+	// must be classified here using package-qualified type names.
+	classified := map[string]string{
+		fluxPkg + ".HelmReleaseSpec.Chart":                   "locked by validateHelmReleaseBoundary (must be non-nil)",
+		fluxPkg + ".HelmReleaseSpec.ChartRef":                "locked by validateHelmReleaseBoundary (must be nil)",
+		fluxPkg + ".HelmReleaseSpec.TargetNamespace":         "locked by validateHelmReleaseBoundary (must match effective Release targetNamespace)",
+		fluxPkg + ".HelmReleaseSpec.StorageNamespace":        "pass-through to Flux (--default-service-account RBAC)",
+		fluxPkg + ".HelmChartTemplateSpec.Chart":             "locked by validateHelmReleaseBoundary (must match chartRef.Name)",
+		fluxPkg + ".HelmChartTemplateSpec.Version":           "locked by validateHelmReleaseBoundary (must match chartRef.Version)",
+		fluxPkg + ".HelmChartTemplateSpec.SourceRef":         "locked by validateHelmReleaseBoundary (kind/name/namespace/apiVersion)",
+		fluxPkg + ".Upgrade.ChartNameChangeStrategy":         "non-source Helm upgrade strategy (Reinstall or InPlaceUpdate)",
+		fluxPkg + ".CrossNamespaceObjectReference.Namespace": "locked by validateHelmReleaseBoundary (must be empty or release.Namespace)",
+		fluxPkg + ".CrossNamespaceSourceReference.Namespace": "inside ChartRef which is locked to nil",
+		fluxMetaPkg + ".DependencyReference.Namespace":       "pass-through to Flux (--no-cross-namespace-refs)",
+		fluxPkg + ".Install.CreateNamespace":                 "pass-through Helm install option (enforced by Flux SA RBAC)",
+		kustomizePkg + ".Selector.Namespace":                 "Kustomize postRenderer patch target selector on rendered manifests",
+	}
+
+	seenTypes := map[reflect.Type]bool{}
+	found := map[string]bool{}
+	var walk func(typ reflect.Type)
+	walk = func(typ reflect.Type) {
+		for typ.Kind() == reflect.Pointer || typ.Kind() == reflect.Slice || typ.Kind() == reflect.Array || typ.Kind() == reflect.Map {
+			typ = typ.Elem()
+		}
+		if typ.Kind() != reflect.Struct || seenTypes[typ] {
+			return
+		}
+		seenTypes[typ] = true
+		for i := 0; i < typ.NumField(); i++ {
+			f := typ.Field(i)
+			if !f.IsExported() {
+				continue
+			}
+			tagName, _, _ := strings.Cut(f.Tag.Get("json"), ",")
+			lowerName := strings.ToLower(f.Name)
+			lowerTag := strings.ToLower(tagName)
+			isChartVersion := typ == reflect.TypeOf(fluxv2.HelmChartTemplateSpec{}) &&
+				(strings.Contains(lowerName, "version") || strings.Contains(lowerTag, "version"))
+			if isChartVersion ||
+				strings.Contains(lowerName, "chart") || strings.Contains(lowerName, "source") ||
+				strings.Contains(lowerName, "namespace") ||
+				strings.Contains(lowerTag, "chart") || strings.Contains(lowerTag, "source") ||
+				strings.Contains(lowerTag, "namespace") {
+				key := typ.PkgPath() + "." + typ.Name() + "." + f.Name
+				found[key] = true
+				if _, ok := classified[key]; !ok {
+					t.Errorf("unclassified chart/source/namespace/version field %q (json:%q) in Flux HelmReleaseSpec graph", key, tagName)
+				}
+			}
+			walk(f.Type)
+		}
+	}
+
+	walk(reflect.TypeOf(fluxv2.HelmReleaseSpec{}))
+
+	for key := range classified {
+		if !found[key] {
+			t.Errorf("stale unused entry %q in classified map (removed or renamed in Flux)", key)
+		}
+	}
+	for _, required := range []string{
+		fluxPkg + ".HelmReleaseSpec.Chart",
+		fluxPkg + ".HelmReleaseSpec.ChartRef",
+		fluxPkg + ".HelmReleaseSpec.TargetNamespace",
+		fluxPkg + ".HelmChartTemplateSpec.Chart",
+		fluxPkg + ".HelmChartTemplateSpec.Version",
+		fluxPkg + ".HelmChartTemplateSpec.SourceRef",
+	} {
+		if !found[required] {
+			t.Errorf("expected field %q was not discovered in Flux HelmReleaseSpec", required)
+		}
+	}
+}
+
+func TestPopulateHelmReleaseLocksChartSourceAndAllowsPassThrough(t *testing.T) {
+	baseInputs := func(specPatch map[string]interface{}, releaseTargetNS string) (*fluxv2.HelmRelease, *kv1alpha1.Release, *kubopackage.PckContainer, *kubopackage.Rendered, *kubopackage.Module) {
+		hr := &fluxv2.HelmRelease{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "tenant-a", Name: "demo-main"},
+		}
+		release := &kv1alpha1.Release{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "tenant-a", Name: "demo"},
+			Spec: kv1alpha1.ReleaseSpec{
+				TargetNamespace: releaseTargetNS,
+				Package: kv1alpha1.PackageSourceSpec{
+					Interval: kv1alpha1.NewDuration(5 * time.Minute),
+				},
+			},
+		}
+		mod := &kubopackage.Module{Name: "main"}
+		pckContainer := &kubopackage.PckContainer{
+			Status: &kubopackage.Status{
+				ChartByModule: map[string]kubopackage.ChartRef{
+					"main": {Name: "demo-chart", Version: "1.2.3"},
+				},
+			},
+		}
+		rendered := &kubopackage.Rendered{
+			ModuleRenderedByName: map[string]*kubopackage.ModuleRendered{
+				"main": {
+					Enabled:         true,
+					TargetNamespace: releaseTargetNS,
+					Timeout:         metav1.Duration{Duration: 5 * time.Minute},
+					Interval:        metav1.Duration{Duration: 5 * time.Minute},
+					SpecPatch:       specPatch,
+				},
+			},
+		}
+		return hr, release, pckContainer, rendered, mod
+	}
+
+	store := configstore.New()
+
+	t.Run("pass-through preserves Release targetNamespace and Flux deployment fields", func(t *testing.T) {
+		specPatch := map[string]interface{}{
+			"storageNamespace":   "external-storage",
+			"serviceAccountName": "tenant-deployer",
+			"dependsOn": []interface{}{
+				map[string]interface{}{"name": "other-hr", "namespace": "shared-ns"},
+			},
+			"kubeConfig": map[string]interface{}{
+				"secretRef": map[string]interface{}{"name": "remote-kubeconfig"},
+			},
+			"valuesFrom": []interface{}{
+				map[string]interface{}{"kind": "ConfigMap", "name": "extra-values"},
+			},
+		}
+		hr, release, pck, rendered, mod := baseInputs(specPatch, "external-target")
+		if err := PopulateHelmRelease(hr, release, pck, rendered, "kcd-demo", mod, map[string]string{"main": "demo-main"}, store); err != nil {
+			t.Fatalf("pass-through PopulateHelmRelease failed: %v", err)
+		}
+		if hr.Spec.TargetNamespace != "external-target" {
+			t.Errorf("targetNamespace = %q, want external-target", hr.Spec.TargetNamespace)
+		}
+		if hr.Spec.StorageNamespace != "external-storage" {
+			t.Errorf("storageNamespace = %q, want external-storage", hr.Spec.StorageNamespace)
+		}
+		if hr.Spec.ServiceAccountName != "tenant-deployer" {
+			t.Errorf("serviceAccountName = %q, want tenant-deployer", hr.Spec.ServiceAccountName)
+		}
+		if len(hr.Spec.DependsOn) != 1 || hr.Spec.DependsOn[0].Namespace != "shared-ns" {
+			t.Errorf("dependsOn = %+v, want shared-ns/other-hr", hr.Spec.DependsOn)
+		}
+		if hr.Spec.KubeConfig == nil || hr.Spec.KubeConfig.SecretRef == nil || hr.Spec.KubeConfig.SecretRef.Name != "remote-kubeconfig" {
+			t.Errorf("kubeConfig = %+v, want remote-kubeconfig", hr.Spec.KubeConfig)
+		}
+		if len(hr.Spec.ValuesFrom) != 1 || hr.Spec.ValuesFrom[0].Name != "extra-values" {
+			t.Errorf("valuesFrom = %+v, want extra-values", hr.Spec.ValuesFrom)
+		}
+		if hr.Spec.ChartRef != nil || hr.Spec.Chart == nil || hr.Spec.Chart.Spec.SourceRef.Name != "kcd-demo" {
+			t.Errorf("chart source was not preserved: %+v", hr.Spec)
+		}
+	})
+
+	blockedPatches := map[string]map[string]interface{}{
+		"chartRef injection": {
+			"chartRef": map[string]interface{}{
+				"kind":      "OCIRepository",
+				"name":      "evil-oci",
+				"namespace": "platform",
+			},
+		},
+		"null chart": {
+			"chart": nil,
+		},
+		"wrong sourceRef kind": {
+			"chart": map[string]interface{}{
+				"spec": map[string]interface{}{
+					"sourceRef": map[string]interface{}{"kind": "GitRepository"},
+				},
+			},
+		},
+		"wrong sourceRef name": {
+			"chart": map[string]interface{}{
+				"spec": map[string]interface{}{
+					"sourceRef": map[string]interface{}{"name": "other-repo"},
+				},
+			},
+		},
+		"cross-namespace sourceRef": {
+			"chart": map[string]interface{}{
+				"spec": map[string]interface{}{
+					"sourceRef": map[string]interface{}{"namespace": "tenant-b"},
+				},
+			},
+		},
+		"wrong sourceRef apiVersion": {
+			"chart": map[string]interface{}{
+				"spec": map[string]interface{}{
+					"sourceRef": map[string]interface{}{"apiVersion": "evil.example.io/v1"},
+				},
+			},
+		},
+		"altered chart name": {
+			"chart": map[string]interface{}{
+				"spec": map[string]interface{}{"chart": "backdoor-chart"},
+			},
+		},
+		"altered chart version": {
+			"chart": map[string]interface{}{
+				"spec": map[string]interface{}{"version": "9.9.9"},
+			},
+		},
+		"targetNamespace hijack via specPatch": {
+			"targetNamespace": "kube-system",
+		},
+		"case-insensitive targetnamespace hijack via specPatch": {
+			"targetnamespace": "kube-system",
+		},
+		"case-insensitive TargetNamespace with null targetNamespace hijack via specPatch": {
+			"TargetNamespace": "kube-system",
+			"targetNamespace": nil,
+		},
+		"case-variant ChartRef injection": {
+			"ChartRef": map[string]interface{}{
+				"kind": "OCIRepository",
+				"name": "evil-oci",
+			},
+		},
+		"case-variant chartref injection": {
+			"chartref": map[string]interface{}{
+				"kind": "OCIRepository",
+				"name": "evil-oci",
+			},
+		},
+		"case-variant CHART null alongside chart null": {
+			"CHART": nil,
+			"chart": nil,
+		},
+		"case-variant Chart overriding sourceRef with chart null": {
+			"chart": nil,
+			"Chart": map[string]interface{}{
+				"spec": map[string]interface{}{
+					"chart":   "demo-chart",
+					"version": "1.2.3",
+					"sourceRef": map[string]interface{}{
+						"kind":      "HelmRepository",
+						"name":      "evil-repo",
+						"namespace": "tenant-a",
+					},
+				},
+			},
+		},
+	}
+
+	for name, patch := range blockedPatches {
+		t.Run(name, func(t *testing.T) {
+			hr, release, pck, rendered, mod := baseInputs(patch, "tenant-a")
+			err := PopulateHelmRelease(hr, release, pck, rendered, "kcd-demo", mod, map[string]string{"main": "demo-main"}, store)
+			if !errors.Is(err, kubopackage.ErrNamespaceBoundary) {
+				t.Fatalf("expected ErrNamespaceBoundary for %s, got %v", name, err)
+			}
+		})
+	}
+
+	t.Run("Config.spec.specPatch cannot hijack chartRef, sourceRef, or targetNamespace", func(t *testing.T) {
+		cfgPatches := map[string]string{
+			"config chartRef":        `{"chartRef":{"kind":"OCIRepository","name":"evil-oci"}}`,
+			"config sourceRef":       `{"chart":{"spec":{"sourceRef":{"name":"evil-repo"}}}}`,
+			"config targetNamespace": `{"targetNamespace":"kube-system"}`,
+		}
+		for name, rawPatch := range cfgPatches {
+			t.Run(name, func(t *testing.T) {
+				cfgStore := configstore.New()
+				if err := cfgStore.AddConfigs(&kv1alpha1.ConfigList{Items: []kv1alpha1.Config{{
+					ObjectMeta: metav1.ObjectMeta{Namespace: "kubocd", Name: "conf"},
+					Spec:       kv1alpha1.ConfigSpec{SpecPatch: &apiextensionsv1.JSON{Raw: []byte(rawPatch)}},
+				}}}, "kubocd"); err != nil {
+					t.Fatal(err)
+				}
+				hr, release, pck, rendered, mod := baseInputs(nil, "tenant-a")
+				err := PopulateHelmRelease(hr, release, pck, rendered, "kcd-demo", mod, map[string]string{"main": "demo-main"}, cfgStore)
+				if !errors.Is(err, kubopackage.ErrNamespaceBoundary) {
+					t.Fatalf("expected ErrNamespaceBoundary for %s, got %v", name, err)
+				}
+			})
+		}
+	})
+
+	t.Run("null targetNamespace in specPatch rejected when Release targets another namespace", func(t *testing.T) {
+		hr, release, pck, rendered, mod := baseInputs(map[string]interface{}{"targetNamespace": nil}, "external-target")
+		err := PopulateHelmRelease(hr, release, pck, rendered, "kcd-demo", mod, map[string]string{"main": "demo-main"}, store)
+		if !errors.Is(err, kubopackage.ErrNamespaceBoundary) {
+			t.Fatalf("expected ErrNamespaceBoundary for null targetNamespace on cross-ns Release, got %v", err)
+		}
+	})
+
+	t.Run("null targetNamespace in specPatch allowed when Release targets its own namespace", func(t *testing.T) {
+		hr, release, pck, rendered, mod := baseInputs(map[string]interface{}{"targetNamespace": nil}, "tenant-a")
+		if err := PopulateHelmRelease(hr, release, pck, rendered, "kcd-demo", mod, map[string]string{"main": "demo-main"}, store); err != nil {
+			t.Fatalf("expected null targetNamespace on same-ns Release to succeed, got %v", err)
+		}
+	})
+
+	t.Run("moduleOverrides specPatch cannot hijack targetNamespace", func(t *testing.T) {
+		hr, release, pck, rendered, mod := baseInputs(nil, "tenant-a")
+		release.Spec.ModuleOverrides = []kv1alpha1.ModuleOverrideSpec{{
+			Module:    "main",
+			SpecPatch: &apiextensionsv1.JSON{Raw: []byte(`{"targetNamespace":"other-ns"}`)},
+		}}
+		err := PopulateHelmRelease(hr, release, pck, rendered, "kcd-demo", mod, map[string]string{"main": "demo-main"}, store)
+		if !errors.Is(err, kubopackage.ErrNamespaceBoundary) {
+			t.Fatalf("expected ErrNamespaceBoundary for moduleOverride targetNamespace hijack, got %v", err)
+		}
+	})
+}
+
+func TestHandleHelmReleaseFailsFatallyOnChartSourceHijackCreateAndPatch(t *testing.T) {
+	hijackPkg := fmt.Sprintf(afterRenderPackage, "", `    specPatch:
+      chart:
+        spec:
+          sourceRef:
+            namespace: other-ns
+`)
+
+	t.Run("create path returns fatal NamespaceBoundary without creating HelmRelease", func(t *testing.T) {
+		bed := newReleaseTestbed(t, hijackPkg, "", afterRenderContext)
+		got := bed.reconcile(t)
+		if got.err != nil {
+			t.Fatalf("expected fatal non-retrying error (err == nil), got %v", got.err)
+		}
+		if bed.phase(t) != kv1alpha1.ReleasePhaseError {
+			t.Fatalf("phase = %q, want ERROR", bed.phase(t))
+		}
+		got.mustReportEvent(t, "namespace boundary violation")
+		if !slices.ContainsFunc(got.events, func(e string) bool { return strings.Contains(e, "NamespaceBoundary") }) {
+			t.Fatalf("expected NamespaceBoundary event reason, got %v", got.events)
+		}
+		hr := &fluxv2.HelmRelease{}
+		if err := bed.client.Get(context.Background(), types.NamespacedName{Namespace: "apps", Name: "demo-main"}, hr); !apierrors.IsNotFound(err) {
+			t.Fatalf("HelmRelease should not have been created, got err=%v", err)
+		}
+	})
+
+	t.Run("patch path returns fatal NamespaceBoundary and leaves existing HelmRelease intact", func(t *testing.T) {
+		existing := readyHelmRelease()
+		existing.Spec.Chart = &fluxv2.HelmChartTemplate{
+			Spec: fluxv2.HelmChartTemplateSpec{
+				Chart:   "demo",
+				Version: "1.0.0",
+				SourceRef: fluxv2.CrossNamespaceObjectReference{
+					Kind:      sourcev1.HelmRepositoryKind,
+					Name:      "kcd-demo",
+					Namespace: "apps",
+				},
+			},
+		}
+		bed := newReleaseTestbed(t, hijackPkg, "", afterRenderContext, withObjects(t, existing))
+		got := bed.reconcile(t)
+		if got.err != nil {
+			t.Fatalf("expected fatal non-retrying error (err == nil), got %v", got.err)
+		}
+		if bed.phase(t) != kv1alpha1.ReleasePhaseError {
+			t.Fatalf("phase = %q, want ERROR", bed.phase(t))
+		}
+		got.mustReportEvent(t, "namespace boundary violation")
+		if !slices.ContainsFunc(got.events, func(e string) bool { return strings.Contains(e, "NamespaceBoundary") }) {
+			t.Fatalf("expected NamespaceBoundary event reason, got %v", got.events)
+		}
+		after := &fluxv2.HelmRelease{}
+		if err := bed.client.Get(context.Background(), types.NamespacedName{Namespace: "apps", Name: "demo-main"}, after); err != nil {
+			t.Fatal(err)
+		}
+		if after.Spec.Chart.Spec.SourceRef.Namespace != "apps" {
+			t.Fatalf("existing HelmRelease sourceRef.namespace was mutated to %q", after.Spec.Chart.Spec.SourceRef.Namespace)
+		}
+	})
+}
+
+func TestConnectionReconcilerObservedGenerationContractResetAndInvalidAllowedNamespaces(t *testing.T) {
+	scheme := runtime.NewScheme()
+	if err := kv1alpha1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("tracks ObservedGeneration and resets ContractKind when ClusterContract is deleted on valueless Connection", func(t *testing.T) {
+		cc := &kv1alpha1.ClusterContract{
+			ObjectMeta: metav1.ObjectMeta{Name: "signal", Generation: 3},
+			Spec:       kv1alpha1.ClusterContractSpec{Schema: &apiextensionsv1.JSON{Raw: []byte(`{"properties":{}}`)}},
+			Status:     kv1alpha1.ClusterContractStatus{Phase: kv1alpha1.ContractPhaseReady},
+		}
+		conn := &kv1alpha1.Connection{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "platform", Name: "shared-signal", Generation: 4},
+			Spec:       kv1alpha1.ConnectionSpec{Contract: "signal", AllowedNamespaces: kv1alpha1.AllowedNamespaces{"tenant-a"}},
+		}
+		cl := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(conn, cc).WithObjects(cc, conn).Build()
+		key := types.NamespacedName{Namespace: "platform", Name: "shared-signal"}
+
+		res := reconcileConnection(t, cl, key)
+		if res.err != nil {
+			t.Fatalf("initial reconcile failed: %v", res.err)
+		}
+		got := &kv1alpha1.Connection{}
+		if err := cl.Get(context.Background(), key, got); err != nil {
+			t.Fatal(err)
+		}
+		if got.Status.Phase != kv1alpha1.ConnectionPhaseReady || got.Status.ObservedGeneration != 4 ||
+			got.Status.ContractKind != kv1alpha1.KindClusterContract || got.Status.ContractGeneration != 3 {
+			t.Fatalf("unexpected status after ready reconcile: %+v", got.Status)
+		}
+
+		if err := cl.Delete(context.Background(), cc); err != nil {
+			t.Fatal(err)
+		}
+		got.Generation = 5
+		if err := cl.Update(context.Background(), got); err != nil {
+			t.Fatal(err)
+		}
+
+		res = reconcileConnection(t, cl, key)
+		if res.err != nil {
+			t.Fatalf("reconcile after contract deletion failed: %v", res.err)
+		}
+		if err := cl.Get(context.Background(), key, got); err != nil {
+			t.Fatal(err)
+		}
+		if got.Status.Phase != kv1alpha1.ConnectionPhaseReady || got.Status.ObservedGeneration != 5 {
+			t.Fatalf("expected READY at generation 5, got %+v", got.Status)
+		}
+		if got.Status.ContractKind != "" || got.Status.ContractGeneration != 0 {
+			t.Fatalf("ContractKind/ContractGeneration were not cleared after ClusterContract deletion: %+v", got.Status)
+		}
+	})
+
+	t.Run("marks ERROR and clears ContractKind on invalid allowedNamespaces without quoting input", func(t *testing.T) {
+		const canary = "CANARY_BAD_NS"
+		conn := &kv1alpha1.Connection{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "platform", Name: "bad-acl", Generation: 7},
+			Spec:       kv1alpha1.ConnectionSpec{Contract: "signal", AllowedNamespaces: kv1alpha1.AllowedNamespaces{canary}},
+			Status:     kv1alpha1.ConnectionStatus{Phase: kv1alpha1.ConnectionPhaseReady, ContractKind: kv1alpha1.KindClusterContract, ContractGeneration: 2},
+		}
+		cl := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(conn).WithObjects(conn).Build()
+		key := types.NamespacedName{Namespace: "platform", Name: "bad-acl"}
+
+		res := reconcileConnection(t, cl, key)
+		if res.err != nil {
+			t.Fatalf("invalid allowedNamespaces should be non-retrying ERROR, got err=%v", res.err)
+		}
+		got := &kv1alpha1.Connection{}
+		if err := cl.Get(context.Background(), key, got); err != nil {
+			t.Fatal(err)
+		}
+		if got.Status.Phase != kv1alpha1.ConnectionPhaseError || got.Status.ObservedGeneration != 7 ||
+			got.Status.ContractKind != "" || got.Status.ContractGeneration != 0 {
+			t.Fatalf("unexpected status on invalid allowedNamespaces: %+v", got.Status)
+		}
+		if strings.Contains(got.Status.Message, canary) {
+			t.Fatalf("status message %q leaked canary value", got.Status.Message)
+		}
+	})
+}
+
+type stubBIMHelper struct {
+	client.Client
+	releaseConns []kv1alpha1.Connection
+}
+
+func (h *stubBIMHelper) FindOutputConnectionsFromRelease(_ context.Context, _ *kv1alpha1.Release) ([]kv1alpha1.Connection, ReconcileError) {
+	return h.releaseConns, nil
+}
+
+func (h *stubBIMHelper) FindConnectionsFromContract(_ context.Context, _ string, _ string) ([]kv1alpha1.Connection, ReconcileError) {
+	return nil, nil
+}
+
+func TestCrossNamespaceConnectionAntiOracleAndLiveClusterContractFreshness(t *testing.T) {
+	scheme := runtime.NewScheme()
+	if err := kv1alpha1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+
+	makeInput := func(optional bool) []*kubopackage.InputRendered {
+		ir := &kubopackage.InputRendered{}
+		ir.Contract = "database"
+		ir.Alias = "db"
+		ir.Kind = kv1alpha1.KindConnection
+		ir.Optional = optional
+		ir.ConnectionRef.Namespace = "platform"
+		ir.ConnectionRef.Name = "shared-pg"
+		return []*kubopackage.InputRendered{ir}
+	}
+
+	clusterContract := func(schemaJSON string) *kv1alpha1.ClusterContract {
+		return &kv1alpha1.ClusterContract{
+			ObjectMeta: metav1.ObjectMeta{Name: "database", Generation: 1},
+			Spec:       kv1alpha1.ClusterContractSpec{Schema: &apiextensionsv1.JSON{Raw: []byte(schemaJSON)}},
+			Status:     kv1alpha1.ClusterContractStatus{Phase: kv1alpha1.ContractPhaseReady},
+		}
+	}
+
+	t.Run("denied cross-namespace Connection is indistinguishable from NotFound even with contract mismatch and canary", func(t *testing.T) {
+		for _, optional := range []bool{false, true} {
+			missingHelper := &stubBIMHelper{Client: fake.NewClientBuilder().WithScheme(scheme).Build()}
+			missingRes, missingErr := BuildInputModel(context.Background(), missingHelper, "tenant-a", makeInput(optional))
+			if missingErr != nil {
+				t.Fatalf("missing optional=%v returned unexpected error %v", optional, missingErr)
+			}
+
+			// Private cross-namespace connection with DIFFERENT contract and canary values.
+			deniedConn := &kv1alpha1.Connection{
+				ObjectMeta: metav1.ObjectMeta{Namespace: "platform", Name: "shared-pg", Generation: 1},
+				Spec: kv1alpha1.ConnectionSpec{
+					Contract: "completely-different-contract",
+					Values:   &apiextensionsv1.JSON{Raw: []byte(`{"secret":"` + canaryPassword + `"}`)},
+				},
+				Status: kv1alpha1.ConnectionStatus{
+					Phase:              kv1alpha1.ConnectionPhaseReady,
+					ObservedGeneration: 1,
+					ContractKind:       kv1alpha1.KindClusterContract,
+				},
+			}
+			deniedHelper := &stubBIMHelper{Client: fake.NewClientBuilder().WithScheme(scheme).WithObjects(deniedConn).Build()}
+			deniedRes, deniedErr := BuildInputModel(context.Background(), deniedHelper, "tenant-a", makeInput(optional))
+			if deniedErr != nil {
+				t.Fatalf("denied optional=%v returned unexpected error %v", optional, deniedErr)
+			}
+			if !reflect.DeepEqual(deniedRes, missingRes) {
+				t.Fatalf("optional=%v oracle leak:\n denied=%+v\nmissing=%+v", optional, deniedRes, missingRes)
+			}
+			if len(deniedRes.WatchedInputConnections) != 1 || deniedRes.WatchedInputConnections[0].Namespace != "platform" {
+				t.Fatalf("expected WatchedInputConnections to record denied ref for future grant wakeup, got %+v", deniedRes.WatchedInputConnections)
+			}
+		}
+	})
+
+	t.Run("authorized cross-namespace Connection requires READY ClusterContract and fails closed on every stale or shadow case", func(t *testing.T) {
+		validConn := func() *kv1alpha1.Connection {
+			return &kv1alpha1.Connection{
+				ObjectMeta: metav1.ObjectMeta{Namespace: "platform", Name: "shared-pg", Generation: 2},
+				Spec: kv1alpha1.ConnectionSpec{
+					Contract:          "database",
+					AllowedNamespaces: kv1alpha1.AllowedNamespaces{"tenant-a"},
+					Values:            &apiextensionsv1.JSON{Raw: []byte(`{"host":"pg.platform.svc"}`)},
+				},
+				Status: kv1alpha1.ConnectionStatus{
+					Phase:              kv1alpha1.ConnectionPhaseReady,
+					ObservedGeneration: 2,
+					ContractKind:       kv1alpha1.KindClusterContract,
+				},
+			}
+		}
+
+		// Happy path: allowed + READY at current generation + live ClusterContract validates values.
+		okClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(validConn(), clusterContract(hostSchema)).Build()
+		okRes, okErr := BuildInputModel(context.Background(), &stubBIMHelper{Client: okClient}, "tenant-a", makeInput(false))
+		if okErr != nil || len(okRes.Messages) != 0 {
+			t.Fatalf("authorized cross-namespace Connection failed: res=%+v err=%v", okRes, okErr)
+		}
+		if m, ok := okRes.InputModel["db"].(map[string]interface{}); !ok || m["host"] != "pg.platform.svc" {
+			t.Fatalf("unexpected resolved input values: %#v", okRes.InputModel)
+		}
+
+		failClosedCases := map[string][]client.Object{
+			"stale ObservedGeneration": func() []client.Object {
+				c := validConn()
+				c.Status.ObservedGeneration = 1
+				return []client.Object{c, clusterContract(hostSchema)}
+			}(),
+			"no ClusterContract (valueless)": func() []client.Object {
+				c := validConn()
+				c.Spec.Values = nil
+				return []client.Object{c}
+			}(),
+			"shadowing local Contract in provider namespace even with stale status.contractKind=ClusterContract": func() []client.Object {
+				shadow := &kv1alpha1.Contract{
+					ObjectMeta: metav1.ObjectMeta{Namespace: "platform", Name: "database"},
+					Spec:       kv1alpha1.ContractSpec{Schema: &apiextensionsv1.JSON{Raw: []byte(hostSchema)}},
+					Status:     kv1alpha1.ContractStatus{Phase: kv1alpha1.ContractPhaseReady},
+				}
+				return []client.Object{validConn(), clusterContract(hostSchema), shadow}
+			}(),
+			"ClusterContract schema rejects current Connection values": func() []client.Object {
+				strict := `{"properties":{"host":{"type":"string","pattern":"^prod-"}},"required":["host"]}`
+				return []client.Object{validConn(), clusterContract(strict)}
+			}(),
+			"invalid entry alongside tenant-a in allowedNamespaces (stale CRD fail-closed)": func() []client.Object {
+				c := validConn()
+				c.Spec.AllowedNamespaces = kv1alpha1.AllowedNamespaces{"tenant-a", "*"}
+				return []client.Object{c, clusterContract(hostSchema)}
+			}(),
+		}
+
+		for name, objs := range failClosedCases {
+			t.Run(name, func(t *testing.T) {
+				cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(objs...).Build()
+				res, err := BuildInputModel(context.Background(), &stubBIMHelper{Client: cl}, "tenant-a", makeInput(false))
+				if err != nil {
+					t.Fatalf("expected soft WAIT_ICNX message, got error %v", err)
+				}
+				if len(res.Messages) != 1 || len(res.InputModel) != 0 {
+					t.Fatalf("expected fail-closed waiting result, got messages=%v model=%v", res.Messages, res.InputModel)
+				}
+			})
+		}
+	})
+
+	t.Run("bimHandleReleaseRef filters Connections not controlled by target Release UID", func(t *testing.T) {
+		ctrlTrue := true
+		targetRel := &kv1alpha1.Release{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "tenant-a", Name: "pg", UID: "new-uid"},
+		}
+		staleConn := kv1alpha1.Connection{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: "tenant-a", Name: "kcd-pg-db", Generation: 1,
+				OwnerReferences: []metav1.OwnerReference{{
+					APIVersion: kv1alpha1.GroupVersion.String(), Kind: "Release", Name: "pg", UID: "old-uid", Controller: &ctrlTrue,
+				}},
+			},
+			Spec:   kv1alpha1.ConnectionSpec{Contract: "database", OutputName: "db", Values: &apiextensionsv1.JSON{Raw: []byte(`{"host":"stale"}`)}},
+			Status: kv1alpha1.ConnectionStatus{Phase: kv1alpha1.ConnectionPhaseReady, ObservedGeneration: 1},
+		}
+		cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(targetRel).Build()
+		helper := &stubBIMHelper{Client: cl, releaseConns: []kv1alpha1.Connection{staleConn}}
+		ir := &kubopackage.InputRendered{}
+		ir.Contract = "database"
+		ir.Alias = "db"
+		ir.Kind = kv1alpha1.KindConnection
+		ir.ReleaseRef.Namespace = "tenant-a"
+		ir.ReleaseRef.Name = "pg"
+
+		res, err := BuildInputModel(context.Background(), helper, "tenant-a", []*kubopackage.InputRendered{ir})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if len(res.InputModel) != 0 || len(res.Messages) != 1 {
+			t.Fatalf("stale UID Connection should have been filtered out, got model=%v messages=%v", res.InputModel, res.Messages)
+		}
+	})
+}
+
+func TestMissingConnectionsEventIsDeduplicatedAcrossRepeatedReconciles(t *testing.T) {
+	pkg := fmt.Sprintf(afterRenderPackage, `inputs: |
+  - contract: database
+    alias: db
+    connectionRef:
+      namespace: platform
+      name: private-pg`, "")
+
+	bed := newReleaseTestbed(t, pkg, "", afterRenderContext)
+	first := bed.reconcile(t)
+	if first.err != nil || bed.phase(t) != kv1alpha1.ReleasePhaseWaitInputConnections {
+		t.Fatalf("first reconcile: err=%v phase=%q", first.err, bed.phase(t))
+	}
+	if !slices.ContainsFunc(first.events, func(e string) bool { return strings.Contains(e, "MissingConnections") }) {
+		t.Fatalf("first reconcile did not emit MissingConnections event: %v", first.events)
+	}
+
+	second := bed.reconcile(t)
+	if second.err != nil || bed.phase(t) != kv1alpha1.ReleasePhaseWaitInputConnections {
+		t.Fatalf("second reconcile: err=%v phase=%q", second.err, bed.phase(t))
+	}
+	if slices.ContainsFunc(second.events, func(e string) bool { return strings.Contains(e, "MissingConnections") }) {
+		t.Fatalf("repeated unchanged WAIT_ICNX emitted duplicate MissingConnections event: %v", second.events)
+	}
+}
+
+func TestFullReconcileDeniedVsMissingCrossNamespaceConnectionParity(t *testing.T) {
+	pkg := fmt.Sprintf(afterRenderPackage, `inputs: |
+  - contract: database
+    alias: db
+    connectionRef:
+      namespace: platform
+      name: shared-pg`, "")
+
+	deniedConn := &kv1alpha1.Connection{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "platform", Name: "shared-pg", Generation: 1},
+		Spec: kv1alpha1.ConnectionSpec{
+			Contract: "completely-different-contract",
+			Values:   &apiextensionsv1.JSON{Raw: []byte(`{"secret":"` + canaryPassword + `"}`)},
+		},
+		Status: kv1alpha1.ConnectionStatus{
+			Phase:              kv1alpha1.ConnectionPhaseReady,
+			ObservedGeneration: 1,
+			ContractKind:       kv1alpha1.KindClusterContract,
+		},
+	}
+
+	missingBed := newReleaseTestbed(t, pkg, "", afterRenderContext)
+	missingGot := missingBed.reconcile(t)
+	missingRel := getDemo(t, missingBed)
+
+	deniedBed := newReleaseTestbed(t, pkg, "", afterRenderContext, withObjects(t, deniedConn))
+	deniedGot := deniedBed.reconcile(t)
+	deniedRel := getDemo(t, deniedBed)
+
+	if missingGot.err != nil || deniedGot.err != nil {
+		t.Fatalf("unexpected errors: missing=%v denied=%v", missingGot.err, deniedGot.err)
+	}
+	if deniedRel.Status.Phase != missingRel.Status.Phase || deniedRel.Status.Phase != kv1alpha1.ReleasePhaseWaitInputConnections {
+		t.Fatalf("phase mismatch: denied=%q missing=%q", deniedRel.Status.Phase, missingRel.Status.Phase)
+	}
+	if deniedRel.Status.Message != missingRel.Status.Message {
+		t.Fatalf("status message oracle: denied=%q missing=%q", deniedRel.Status.Message, missingRel.Status.Message)
+	}
+	if !reflect.DeepEqual(deniedRel.Status.WatchedInputConnections, missingRel.Status.WatchedInputConnections) {
+		t.Fatalf("WatchedInputConnections oracle: denied=%+v missing=%+v",
+			deniedRel.Status.WatchedInputConnections, missingRel.Status.WatchedInputConnections)
+	}
+	if !slices.Equal(deniedGot.events, missingGot.events) {
+		t.Fatalf("events oracle: denied=%v missing=%v", deniedGot.events, missingGot.events)
+	}
+	for sink, text := range deniedGot.sinks() {
+		if strings.Contains(text, canaryPassword[:7]) {
+			t.Errorf("denied %s leaked canary: %s", sink, text)
+		}
+	}
+}
+
+func TestSyncOwnedOutputConnectionGrantsRunsBeforeSuspendDurationFailureAndOrphanUIDChecks(t *testing.T) {
+	ctrlTrue := true
+	demoOwner := metav1.OwnerReference{
+		APIVersion: kv1alpha1.GroupVersion.String(),
+		Kind:       "Release",
+		Name:       "demo",
+		UID:        "demo",
+		Controller: &ctrlTrue,
+	}
+
+	t.Run("revokes drift on owned Connection even when Release is suspended", func(t *testing.T) {
+		conn := &kv1alpha1.Connection{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: "apps", Name: "kcd-demo-db", UID: "conn-1",
+				OwnerReferences: []metav1.OwnerReference{demoOwner},
+			},
+			Spec: kv1alpha1.ConnectionSpec{
+				Contract:          databaseContract,
+				OutputName:        "db",
+				AllowedNamespaces: kv1alpha1.AllowedNamespaces{"tenant-a", "tenant-rogue"},
+			},
+		}
+		manifest := fmt.Sprintf(afterRenderPackage, fmt.Sprintf(outputPackage, databaseContract, kv1alpha1.KindConnection, ""), "")
+		bed := newReleaseTestbed(t, manifest, "", afterRenderContext, withObjects(t, readyHelmRelease(), conn))
+
+		rel := getDemo(t, bed)
+		rel.Spec.Suspended = true
+		rel.Spec.OutputAllowedNamespaces = map[string]kv1alpha1.AllowedNamespaces{
+			"db": {"tenant-a"},
+		}
+		if err := bed.client.Update(context.Background(), rel); err != nil {
+			t.Fatal(err)
+		}
+
+		got := bed.reconcile(t)
+		if got.err != nil {
+			t.Fatalf("suspended reconcile failed: %v", got.err)
+		}
+		after := getConnectionDb(t, bed)
+		if !slices.Equal(after.Spec.AllowedNamespaces, kv1alpha1.AllowedNamespaces{"tenant-a"}) {
+			t.Fatalf("allowedNamespaces = %v, want [tenant-a] even while Release is suspended", after.Spec.AllowedNamespaces)
+		}
+	})
+
+	t.Run("revokes owned Connection grants immediately on a terminating Release stuck on child finalizer", func(t *testing.T) {
+		conn := &kv1alpha1.Connection{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: "apps", Name: "kcd-demo-db", UID: "conn-del",
+				OwnerReferences: []metav1.OwnerReference{demoOwner},
+			},
+			Spec: kv1alpha1.ConnectionSpec{
+				Contract:          databaseContract,
+				OutputName:        "db",
+				AllowedNamespaces: kv1alpha1.AllowedNamespaces{"tenant-revoked"},
+			},
+		}
+		stuckHR := readyHelmRelease()
+		stuckHR.Finalizers = []string{"test.kubocd.io/stuck"}
+		manifest := fmt.Sprintf(afterRenderPackage, fmt.Sprintf(outputPackage, databaseContract, kv1alpha1.KindConnection, ""), "")
+		bed := newReleaseTestbed(t, manifest, "", afterRenderContext, withObjects(t, stuckHR, conn))
+
+		rel := getDemo(t, bed)
+		rel.Finalizers = []string{global.FinalizerName}
+		rel.Spec.OutputAllowedNamespaces = nil
+		if err := bed.client.Update(context.Background(), rel); err != nil {
+			t.Fatal(err)
+		}
+		if err := bed.client.Delete(context.Background(), rel); err != nil {
+			t.Fatal(err)
+		}
+
+		got := bed.reconcile(t)
+		if got.err != nil {
+			t.Fatalf("terminating reconcile failed: %v", got.err)
+		}
+		if bed.phase(t) != kv1alpha1.ReleasePhaseDeleting {
+			t.Fatalf("phase = %q, want DELETING while child HelmRelease is stuck", bed.phase(t))
+		}
+		after := getConnectionDb(t, bed)
+		if len(after.Spec.AllowedNamespaces) != 0 {
+			t.Fatalf("owned Connection grants were not revoked during DELETING: %v", after.Spec.AllowedNamespaces)
+		}
+	})
+
+	t.Run("revokes owned Connection grants even when Release fails ValidateDurations", func(t *testing.T) {
+		conn := &kv1alpha1.Connection{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: "apps", Name: "kcd-demo-db", UID: "conn-dur",
+				OwnerReferences: []metav1.OwnerReference{demoOwner},
+			},
+			Spec: kv1alpha1.ConnectionSpec{
+				Contract:          databaseContract,
+				OutputName:        "db",
+				AllowedNamespaces: kv1alpha1.AllowedNamespaces{"tenant-revoked"},
+			},
+		}
+		manifest := fmt.Sprintf(afterRenderPackage, fmt.Sprintf(outputPackage, databaseContract, kv1alpha1.KindConnection, ""), "")
+		bed := newReleaseTestbed(t, manifest, "", afterRenderContext, withObjects(t, readyHelmRelease(), conn))
+
+		rel := getDemo(t, bed)
+		if err := json.Unmarshal([]byte(`"9999999h"`), &rel.Spec.Package.Interval); err != nil {
+			t.Fatal(err)
+		}
+		rel.Spec.OutputAllowedNamespaces = nil
+		if err := bed.client.Update(context.Background(), rel); err != nil {
+			t.Fatal(err)
+		}
+
+		got := bed.reconcile(t)
+		if got.err != nil || bed.phase(t) != kv1alpha1.ReleasePhaseError {
+			t.Fatalf("expected fatal InvalidDuration ERROR, got err=%v phase=%q", got.err, bed.phase(t))
+		}
+		after := getConnectionDb(t, bed)
+		if len(after.Spec.AllowedNamespaces) != 0 {
+			t.Fatalf("owned Connection grants were not revoked before InvalidDuration: %v", after.Spec.AllowedNamespaces)
+		}
+	})
+
+	t.Run("revokes owned Connection grants even when Release waits on WAIT_DEPS", func(t *testing.T) {
+		conn := &kv1alpha1.Connection{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: "apps", Name: "kcd-demo-db", UID: "conn-deps",
+				OwnerReferences: []metav1.OwnerReference{demoOwner},
+			},
+			Spec: kv1alpha1.ConnectionSpec{
+				Contract:          databaseContract,
+				OutputName:        "db",
+				AllowedNamespaces: kv1alpha1.AllowedNamespaces{"tenant-revoked"},
+			},
+		}
+		manifest := fmt.Sprintf(afterRenderPackage, fmt.Sprintf(outputPackage, databaseContract, kv1alpha1.KindConnection, ""), "")
+		bed := newReleaseTestbed(t, manifest, "", afterRenderContext, withObjects(t, readyHelmRelease(), conn))
+
+		rel := getDemo(t, bed)
+		rel.Spec.Dependencies = []string{"missing-role"}
+		rel.Spec.OutputAllowedNamespaces = nil
+		if err := bed.client.Update(context.Background(), rel); err != nil {
+			t.Fatal(err)
+		}
+
+		got := bed.reconcile(t)
+		if got.err != nil || bed.phase(t) != kv1alpha1.ReleasePhaseWaitDependencies {
+			t.Fatalf("expected WAIT_DEPS, got err=%v phase=%q", got.err, bed.phase(t))
+		}
+		after := getConnectionDb(t, bed)
+		if len(after.Spec.AllowedNamespaces) != 0 {
+			t.Fatalf("owned Connection grants were not revoked before WAIT_DEPS: %v", after.Spec.AllowedNamespaces)
+		}
+	})
+}
+
+func TestOutputAllowedNamespacesValidationAndOrphanUIDChecks(t *testing.T) {
+	ctrlTrue := true
+	demoOwner := metav1.OwnerReference{
+		APIVersion: kv1alpha1.GroupVersion.String(),
+		Kind:       "Release",
+		Name:       "demo",
+		UID:        "demo",
+		Controller: &ctrlTrue,
+	}
+
+	t.Run("outputs rendering null still rejects non-empty outputAllowedNamespaces as unknown key", func(t *testing.T) {
+		nullOutputsPkg := fmt.Sprintf(afterRenderPackage, "outputs: \"null\"", "")
+		bed := newReleaseTestbed(t, nullOutputsPkg, "", afterRenderContext, withObjects(t, readyHelmRelease()))
+
+		rel := getDemo(t, bed)
+		rel.Spec.OutputAllowedNamespaces = map[string]kv1alpha1.AllowedNamespaces{
+			"db": {"tenant-a"},
+		}
+		if err := bed.client.Update(context.Background(), rel); err != nil {
+			t.Fatal(err)
+		}
+
+		got := bed.reconcile(t)
+		if got.err != nil || bed.phase(t) != kv1alpha1.ReleasePhaseError {
+			t.Fatalf("expected fatal ERROR when outputs renders null with non-empty outputAllowedNamespaces, got err=%v phase=%q", got.err, bed.phase(t))
+		}
+		got.mustReportEvent(t, "unknown output 'db'")
+		if !slices.ContainsFunc(got.events, func(e string) bool { return strings.Contains(e, "InvalidOutputAllowedNamespaces") }) {
+			t.Fatalf("expected InvalidOutputAllowedNamespaces event reason, got %v", got.events)
+		}
+	})
+
+	t.Run("invalid outputAllowedNamespaces clears owned Connection grants fail-closed before fatal error", func(t *testing.T) {
+		conn := &kv1alpha1.Connection{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: "apps", Name: "kcd-demo-db", UID: "conn-2",
+				OwnerReferences: []metav1.OwnerReference{demoOwner},
+			},
+			Spec: kv1alpha1.ConnectionSpec{
+				Contract:          databaseContract,
+				OutputName:        "db",
+				AllowedNamespaces: kv1alpha1.AllowedNamespaces{"tenant-a"},
+			},
+		}
+		manifest := fmt.Sprintf(afterRenderPackage, fmt.Sprintf(outputPackage, databaseContract, kv1alpha1.KindConnection, ""), "")
+		bed := newReleaseTestbed(t, manifest, "", afterRenderContext, withObjects(t, readyHelmRelease(), conn))
+
+		rel := getDemo(t, bed)
+		rel.Spec.OutputAllowedNamespaces = map[string]kv1alpha1.AllowedNamespaces{
+			"db": {"tenant-a", "*"},
+		}
+		if err := bed.client.Update(context.Background(), rel); err != nil {
+			t.Fatal(err)
+		}
+
+		got := bed.reconcile(t)
+		if got.err != nil || bed.phase(t) != kv1alpha1.ReleasePhaseError {
+			t.Fatalf("expected fatal ERROR on invalid outputAllowedNamespaces, got err=%v phase=%q", got.err, bed.phase(t))
+		}
+		got.mustReportEvent(t, "allowedNamespaces[1] is not a valid namespace name")
+		if !slices.ContainsFunc(got.events, func(e string) bool { return strings.Contains(e, "InvalidOutputAllowedNamespaces") }) {
+			t.Fatalf("expected InvalidOutputAllowedNamespaces event reason, got %v", got.events)
+		}
+		after := getConnectionDb(t, bed)
+		if len(after.Spec.AllowedNamespaces) != 0 {
+			t.Fatalf("owned Connection grants were not cleared fail-closed: %v", after.Spec.AllowedNamespaces)
+		}
+	})
+
+	t.Run("oversized outputAllowedNamespaces clears owned Connection grants fail-closed before fatal error", func(t *testing.T) {
+		conn := &kv1alpha1.Connection{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: "apps", Name: "kcd-demo-db", UID: "conn-over",
+				OwnerReferences: []metav1.OwnerReference{demoOwner},
+			},
+			Spec: kv1alpha1.ConnectionSpec{
+				Contract:          databaseContract,
+				OutputName:        "db",
+				AllowedNamespaces: kv1alpha1.AllowedNamespaces{"tenant-a"},
+			},
+		}
+		manifest := fmt.Sprintf(afterRenderPackage, fmt.Sprintf(outputPackage, databaseContract, kv1alpha1.KindConnection, ""), "")
+		bed := newReleaseTestbed(t, manifest, "", afterRenderContext, withObjects(t, readyHelmRelease(), conn))
+
+		rel := getDemo(t, bed)
+		rel.Spec.OutputAllowedNamespaces = make(map[string]kv1alpha1.AllowedNamespaces, kv1alpha1.MaxOutputAllowedNamespaces+1)
+		rel.Spec.OutputAllowedNamespaces["db"] = kv1alpha1.AllowedNamespaces{"tenant-a"}
+		for i := range kv1alpha1.MaxOutputAllowedNamespaces {
+			rel.Spec.OutputAllowedNamespaces[fmt.Sprintf("extra-%d", i)] = kv1alpha1.AllowedNamespaces{"tenant-a"}
+		}
+		if err := bed.client.Update(context.Background(), rel); err != nil {
+			t.Fatal(err)
+		}
+
+		got := bed.reconcile(t)
+		if got.err != nil || bed.phase(t) != kv1alpha1.ReleasePhaseError {
+			t.Fatalf("expected fatal ERROR on oversized outputAllowedNamespaces, got err=%v phase=%q", got.err, bed.phase(t))
+		}
+		got.mustReportEvent(t, "exceeds the maximum")
+		after := getConnectionDb(t, bed)
+		if len(after.Spec.AllowedNamespaces) != 0 {
+			t.Fatalf("owned Connection grants were not cleared fail-closed on oversized map: %v", after.Spec.AllowedNamespaces)
+		}
+	})
+
+	t.Run("unknown output key in outputAllowedNamespaces fails fatally after Package.Render without undoing valid revocations", func(t *testing.T) {
+		conn := &kv1alpha1.Connection{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: "apps", Name: "kcd-demo-db", UID: "conn-3",
+				OwnerReferences: []metav1.OwnerReference{demoOwner},
+			},
+			Spec: kv1alpha1.ConnectionSpec{
+				Contract:          databaseContract,
+				OutputName:        "db",
+				AllowedNamespaces: kv1alpha1.AllowedNamespaces{"tenant-revoked"},
+			},
+		}
+		manifest := fmt.Sprintf(afterRenderPackage, fmt.Sprintf(outputPackage, databaseContract, kv1alpha1.KindConnection, ""), "")
+		bed := newReleaseTestbed(t, manifest, "", afterRenderContext, withObjects(t, readyHelmRelease(), conn))
+
+		rel := getDemo(t, bed)
+		rel.Spec.OutputAllowedNamespaces = map[string]kv1alpha1.AllowedNamespaces{
+			"typo-output": {"tenant-a"},
+		}
+		if err := bed.client.Update(context.Background(), rel); err != nil {
+			t.Fatal(err)
+		}
+
+		got := bed.reconcile(t)
+		if got.err != nil || bed.phase(t) != kv1alpha1.ReleasePhaseError {
+			t.Fatalf("expected fatal ERROR for unknown output key, got err=%v phase=%q", got.err, bed.phase(t))
+		}
+		got.mustReportEvent(t, "unknown output 'typo-output'")
+		if !slices.ContainsFunc(got.events, func(e string) bool { return strings.Contains(e, "InvalidOutputAllowedNamespaces") }) {
+			t.Fatalf("expected InvalidOutputAllowedNamespaces event reason, got %v", got.events)
+		}
+		after := getConnectionDb(t, bed)
+		if len(after.Spec.AllowedNamespaces) != 0 {
+			t.Fatalf("revocation on real output 'db' should have persisted, got %v", after.Spec.AllowedNamespaces)
+		}
+	})
+
+	t.Run("orphan Connection deletion skips foreign UID owner and uses UID precondition on owned orphan", func(t *testing.T) {
+		staleOwner := metav1.OwnerReference{
+			APIVersion: kv1alpha1.GroupVersion.String(),
+			Kind:       "Release",
+			Name:       "demo",
+			UID:        "previous-release-uid",
+			Controller: &ctrlTrue,
+		}
+		ownedOrphan := &kv1alpha1.Connection{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: "apps", Name: "kcd-demo-old", UID: "orphan-uid-1",
+				OwnerReferences: []metav1.OwnerReference{demoOwner},
+			},
+			Spec: kv1alpha1.ConnectionSpec{Contract: databaseContract},
+		}
+		foreignOrphan := &kv1alpha1.Connection{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: "apps", Name: "kcd-demo-foreign", UID: "foreign-uid-1",
+				OwnerReferences: []metav1.OwnerReference{staleOwner},
+			},
+			Spec: kv1alpha1.ConnectionSpec{Contract: databaseContract},
+		}
+
+		var deletedUIDs []types.UID
+		recordDeletes := func(r *ReleaseReconciler) {
+			r.Client = interceptor.NewClient(r.Client.(client.WithWatch), interceptor.Funcs{
+				Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+					if _, ok := obj.(*kv1alpha1.Connection); ok {
+						do := &client.DeleteOptions{}
+						do.ApplyOptions(opts)
+						if do.Preconditions == nil || do.Preconditions.UID == nil {
+							return errors.New("missing UID precondition on orphan Connection delete")
+						}
+						deletedUIDs = append(deletedUIDs, *do.Preconditions.UID)
+					}
+					return c.Delete(ctx, obj, opts...)
+				},
+			})
+		}
+
+		manifest := fmt.Sprintf(afterRenderPackage, "", "")
+		bed := newReleaseTestbed(t, manifest, "", afterRenderContext,
+			withObjects(t, readyHelmRelease(), ownedOrphan, foreignOrphan), recordDeletes)
+		got := bed.reconcile(t)
+		if got.err != nil {
+			t.Fatalf("reconcile failed: %v", got.err)
+		}
+		if !slices.Equal(deletedUIDs, []types.UID{"orphan-uid-1"}) {
+			t.Fatalf("deleted Connection UIDs = %v, want [orphan-uid-1]", deletedUIDs)
+		}
+		if err := bed.client.Get(context.Background(), types.NamespacedName{Namespace: "apps", Name: "kcd-demo-foreign"}, &kv1alpha1.Connection{}); err != nil {
+			t.Fatalf("foreign UID Connection should not have been deleted: %v", err)
+		}
+	})
+}
+
+func TestContextAllowedNamespacesIsolationInComputeContextAndContextReconciler(t *testing.T) {
+	scheme := runtime.NewScheme()
+	if err := kv1alpha1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("ComputeContext denies private cross-namespace Context identically to NotFound and exempts defaultContexts", func(t *testing.T) {
+		platformDefault := &kv1alpha1.Context{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "kubocd", Name: "global-default"},
+			Spec:       kv1alpha1.ContextSpec{Context: &apiextensionsv1.JSON{Raw: []byte(`{"platform":"default"}`)}},
+			Status:     kv1alpha1.ContextStatus{Phase: kv1alpha1.ContextPhaseReady},
+		}
+		privateErrCtx := &kv1alpha1.Context{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "tenant-b", Name: "secret-ctx"},
+			Spec:       kv1alpha1.ContextSpec{Context: &apiextensionsv1.JSON{Raw: []byte(`{"secret":"` + canaryPassword + `"}`)}},
+			Status:     kv1alpha1.ContextStatus{Phase: kv1alpha1.ContextPhaseError},
+		}
+		sharedCtx := &kv1alpha1.Context{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "tenant-b", Name: "shared-ctx"},
+			Spec: kv1alpha1.ContextSpec{
+				AllowedNamespaces: kv1alpha1.AllowedNamespaces{"tenant-a"},
+				Context:           &apiextensionsv1.JSON{Raw: []byte(`{"shared":"yes"}`)},
+			},
+			Status: kv1alpha1.ContextStatus{Phase: kv1alpha1.ContextPhaseReady},
+		}
+		cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(platformDefault, privateErrCtx, sharedCtx).Build()
+		store := configstore.New()
+		if err := store.AddConfigs(&kv1alpha1.ConfigList{Items: []kv1alpha1.Config{{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "kubocd", Name: "conf"},
+			Spec: kv1alpha1.ConfigSpec{
+				DefaultContexts: []kv1alpha1.NamespacedName{{Namespace: "kubocd", Name: "global-default"}},
+			},
+		}}}, "kubocd"); err != nil {
+			t.Fatal(err)
+		}
+
+		// Denied foreign Context (even when Phase == ERROR) must return exact same message/reason as NotFound.
+		relDenied := &kv1alpha1.Release{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "tenant-a", Name: "app"},
+			Spec: kv1alpha1.ReleaseSpec{
+				Contexts: []kv1alpha1.NamespacedName{{Namespace: "tenant-b", Name: "secret-ctx"}},
+			},
+		}
+		_, _, deniedErr := ComputeContext(context.Background(), cl, relDenied, store, map[string]interface{}{})
+		relMissing := &kv1alpha1.Release{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "tenant-a", Name: "app"},
+			Spec: kv1alpha1.ReleaseSpec{
+				Contexts: []kv1alpha1.NamespacedName{{Namespace: "tenant-b", Name: "does-not-exist"}},
+			},
+		}
+		_, _, missingErr := ComputeContext(context.Background(), cl, relMissing, store, map[string]interface{}{})
+		if deniedErr == nil || missingErr == nil {
+			t.Fatalf("expected errors: denied=%v missing=%v", deniedErr, missingErr)
+		}
+		if deniedErr.GetEventReason() != "ContextNotFound" || missingErr.GetEventReason() != "ContextNotFound" {
+			t.Fatalf("reasons differ: denied=%q missing=%q", deniedErr.GetEventReason(), missingErr.GetEventReason())
+		}
+		wantDenied := "context 'tenant-b:secret-ctx' not found or not accessible"
+		if deniedErr.Error() != wantDenied {
+			t.Fatalf("denied error = %q, want %q", deniedErr.Error(), wantDenied)
+		}
+
+		// Authorized shared Context plus exempted platform defaultContext both succeed.
+		relAllowed := &kv1alpha1.Release{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "tenant-a", Name: "app"},
+			Spec: kv1alpha1.ReleaseSpec{
+				Contexts: []kv1alpha1.NamespacedName{{Namespace: "tenant-b", Name: "shared-ctx"}},
+			},
+		}
+		merged, _, err := ComputeContext(context.Background(), cl, relAllowed, store, map[string]interface{}{})
+		if err != nil {
+			t.Fatalf("expected authorized + defaultContext merge to succeed, got %v", err)
+		}
+		if merged["platform"] != "default" || merged["shared"] != "yes" {
+			t.Fatalf("unexpected merged context: %#v", merged)
+		}
+	})
+
+	t.Run("ContextReconciler denies unauthorized parent uniformly and parentCycle does not traverse unauthorized parents", func(t *testing.T) {
+		// tenant-b:b points back to tenant-a:a, AND is in ERROR, AND is private (does not allow tenant-a).
+		// tenant-a:a points to tenant-b:b. Neither ParentCycle nor ParentError may leak.
+		ctxA := &kv1alpha1.Context{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "tenant-a", Name: "a"},
+			Spec: kv1alpha1.ContextSpec{
+				Parents: []kv1alpha1.NamespacedName{{Namespace: "tenant-b", Name: "b"}},
+			},
+		}
+		ctxB := &kv1alpha1.Context{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "tenant-b", Name: "b"},
+			Spec: kv1alpha1.ContextSpec{
+				Parents: []kv1alpha1.NamespacedName{{Namespace: "tenant-a", Name: "a"}},
+			},
+			Status: kv1alpha1.ContextStatus{Phase: kv1alpha1.ContextPhaseError},
+		}
+		cl := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(ctxA, ctxB).WithObjects(ctxA, ctxB).Build()
+		rec := record.NewFakeRecorder(10)
+		reconciler := &ContextReconciler{Client: cl, EventRecorder: rec, Logger: logr.Discard()}
+
+		_, err := reconciler.Reconcile(context.Background(), ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "tenant-a", Name: "a"}})
+		if err != nil {
+			t.Fatalf("expected fatal MissingParent (err == nil), got %v", err)
+		}
+		gotA := &kv1alpha1.Context{}
+		if err := cl.Get(context.Background(), types.NamespacedName{Namespace: "tenant-a", Name: "a"}, gotA); err != nil {
+			t.Fatal(err)
+		}
+		if gotA.Status.Phase != kv1alpha1.ContextPhaseError {
+			t.Fatalf("phase = %q, want ERROR", gotA.Status.Phase)
+		}
+		if len(rec.Events) == 0 {
+			t.Fatal("expected MissingParent event")
+		}
+		ev := <-rec.Events
+		if !strings.Contains(ev, "MissingParent") || !strings.Contains(ev, "parent 'tenant-b:b' not found or not accessible") {
+			t.Fatalf("unexpected event (possible oracle leak): %q", ev)
+		}
+	})
+
+	t.Run("parentCycle still catches real cycle when target node was first reached through a denied edge", func(t *testing.T) {
+		// tenant-a:a -> [tenant-b:c (denied to tenant-a), tenant-b:b (allows tenant-a)]
+		// tenant-b:b -> [tenant-b:c (same-ns allowed)] -> [tenant-a:a (allows tenant-b)]
+		ctxA := &kv1alpha1.Context{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "tenant-a", Name: "a"},
+			Spec: kv1alpha1.ContextSpec{
+				AllowedNamespaces: kv1alpha1.AllowedNamespaces{"tenant-b"},
+				Parents: []kv1alpha1.NamespacedName{
+					{Namespace: "tenant-b", Name: "c"},
+					{Namespace: "tenant-b", Name: "b"},
+				},
+			},
+		}
+		ctxB := &kv1alpha1.Context{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "tenant-b", Name: "b"},
+			Spec: kv1alpha1.ContextSpec{
+				AllowedNamespaces: kv1alpha1.AllowedNamespaces{"tenant-a"},
+				Parents:           []kv1alpha1.NamespacedName{{Namespace: "tenant-b", Name: "c"}},
+			},
+			Status: kv1alpha1.ContextStatus{Phase: kv1alpha1.ContextPhaseReady},
+		}
+		ctxC := &kv1alpha1.Context{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "tenant-b", Name: "c"},
+			Spec: kv1alpha1.ContextSpec{
+				Parents: []kv1alpha1.NamespacedName{{Namespace: "tenant-a", Name: "a"}},
+			},
+			Status: kv1alpha1.ContextStatus{Phase: kv1alpha1.ContextPhaseReady},
+		}
+		cl := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(ctxA, ctxB, ctxC).WithObjects(ctxA, ctxB, ctxC).Build()
+		cycle := parentCycle(context.Background(), cl, ctxA)
+		want := "tenant-a:a -> tenant-b:b -> tenant-b:c -> tenant-a:a"
+		if cycle != want {
+			t.Fatalf("parentCycle = %q, want %q", cycle, want)
+		}
+	})
+
+	t.Run("revoking parent allowedNamespaces clears stale child status.context", func(t *testing.T) {
+		parent := &kv1alpha1.Context{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "tenant-b", Name: "shared"},
+			Spec: kv1alpha1.ContextSpec{
+				AllowedNamespaces: kv1alpha1.AllowedNamespaces{"tenant-a"},
+				Context:           &apiextensionsv1.JSON{Raw: []byte(`{"secret":"` + canaryPassword + `"}`)},
+			},
+			Status: kv1alpha1.ContextStatus{Phase: kv1alpha1.ContextPhaseReady},
+		}
+		child := &kv1alpha1.Context{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "tenant-a", Name: "consumer"},
+			Spec: kv1alpha1.ContextSpec{
+				Parents: []kv1alpha1.NamespacedName{{Namespace: "tenant-b", Name: "shared"}},
+				Context: &apiextensionsv1.JSON{Raw: []byte(`{"own":"val"}`)},
+			},
+		}
+		cl := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(parent, child).WithObjects(parent, child).Build()
+		reconciler := &ContextReconciler{Client: cl, EventRecorder: record.NewFakeRecorder(10), Logger: logr.Discard()}
+		req := ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "tenant-a", Name: "consumer"}}
+
+		if _, err := reconciler.Reconcile(context.Background(), req); err != nil {
+			t.Fatalf("initial reconcile failed: %v", err)
+		}
+		got := &kv1alpha1.Context{}
+		if err := cl.Get(context.Background(), req.NamespacedName, got); err != nil {
+			t.Fatal(err)
+		}
+		if got.Status.Phase != kv1alpha1.ContextPhaseReady || got.Status.Context == nil || !strings.Contains(string(got.Status.Context.Raw), canaryPassword) {
+			t.Fatalf("expected merged READY child context before revocation, got %+v", got.Status)
+		}
+
+		// Revoke tenant-a from parent.spec.allowedNamespaces and reconcile child again.
+		storedParent := &kv1alpha1.Context{}
+		if err := cl.Get(context.Background(), types.NamespacedName{Namespace: "tenant-b", Name: "shared"}, storedParent); err != nil {
+			t.Fatal(err)
+		}
+		storedParent.Spec.AllowedNamespaces = nil
+		if err := cl.Update(context.Background(), storedParent); err != nil {
+			t.Fatal(err)
+		}
+
+		if _, err := reconciler.Reconcile(context.Background(), req); err != nil {
+			t.Fatalf("post-revocation reconcile failed: %v", err)
+		}
+		if err := cl.Get(context.Background(), req.NamespacedName, got); err != nil {
+			t.Fatal(err)
+		}
+		if got.Status.Phase != kv1alpha1.ContextPhaseError || got.Status.Context != nil {
+			t.Fatalf("stale child status.context was not cleared after parent revocation: phase=%q context=%v", got.Status.Phase, got.Status.Context)
+		}
+	})
+}
+
+func TestStatusPatchCarriesUIDAndResourceVersionAndRejectsRecreationRace(t *testing.T) {
+	scheme := runtime.NewScheme()
+	if err := kv1alpha1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+
+	assertPatchCarriesIdentity := func(t *testing.T, data []byte, wantUID types.UID, wantRV string) {
+		t.Helper()
+		var payload struct {
+			Metadata struct {
+				UID             string `json:"uid"`
+				ResourceVersion string `json:"resourceVersion"`
+			} `json:"metadata"`
+		}
+		if err := json.Unmarshal(data, &payload); err != nil {
+			t.Fatalf("invalid status patch JSON: %v", err)
+		}
+		if payload.Metadata.UID != string(wantUID) {
+			t.Errorf("status patch metadata.uid = %q, want %q (patch=%s)", payload.Metadata.UID, wantUID, string(data))
+		}
+		if payload.Metadata.ResourceVersion != wantRV {
+			t.Errorf("status patch metadata.resourceVersion = %q, want %q (patch=%s)", payload.Metadata.ResourceVersion, wantRV, string(data))
+		}
+	}
+
+	t.Run("ConnectionReconciler status patch rejects deleted-and-recreated same-name Connection", func(t *testing.T) {
+		orig := &kv1alpha1.Connection{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "platform", Name: "shared-pg", UID: "uid-old", Generation: 1},
+			Spec:       kv1alpha1.ConnectionSpec{Contract: "signal"},
+		}
+		base := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(orig).WithObjects(orig).Build()
+		key := types.NamespacedName{Namespace: "platform", Name: "shared-pg"}
+		stored := &kv1alpha1.Connection{}
+		if err := base.Get(context.Background(), key, stored); err != nil {
+			t.Fatal(err)
+		}
+		origRV := stored.ResourceVersion
+
+		raced := interceptor.NewClient(base, interceptor.Funcs{
+			SubResourcePatch: func(ctx context.Context, c client.Client, subResourceName string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
+				if subResourceName == "status" {
+					data, err := patch.Data(obj)
+					if err != nil {
+						return err
+					}
+					assertPatchCarriesIdentity(t, data, "uid-old", origRV)
+					// Simulate delete + recreate at generation 1 with a new UID and higher ResourceVersion.
+					if err := base.Delete(ctx, stored); err != nil {
+						return err
+					}
+					recreated := &kv1alpha1.Connection{
+						ObjectMeta: metav1.ObjectMeta{Namespace: "platform", Name: "shared-pg", UID: "uid-new", Generation: 1},
+						Spec:       kv1alpha1.ConnectionSpec{Contract: "signal", Values: &apiextensionsv1.JSON{Raw: []byte(`{"host":"new"}`)}},
+					}
+					if err := base.Create(ctx, recreated); err != nil {
+						return err
+					}
+				}
+				return c.SubResource(subResourceName).Patch(ctx, obj, patch, opts...)
+			},
+		})
+		reconciler := &ConnectionReconciler{Client: raced, EventRecorder: record.NewFakeRecorder(10), Logger: logr.Discard()}
+		_, err := reconciler.Reconcile(context.Background(), ctrl.Request{NamespacedName: key})
+		if err == nil {
+			t.Fatal("expected stale Connection status patch to be rejected on recreation race")
+		}
+		after := &kv1alpha1.Connection{}
+		if err := base.Get(context.Background(), key, after); err != nil {
+			t.Fatal(err)
+		}
+		if after.UID != "uid-new" || after.Status.Phase != "" || after.Status.ObservedGeneration != 0 {
+			t.Fatalf("recreated Connection status was polluted: uid=%q status=%+v", after.UID, after.Status)
+		}
+	})
+
+	t.Run("ClaimReconciler status patch rejects deleted-and-recreated same-name Claim", func(t *testing.T) {
+		conn := &kv1alpha1.Connection{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "tenant-a", Name: "local-pg", Generation: 1},
+			Spec:       kv1alpha1.ConnectionSpec{Contract: "signal"},
+			Status:     kv1alpha1.ConnectionStatus{Phase: kv1alpha1.ConnectionPhaseReady, ObservedGeneration: 1},
+		}
+		orig := &kv1alpha1.Claim{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "tenant-a", Name: "app-db", UID: "claim-old", Generation: 1},
+			Spec:       kv1alpha1.ClaimSpec{Contract: "signal", Target: kv1alpha1.ClaimTarget{Connection: "local-pg"}},
+		}
+		base := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(orig).WithObjects(conn, orig).Build()
+		key := types.NamespacedName{Namespace: "tenant-a", Name: "app-db"}
+		stored := &kv1alpha1.Claim{}
+		if err := base.Get(context.Background(), key, stored); err != nil {
+			t.Fatal(err)
+		}
+		origRV := stored.ResourceVersion
+
+		raced := interceptor.NewClient(base, interceptor.Funcs{
+			SubResourcePatch: func(ctx context.Context, c client.Client, subResourceName string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
+				if subResourceName == "status" {
+					data, err := patch.Data(obj)
+					if err != nil {
+						return err
+					}
+					assertPatchCarriesIdentity(t, data, "claim-old", origRV)
+					if err := base.Delete(ctx, stored); err != nil {
+						return err
+					}
+					recreated := &kv1alpha1.Claim{
+						ObjectMeta: metav1.ObjectMeta{Namespace: "tenant-a", Name: "app-db", UID: "claim-new", Generation: 1},
+						Spec:       kv1alpha1.ClaimSpec{Contract: "signal", Target: kv1alpha1.ClaimTarget{Connection: "other-pg"}},
+					}
+					if err := base.Create(ctx, recreated); err != nil {
+						return err
+					}
+				}
+				return c.SubResource(subResourceName).Patch(ctx, obj, patch, opts...)
+			},
+		})
+		reconciler := &ClaimReconciler{Client: raced, EventRecorder: record.NewFakeRecorder(10), Logger: logr.Discard()}
+		_, err := reconciler.Reconcile(context.Background(), ctrl.Request{NamespacedName: key})
+		if err == nil {
+			t.Fatal("expected stale Claim status patch to be rejected on recreation race")
+		}
+		after := &kv1alpha1.Claim{}
+		if err := base.Get(context.Background(), key, after); err != nil {
+			t.Fatal(err)
+		}
+		if after.UID != "claim-new" || after.Status.Phase != "" || after.Status.ObservedGeneration != 0 {
+			t.Fatalf("recreated Claim status was polluted: uid=%q status=%+v", after.UID, after.Status)
+		}
+	})
+}
+
+func TestClaimHardeningRejectsInvalidTargetConnectionAndStaleConnectionAndUsesUIDPreconditions(t *testing.T) {
+	scheme := runtime.NewScheme()
+	if err := kv1alpha1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("ClaimReconciler rejects cross-namespace slash name and stale Connection ObservedGeneration", func(t *testing.T) {
+		badClaim := &kv1alpha1.Claim{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "tenant-a", Name: "bad-claim", Generation: 1},
+			Spec: kv1alpha1.ClaimSpec{
+				Contract: "database",
+				Target:   kv1alpha1.ClaimTarget{Connection: "platform/shared-pg"},
+			},
+		}
+		staleConn := &kv1alpha1.Connection{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "tenant-a", Name: "local-pg", Generation: 3},
+			Spec:       kv1alpha1.ConnectionSpec{Contract: "database"},
+			Status:     kv1alpha1.ConnectionStatus{Phase: kv1alpha1.ConnectionPhaseReady, ObservedGeneration: 2},
+		}
+		staleClaim := &kv1alpha1.Claim{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "tenant-a", Name: "stale-claim", Generation: 1},
+			Spec: kv1alpha1.ClaimSpec{
+				Contract: "database",
+				Target:   kv1alpha1.ClaimTarget{Connection: "local-pg"},
+			},
+		}
+		cl := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(badClaim, staleClaim).WithObjects(badClaim, staleConn, staleClaim).Build()
+		reconciler := &ClaimReconciler{Client: cl, EventRecorder: record.NewFakeRecorder(10), Logger: logr.Discard()}
+
+		if _, err := reconciler.Reconcile(context.Background(), ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "tenant-a", Name: "bad-claim"}}); err != nil {
+			t.Fatal(err)
+		}
+		gotBad := &kv1alpha1.Claim{}
+		if err := cl.Get(context.Background(), types.NamespacedName{Namespace: "tenant-a", Name: "bad-claim"}, gotBad); err != nil {
+			t.Fatal(err)
+		}
+		if gotBad.Status.Phase != kv1alpha1.ClaimPhaseUnbound || !strings.Contains(gotBad.Status.Message, "invalid") {
+			t.Fatalf("badClaim status = %+v, want Unbound invalid", gotBad.Status)
+		}
+
+		if _, err := reconciler.Reconcile(context.Background(), ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "tenant-a", Name: "stale-claim"}}); err != nil {
+			t.Fatal(err)
+		}
+		gotStale := &kv1alpha1.Claim{}
+		if err := cl.Get(context.Background(), types.NamespacedName{Namespace: "tenant-a", Name: "stale-claim"}, gotStale); err != nil {
+			t.Fatal(err)
+		}
+		if gotStale.Status.Phase != kv1alpha1.ClaimPhaseUnbound || !strings.Contains(gotStale.Status.Message, "not ready") {
+			t.Fatalf("staleClaim status = %+v, want Unbound not ready", gotStale.Status)
+		}
+	})
+
+	t.Run("release_claims rejects invalid claim.Status.Connection and sends UID preconditions on patch and delete", func(t *testing.T) {
+		var sawPatchUID, sawDeleteUID bool
+		checkClaimPreconditions := func(r *ReleaseReconciler) {
+			r.Client = interceptor.NewClient(r.Client.(client.WithWatch), interceptor.Funcs{
+				Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+					if claim, ok := obj.(*kv1alpha1.Claim); ok {
+						data, err := patch.Data(obj)
+						if err != nil {
+							return err
+						}
+						if !strings.Contains(string(data), string(claim.UID)) {
+							return errors.New("missing UID precondition on Claim patch")
+						}
+						sawPatchUID = true
+					}
+					return c.Patch(ctx, obj, patch, opts...)
+				},
+				Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+					if _, ok := obj.(*kv1alpha1.Claim); ok {
+						do := &client.DeleteOptions{}
+						do.ApplyOptions(opts)
+						if do.Preconditions == nil || do.Preconditions.UID == nil {
+							return errors.New("missing UID precondition on Claim delete")
+						}
+						sawDeleteUID = true
+					}
+					return c.Delete(ctx, obj, opts...)
+				},
+			})
+		}
+
+		bed := newReleaseTestbed(t, claimPackage, `{"db": {"provisioner": "postgresql", "requirements": {"dbName": "a"}}}`, "", checkClaimPreconditions)
+		if got := bed.reconcile(t); got.err != nil {
+			t.Fatalf("initial claim creation failed: %v", got.err)
+		}
+		claim := bed.claim(t, "demo-db")
+		if claim == nil {
+			t.Fatal("expected Claim demo-db to be created")
+		}
+		claim.UID = "claim-uid-1"
+		if err := bed.client.Update(context.Background(), claim); err != nil {
+			t.Fatal(err)
+		}
+
+		// Patching requirements must carry UID precondition.
+		bed.setParameters(t, `{"db": {"provisioner": "postgresql", "requirements": {"dbName": "b"}}}`)
+		if got := bed.reconcile(t); got.err != nil {
+			t.Fatalf("requirements patch failed: %v", got.err)
+		}
+		if !sawPatchUID {
+			t.Fatal("Claim requirements patch did not include UID precondition")
+		}
+
+		// Changing target provisioner replaces the Claim and must carry UID precondition on delete.
+		bed.setParameters(t, `{"db": {"provisioner": "mysql"}}`)
+		if got := bed.reconcile(t); got.err != nil {
+			t.Fatalf("claim replacement delete failed: %v", got.err)
+		}
+		if !sawDeleteUID {
+			t.Fatal("Claim replacement delete did not include UID precondition")
+		}
+		if got := bed.reconcile(t); got.err != nil {
+			t.Fatalf("claim replacement create failed: %v", got.err)
+		}
+
+		// Bound Claim with an invalid cross-namespace status.connection must fail fatally.
+		claim = bed.claim(t, "demo-db")
+		if claim == nil {
+			t.Fatal("expected replacement Claim demo-db to be created")
+		}
+		claim.Status = kv1alpha1.ClaimStatus{
+			Phase:              kv1alpha1.ClaimPhaseBound,
+			ObservedGeneration: claim.Generation,
+			Connection:         "other-ns/escaped",
+		}
+		if err := bed.client.Update(context.Background(), claim); err != nil {
+			t.Fatal(err)
+		}
+
+		got := bed.reconcile(t)
+		if got.err != nil || bed.phase(t) != kv1alpha1.ReleasePhaseError {
+			t.Fatalf("expected fatal ERROR on invalid claim.Status.Connection, got err=%v phase=%q", got.err, bed.phase(t))
+		}
+		if !strings.Contains(got.status, "bound connection name is invalid") || strings.Contains(got.status, "other-ns") {
+			t.Fatalf("unexpected status message: %q", got.status)
+		}
+	})
+}

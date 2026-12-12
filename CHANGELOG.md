@@ -1,3 +1,102 @@
+# v0.6.0
+
+- BREAKING: The `Replication` CRD, `ReplicationReconciler`, `controller.featureGates.replications` Helm value, and all
+  `secrets`, `configmaps`, `replications`, and `replications/status` RBAC rules are removed from both
+  `config/rbac/role.yaml` and `helm/kubocd-ctrl`. Both generated RBAC and the Helm chart now grant zero `Secret` and
+  zero `ConfigMap` permissions (exact 55 `ClusterRole` tuples plus 3 namespaced `leases` tuples).
+- BREAKING: The `ClusterConnection` CRD, controller, RBAC, and CLI support are removed. Cross-namespace service sharing
+  is replaced by namespaced `Connection` resources with `spec.allowedNamespaces` (private to their own namespace by
+  default, exact DNS-1123 namespace names only, no wildcards, maximum 256 entries). Cross-namespace consumption requires
+  explicit `<namespace>/<name>` references in `schema.parameters`/`schema.context` (`type: connectionRef`, always
+  authorized against `Release.metadata.namespace`) or structured `{namespace, name}` in `Package.inputs[].connectionRef`
+  (`/` rejected in `name`). Cross-namespace `inputs[].releaseRef` and cross-namespace contract-only lookups are
+  rejected.
+- BREAKING: Cross-namespace `Connection` consumption requires a live `ClusterContract` (local `Contract` shadowing is
+  rejected) and live schema validation against current `spec.values`. `ConnectionStatus` gains `observedGeneration`,
+  clears stale `contractKind`/`contractGeneration` when no contract exists, and `Connection.IsReady()` verifies both
+  `READY` phase and `observedGeneration == generation`. Unauthorized and nonexistent cross-namespace `Connection`
+  targets report identical `WAIT_ICNX` status (`input#<N>: Waiting for connection '<namespace>:<name>'`), and
+  `MissingConnections` events are deduplicated on status change.
+- BREAKING: Cross-namespace sharing of Release-managed output `Connection`s is authorized exclusively by the `Release`
+  owner via `Release.spec.outputAllowedNamespaces` (private by default, never set by `Package.outputs`). Grant
+  reductions synchronize early before deletion handling, `Suspended`, duration validation, and `WAIT_*` checks (failing
+  closed to private on invalid entries or oversized maps), and unknown output keys fail fatally after package rendering
+  (including when a package renders `outputs: null`). Managed `Connection` and `Claim` reconciliation enforces
+  `metav1.IsControlledBy`, UID-keyed output indexing, and UID preconditions on patches, status updates, and deletes.
+- BREAKING: `Context` resources gain `spec.allowedNamespaces` (private by default, exact DNS-1123 namespace names).
+  Cross-namespace `Context` reads are enforced in both `Release` context merging (`ComputeContext`, with an explicit
+  exemption for platform `Config.spec.defaultContexts`) and `Context` inheritance (`spec.parents` and `parentCycle`
+  traversal), with uniform `not found or not accessible` errors and clearing of stale child `status.context` on missing
+  or revoked parents. `helm/kubocd-ctrl` supports `allowedNamespaces` under `.Values.contexts[]`.
+- BREAKING: `Package.conditions`, `ReleasePhaseWaitConditions` (`WAIT_COND`), `--conditionCelCostLimit`,
+  `--conditionCelTimeout`, and `--skipConditions` are removed, eliminating the last `Secret`/`ConfigMap` read path from
+  the controller.
+- BREAKING: Multi-namespace packages are removed. Every module of a package must render `targetNamespace` equal to the
+  Release's effective `targetNamespace` (defaulted to `Release.metadata.namespace`). `Release.spec.targetNamespace` and
+  Helm deployment fields in `specPatch` continue passing through to Flux, while `PopulateHelmRelease` locks decoded
+  `HelmRelease.spec.targetNamespace` to the Release's effective `targetNamespace` (preventing `specPatch` from splitting
+  modules across namespaces) and enforces chart source integrity (`ChartRef == nil`, `Chart.Spec.SourceRef` locked to
+  the Release's `HelmRepository`, and exact chart name and version).
+- BREAKING: `RoleStore` matches `Release` roles within the requester's own namespace by default, in addition to
+  platform-declared `Config.spec.clusterRoles` and admin-only `Config.spec.trustedRoleNamespaces` (empty by default).
+- `Claim.spec.target.connection` is strictly validated as a same-namespace RFC 1123 subdomain (`MaxLength=253`), and
+  binding requires `Connection.IsReady()`.
+- `Package` rendering explicitly rejects `null` elements in `modules`, `outputs`, and `inputs`.
+- `helm/kubocd-ctrl` emits only known feature gates (`connections`), ignores stale `replications: false` values during
+  upgrade, and fails chart rendering when `controller.featureGates.replications` is truthy (`true`).
+- `helm/kubocd-wh` fixes `cert-manager.io/inject-ca-from` to reference `kubocd.webhook.certificateName` instead of
+  `kubocd.webhook.secretName`, while keeping validating webhooks strictly `DELETE`-only with empty `ClusterRole`
+  (`rules: []`).
+- Added `make verify-charts` to lint both charts, render templates, and assert zero forbidden RBAC rules in a temporary
+  directory.
+- Added `SECURITY.md`, `docs/security/trust-model.md` (including mandatory Flux lockdown flags and a native Kubernetes
+  `ValidatingAdmissionPolicy` recipe), and `docs/security/rbac-matrix.md`.
+
+## Upgrading from v0.5.0
+
+Follow these steps **in order** before upgrading `kubocd-ctrl` to `v0.6.0`:
+
+1. **Drain and delete all `Replication` resources BEFORE upgrading** (while the `v0.5.0` controller and its RBAC are
+   still active so `kubocd.kubotal.io/finalizer` is removed and replicated copies are cleaned up):
+   - Migrate workloads off `Replication` to a dedicated secret sync tool or per-namespace Secrets/ConfigMaps.
+   - Delete every `Replication` (`kubectl delete replications --all -A`) and confirm `kubectl get replications -A`
+     returns no resources.
+   - If a cluster was already upgraded without draining, remove `metadata.finalizers` manually from remaining
+     `Replication` objects and audit/delete destination resources carrying annotation `kubocd.kubotal.io/replication`.
+2. **Migrate `ClusterConnection` resources and OCI packages**:
+   - Inventory existing objects with `kubectl get clusterconnections`.
+   - Replace each `ClusterConnection` with a namespaced `Connection` declaring `spec.allowedNamespaces` (or
+     `Release.spec.outputAllowedNamespaces` for Release-managed outputs) validated against a `ClusterContract`.
+   - Update and republish any OCI package declaring `kind: ClusterConnection` in `inputs` or `outputs`, as those
+     packages now fail to render.
+   - Update consumer `Release` parameters to `<namespace>/<name>` and `Package.inputs[].connectionRef` to structured
+     `{namespace, name}` references.
+3. **Update shared `Context` resources and infrastructure role namespaces**:
+   - Add `spec.allowedNamespaces` to any `Context` referenced across namespaces that is not listed in
+     `Config.spec.defaultContexts` (including entries managed via `helm/kubocd-ctrl` `.Values.contexts[]`).
+   - If platform infrastructure namespaces provide `roles` consumed by Releases in other namespaces, list those provider
+     namespaces in `Config.spec.trustedRoleNamespaces` (or declare global roles in `Config.spec.clusterRoles`).
+4. **Audit packages and existing cross-namespace `HelmRelease`s**:
+   - Remove any `conditions` stanza from packages and split any multi-namespace package into single-namespace packages.
+   - On multi-tenant Flux clusters, verify Flux `helm-controller` runs with `--no-cross-namespace-refs=true` and
+     `--default-service-account=<tenant-deployer>`, and audit any legacy cross-namespace `HelmRelease`s before claiming
+     strict namespace isolation (see `docs/security/trust-model.md`).
+5. **Clean up Helm values**:
+   - Remove `controller.featureGates.replications` from your values files. Stale `replications: false` is ignored during
+     upgrade, while `replications: true` fails chart rendering.
+6. **Apply the updated CRDs server-side before upgrading charts** (Helm does not update CRDs in `crds/` on upgrade):
+   ```bash
+   helm pull oci://quay.io/kubocd/charts/kubocd-ctrl --version v0.6.0 --untar
+   kubectl apply --server-side --force-conflicts -f kubocd-ctrl/crds/crds.yaml
+   ```
+7. **Upgrade `kubocd-wh` and `kubocd-ctrl` Helm charts**. Note that pre-existing `Connection` objects lack
+   `status.observedGeneration` prior to their first `v0.6.0` reconciliation, so consuming `Release`s briefly enter
+   `WAIT_ICNX` until `ConnectionReconciler` rewrites `status.observedGeneration`.
+8. **Delete the removed CRDs** once zero legacy objects remain:
+   ```bash
+   kubectl delete crd replications.kubocd.kubotal.io clusterconnections.kubocd.kubotal.io
+   ```
+
 # v0.5.0
 
 - `kubocd render` resolves connection parameters and claims the same way the controller does.

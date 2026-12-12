@@ -30,6 +30,7 @@ import (
 	"strings"
 
 	fluxv2 "github.com/fluxcd/helm-controller/api/v2"
+	sourcev1 "github.com/fluxcd/source-controller/api/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
@@ -55,7 +56,7 @@ func (r *ReleaseReconciler) handleHelmRelease(op *releaseOperation, rendered *ku
 			op.logger.V(0).Info("Will create helmRelease", "name", helmReleaseName, "namespace", op.release.Namespace, "module", module.Name)
 			err := r.createHelmRelease(op, rendered, helmReleaseName, module)
 			if err != nil {
-				return nil, NewReconcileError(err, false, "HelmReleaseCreate")
+				return nil, helmReleaseReconcileError(err, "HelmReleaseCreate")
 			}
 			r.Event(op.release, "Normal", "HelmReleaseCreated", fmt.Sprintf("Created HelmRelease %q", helmReleaseName))
 			op.logger.V(1).Info("Launched helmRelease", "helmReleaseName", helmReleaseName)
@@ -84,7 +85,7 @@ func (r *ReleaseReconciler) handleHelmRelease(op *releaseOperation, rendered *ku
 		if enabled {
 			changed, err := patchHelmRelease(r, op, helmRelease, rendered, module)
 			if err != nil {
-				return nil, NewReconcileError(err, false, "HelmReleasePatch")
+				return nil, helmReleaseReconcileError(err, "HelmReleasePatch")
 			}
 			if changed {
 				op.logger.V(0).Info("HelmRelease updated", "name", helmReleaseName, "namespace", op.release.Namespace, "module", module.Name)
@@ -104,6 +105,49 @@ func (r *ReleaseReconciler) handleHelmRelease(op *releaseOperation, rendered *ku
 			return nil, nil
 		}
 	}
+}
+
+func helmReleaseReconcileError(err error, defaultReason string) ReconcileError {
+	if errors.Is(err, kubopackage.ErrNamespaceBoundary) {
+		return NewReconcileError(err, true, "NamespaceBoundary")
+	}
+	return NewReconcileError(err, false, defaultReason)
+}
+
+// validateHelmReleaseBoundary verifies post-decode that specPatch overrides did not
+// redirect the chart source away from the Release's companion HelmRepository and packaged chart,
+// and did not diverge HelmRelease.spec.targetNamespace from the Release's effective targetNamespace.
+func validateHelmReleaseBoundary(spec *fluxv2.HelmReleaseSpec, release *kv1alpha1.Release, helmRepositoryName string, chartRef kubopackage.ChartRef) error {
+	effectiveTargetNamespace := release.Spec.TargetNamespace
+	if effectiveTargetNamespace == "" {
+		effectiveTargetNamespace = release.Namespace
+	}
+	if spec.TargetNamespace != effectiveTargetNamespace && (spec.TargetNamespace != "" || effectiveTargetNamespace != release.Namespace) {
+		return fmt.Errorf("%w: helmRelease targetNamespace must match the Release targetNamespace", kubopackage.ErrNamespaceBoundary)
+	}
+	if spec.ChartRef != nil {
+		return fmt.Errorf("%w: chartRef is not allowed", kubopackage.ErrNamespaceBoundary)
+	}
+	if spec.Chart == nil {
+		return fmt.Errorf("%w: chart spec is required", kubopackage.ErrNamespaceBoundary)
+	}
+	src := spec.Chart.Spec.SourceRef
+	if src.Kind != sourcev1.HelmRepositoryKind {
+		return fmt.Errorf("%w: chart sourceRef.kind must be HelmRepository", kubopackage.ErrNamespaceBoundary)
+	}
+	if src.Name != helmRepositoryName {
+		return fmt.Errorf("%w: chart sourceRef.name must match the Release HelmRepository", kubopackage.ErrNamespaceBoundary)
+	}
+	if src.Namespace != "" && src.Namespace != release.Namespace {
+		return fmt.Errorf("%w: chart sourceRef.namespace must match the Release namespace", kubopackage.ErrNamespaceBoundary)
+	}
+	if src.APIVersion != "" && src.APIVersion != sourcev1.GroupVersion.String() {
+		return fmt.Errorf("%w: chart sourceRef.apiVersion must be empty or %s", kubopackage.ErrNamespaceBoundary, sourcev1.GroupVersion.String())
+	}
+	if spec.Chart.Spec.Chart != chartRef.Name || spec.Chart.Spec.Version != chartRef.Version {
+		return fmt.Errorf("%w: chart name and version must match the package chart", kubopackage.ErrNamespaceBoundary)
+	}
+	return nil
 }
 
 // computeHelmReleaseState returns the readiness of the HelmRelease and the
@@ -185,6 +229,9 @@ func PopulateHelmRelease(
 		return fmt.Errorf("failed to unmarshal spec into HelmRelease for module '%s': the spec merged from the package, the "+
 			"configuration and the Release has %w", module.Name, err)
 	}
+	if err := validateHelmReleaseBoundary(current, release, helmRepositoryName, chartRef); err != nil {
+		return fmt.Errorf("module '%s': %w", module.Name, err)
+	}
 	helmRelease.Spec = *current
 	return nil
 }
@@ -246,7 +293,7 @@ func helmReleaseSpec(
 	if err != nil {
 		return nil, fmt.Errorf("unable to merge config.specPatch on module '%s': %w", module.Name, err)
 	}
-	spec = misc.MergeMaps(spec, specPatch) // Including install.namespace
+	spec = misc.MergeMaps(spec, specPatch)
 
 	var override *kv1alpha1.ModuleOverrideSpec = nil
 	// ------------------------------------------------ Handle module override

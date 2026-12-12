@@ -51,27 +51,15 @@ func refusingOwnerLists(index string, resource string) func(*ReleaseReconciler) 
 }
 
 func TestAReleaseIsNotReadyWhileItsConnectionsCannotBeListed(t *testing.T) {
-	cases := map[string]struct {
-		refusing func(*ReleaseReconciler)
-		want     string
-	}{
-		"Connections": {refusingOwnerLists(ReleaseIndexOnOutputConnection, "connections"),
-			"could not list its Connections: the API server answered Forbidden, " + objectWithheld},
-		"ClusterConnections": {refusingOwnerLists(ReleaseIndexOnOutputClusterConnection, "clusterconnections"),
-			"could not list its ClusterConnections: the API server answered Forbidden, " + objectWithheld},
+	want := "could not list its Connections: the API server answered Forbidden, " + objectWithheld
+	got := reconcileRelease(t, fmt.Sprintf(afterRenderPackage, "", ""), "", afterRenderContext,
+		withObjects(t, readyHelmRelease()), refusingOwnerLists(ReleaseIndexOnOutputConnection, "connections"))
+	for sink, text := range got.sinks() {
+		if strings.Contains(text, canaryPassword[:7]) {
+			t.Errorf("the %s quotes the answer:\n%s", sink, text)
+		}
 	}
-	for name, c := range cases {
-		t.Run(name, func(t *testing.T) {
-			got := reconcileRelease(t, fmt.Sprintf(afterRenderPackage, "", ""), "", afterRenderContext,
-				withObjects(t, readyHelmRelease()), c.refusing)
-			for sink, text := range got.sinks() {
-				if strings.Contains(text, canaryPassword[:7]) {
-					t.Errorf("the %s quotes the answer:\n%s", sink, text)
-				}
-			}
-			if got.err == nil || got.status != c.want {
-				t.Fatalf("got error %v and status %q, want an error and the status %q", got.err, got.status, c.want)
-			}
-		})
+	if got.err == nil || got.status != want {
+		t.Fatalf("got error %v and status %q, want an error and the status %q", got.err, got.status, want)
 	}
 }

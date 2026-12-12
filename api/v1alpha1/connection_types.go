@@ -42,9 +42,18 @@ type ConnectionSpec struct {
 	// A human oriented description
 	// +kubebuilder:validation:Optional
 	Description string `json:"description,omitempty"`
+
+	// Namespaces explicitly allowed to consume this Connection across namespaces.
+	// Private to the Connection's own namespace when omitted or empty.
+	// +kubebuilder:validation:Optional
+	AllowedNamespaces AllowedNamespaces `json:"allowedNamespaces,omitempty"`
 }
 
-// const ConnectionKind = "Connection"
+// ConnectionPhase describes the validation state of a Connection.
+type ConnectionPhase string
+
+const ConnectionPhaseReady = ConnectionPhase("READY")
+const ConnectionPhaseError = ConnectionPhase("ERROR")
 
 type ConnectionStatus struct {
 	Phase ConnectionPhase `json:"phase"`
@@ -53,6 +62,9 @@ type ConnectionStatus struct {
 	Parent string `json:"parent,omitempty"`
 	// +kubebuilder:validation:Optional
 	Message string `json:"message,omitempty"`
+	// ObservedGeneration is the .metadata.generation of the Connection this status was written for.
+	// +kubebuilder:validation:Optional
+	ObservedGeneration int64 `json:"observedGeneration,omitempty"`
 	// ContractGeneration is the .metadata.generation of the contract this
 	// connection was last checked against.
 	// +kubebuilder:validation:Optional
@@ -97,9 +109,15 @@ func init() {
 	SchemeBuilder.Register(&Connection{}, &ConnectionList{})
 }
 
-// ------------------------------------------------------------------- ConnectionFacade
+// IsReady reports whether the Connection is READY for its current spec generation.
+func (cnx *Connection) IsReady() bool {
+	return cnx.Status.Phase == ConnectionPhaseReady && cnx.Status.ObservedGeneration == cnx.Generation
+}
 
-var _ ConnectionFacade = &Connection{}
+// AllowsNamespace reports whether consumerNamespace is permitted to read this Connection.
+func (cnx *Connection) AllowsNamespace(consumerNamespace string) bool {
+	return cnx.Spec.AllowedNamespaces.AllowsNamespace(cnx.Namespace, consumerNamespace)
+}
 
 func (cnx *Connection) GetKind() Kind {
 	return KindConnection

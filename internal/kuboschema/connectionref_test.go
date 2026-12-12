@@ -1,3 +1,4 @@
+//nolint:goconst // test inputs read better inline
 package kuboschema
 
 import (
@@ -87,36 +88,34 @@ func TestDesugarConnectionRefInArray(t *testing.T) {
 }
 
 func TestDesugarConnectionRefKind(t *testing.T) {
-	for _, kind := range []string{"Connection", "ClusterConnection"} {
-		schema := KuboSchema{
-			"properties": map[string]interface{}{
-				"metadataDb": map[string]interface{}{
-					"type":     TypeConnectionRef,
-					"contract": "database-server",
-					"kind":     kind,
-					"required": true,
-				},
+	schema := KuboSchema{
+		"properties": map[string]interface{}{
+			"metadataDb": map[string]interface{}{
+				"type":     TypeConnectionRef,
+				"contract": "database-server",
+				"kind":     "Connection",
+				"required": true,
 			},
-		}
-		openAPI, err := Kubo2openAPI(schema, false)
-		if err != nil {
-			t.Fatalf("Kubo2openAPI failed: %v", err)
-		}
-		node := openAPI["properties"].(map[string]interface{})["metadataDb"].(map[string]interface{})
-		if _, leaked := node["kind"]; leaked {
-			t.Errorf("'kind' must be removed from the de-sugared node: %v", node)
-		}
-		marker := node[MarkerConnectionRef].(map[string]interface{})
-		if marker["kind"] != kind {
-			t.Errorf("marker should carry kind %s, got %v", kind, marker)
-		}
-		decls, err := CollectConnectionDecls(openAPI, false)
-		if err != nil {
-			t.Fatalf("collect failed: %v", err)
-		}
-		if len(decls) != 1 || decls[0].KindFilter != kind {
-			t.Errorf("unexpected decl for kind %s: %+v", kind, decls)
-		}
+		},
+	}
+	openAPI, err := Kubo2openAPI(schema, false)
+	if err != nil {
+		t.Fatalf("Kubo2openAPI failed: %v", err)
+	}
+	node := openAPI["properties"].(map[string]interface{})["metadataDb"].(map[string]interface{})
+	if _, leaked := node["kind"]; leaked {
+		t.Errorf("'kind' must be removed from the de-sugared node: %v", node)
+	}
+	marker := node[MarkerConnectionRef].(map[string]interface{})
+	if marker["kind"] != "Connection" {
+		t.Errorf("marker should carry kind Connection, got %v", marker)
+	}
+	decls, err := CollectConnectionDecls(openAPI, false)
+	if err != nil {
+		t.Fatalf("collect failed: %v", err)
+	}
+	if len(decls) != 1 || decls[0].KindFilter != "Connection" {
+		t.Errorf("unexpected decl for kind Connection: %+v", decls)
 	}
 }
 
@@ -147,18 +146,20 @@ func TestDesugarConnectionRefWithoutKind(t *testing.T) {
 }
 
 func TestDesugarConnectionRefInvalidKindRejected(t *testing.T) {
-	schema := KuboSchema{
-		"properties": map[string]interface{}{
-			"db": map[string]interface{}{
-				"type":     TypeConnectionRef,
-				"contract": "database-server",
-				"kind":     "Cnx",
+	for _, badKind := range []string{"Cnx", "ClusterConnection"} {
+		schema := KuboSchema{
+			"properties": map[string]interface{}{
+				"db": map[string]interface{}{
+					"type":     TypeConnectionRef,
+					"contract": "database-server",
+					"kind":     badKind,
+				},
 			},
-		},
-	}
-	if _, err := Kubo2openAPI(schema, false); err == nil ||
-		!strings.Contains(err.Error(), "'kind' must be 'Connection' or 'ClusterConnection'") {
-		t.Fatalf("expected an invalid kind rejection, got %v", err)
+		}
+		if _, err := Kubo2openAPI(schema, false); err == nil ||
+			!strings.Contains(err.Error(), "'kind' must be 'Connection'") {
+			t.Fatalf("kind=%s: expected an invalid kind rejection, got %v", badKind, err)
+		}
 	}
 }
 
@@ -170,7 +171,7 @@ func TestDesugarConnectionRefKindInContext(t *testing.T) {
 					"oidc": map[string]interface{}{
 						"type":     TypeConnectionRef,
 						"contract": "oidc",
-						"kind":     "ClusterConnection",
+						"kind":     "Connection",
 						"required": true,
 					},
 				},
@@ -185,7 +186,7 @@ func TestDesugarConnectionRefKindInContext(t *testing.T) {
 	if err != nil {
 		t.Fatalf("collect failed: %v", err)
 	}
-	if len(decls) != 1 || decls[0].KindFilter != "ClusterConnection" || !decls[0].Required {
+	if len(decls) != 1 || decls[0].KindFilter != "Connection" || !decls[0].Required {
 		t.Fatalf("unexpected context decl: %+v", decls)
 	}
 	if len(decls[0].Path) != 2 || decls[0].Path[0] != "platform" || decls[0].Path[1] != "oidc" {

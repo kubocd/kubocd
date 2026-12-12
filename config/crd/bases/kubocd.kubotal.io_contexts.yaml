@@ -62,6 +62,19 @@ spec:
                   This is NOT enforced by the controller, but just for the usage of a potential front end
                   Default: false
                 type: boolean
+              allowedNamespaces:
+                description: |-
+                  Namespaces explicitly allowed to read this Context across namespaces (as a Release context or parent Context).
+                  Private to the Context's own namespace when omitted or empty. Automatic injection via Config.spec.defaultContexts
+                  is exempted, whereas explicit Release.spec.contexts entries still require allowedNamespaces.
+                items:
+                  maxLength: 63
+                  minLength: 1
+                  pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
+                  type: string
+                maxItems: 256
+                type: array
+                x-kubernetes-list-type: set
               context:
                 description: |-
                   Context is a map of variables witches will be injected in the data model when rendering package template.

@@ -134,17 +134,16 @@ func emitDecl(decl kuboschema.ConnectionDecl, concrete []string, value interface
 		}
 		return nil
 	}
+	ns, connName, err := kv1alpha1.ParseConnectionRef(name, releaseNamespace)
+	if err != nil {
+		return fmt.Errorf("parameter '%s': %w", alias, err)
+	}
 	ir := &kubopackage.InputRendered{}
 	ir.Contract = decl.Contract
 	ir.Alias = alias
-	ir.Kind = kv1alpha1.Kind(decl.KindFilter)
-	ir.ConnectionRef.Name = name
-	if ir.Kind != kv1alpha1.KindClusterConnection {
-		// A ClusterConnection is cluster-scoped: its lookup ignores the
-		// namespace. Same rule as the hand-written stanza, where a namespace
-		// set together with kind: ClusterConnection is an error.
-		ir.ConnectionRef.Namespace = releaseNamespace
-	}
+	ir.Kind = kv1alpha1.KindConnection
+	ir.ConnectionRef.Name = connName
+	ir.ConnectionRef.Namespace = ns
 	// The deployer (or the Context) named this connection: always gate until
 	// it is READY, whatever the schema-level required flag
 	ir.Optional = false

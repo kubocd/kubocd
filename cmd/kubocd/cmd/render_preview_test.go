@@ -41,8 +41,8 @@ import (
 	"sigs.k8s.io/yaml"
 )
 
-// previewPackage has a module that installs in a namespace of its own, one in
-// the target namespace of the Release, and a disabled one.
+// previewPackage has two enabled modules in the target namespace of the Release
+// and a disabled one.
 const previewPackage = `
 apiVersion: v1alpha1
 name: demo
@@ -55,7 +55,6 @@ schema:
         default: 1
 modules:
   - name: main
-    targetNamespace: other-ns
     values: |
       replicaCount: {{ .Parameters.replicas }}
       name: from-package
@@ -225,7 +224,9 @@ func previewRelease(name string, specPatch string) *kapi.Release {
 }
 
 func TestRenderPreviewsAModuleInTheNamespaceAndWithTheValuesOfItsHelmRelease(t *testing.T) {
-	calls := previewOf(t, previewRelease("web", `{"values":{"replicaCount":3},"releaseName":"custom"}`))
+	rel := previewRelease("web", `{"values":{"replicaCount":3},"releaseName":"custom"}`)
+	rel.Spec.TargetNamespace = "other-ns"
+	calls := previewOf(t, rel)
 	if _, ok := calls["off"]; ok || len(calls) != 2 {
 		t.Fatalf("got helm calls for %v, want one for main and one for side", slices.Sorted(maps.Keys(calls)))
 	}
@@ -239,8 +240,8 @@ func TestRenderPreviewsAModuleInTheNamespaceAndWithTheValuesOfItsHelmRelease(t *
 	if !reflect.DeepEqual(calls["main"].values, want) {
 		t.Errorf("module main is previewed with the values %v, want %v, those of its HelmRelease", calls["main"].values, want)
 	}
-	if namespace, name := calls["side"].target(t); namespace != previewNamespace || name != "web-side" {
-		t.Errorf("module side is previewed in %q as %q, want apps as web-side", namespace, name)
+	if namespace, name := calls["side"].target(t); namespace != "other-ns" || name != "web-side" {
+		t.Errorf("module side is previewed in %q as %q, want other-ns as web-side", namespace, name)
 	}
 	if want := map[string]interface{}{"side": true}; !reflect.DeepEqual(calls["side"].values, want) {
 		t.Errorf("module side is previewed with the values %v, want %v", calls["side"].values, want)
@@ -256,8 +257,9 @@ func TestRenderPreviewsAModuleWithoutTargetNamespaceNorReleaseNameAsFluxInstalls
 }
 
 func TestRenderPreviewsALongReleaseNameShortenedAsFluxDoes(t *testing.T) {
-	calls := previewOf(t, previewRelease("a-release-with-a-long-name",
-		`{"targetNamespace":"a-namespace-of-a-long-name","releaseName":null}`))
+	rel := previewRelease("a-release-with-a-long-name", `{"releaseName":null}`)
+	rel.Spec.TargetNamespace = "a-namespace-of-a-long-name"
+	calls := previewOf(t, rel)
 	namespace, name := calls["main"].target(t)
 	// The SHA-256 of a-namespace-of-a-long-name-a-release-with-a-long-name-main starts with 910c28b9d047
 	want := "a-namespace-of-a-long-name-a-release-wit-910c28b9d047"
