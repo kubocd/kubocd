@@ -159,7 +159,7 @@ func TestAContractRefusalReachesTheReleaseWithoutTheValues(t *testing.T) {
 				objects = append(objects, object.DeepCopyObject().(client.Object))
 			}
 			manifest := fmt.Sprintf(afterRenderPackage, fmt.Sprintf(outputPackage, c.contract, kv1alpha1.KindConnection, c.property), "")
-			testbed := newReleaseTestbed(t, manifest, "", afterRenderContext, withObjects(t, objects...))
+			testbed := newReleaseTestbed(t, manifest, "", afterRenderContext, withObjects(t, objects...), withConnectionsGate)
 			if created := testbed.reconcile(t); created.err != nil {
 				t.Fatalf("the output was not created: %v", created.err)
 			}
@@ -194,31 +194,43 @@ func withConnectionsGate(r *ReleaseReconciler) {
 }
 
 func TestAnOutputConnectionThatNoControllerCheckedIsNamed(t *testing.T) {
-	gates := map[string]struct {
-		options []func(*ReleaseReconciler)
-		want    string
-	}{
-		"gate off": {nil, "Connection 'db': not checked, as the connections feature gate is off"},
-		"gate on":  {[]func(*ReleaseReconciler){withConnectionsGate}, "Connection 'db': not checked yet"},
-	}
-	for gate, g := range gates {
-		t.Run(gate, func(t *testing.T) {
-			manifest := fmt.Sprintf(afterRenderPackage, fmt.Sprintf(outputPackage, databaseContract, kv1alpha1.KindConnection, ""), "")
-			options := append([]func(*ReleaseReconciler){withObjects(t, readyHelmRelease())}, g.options...)
-			testbed := newReleaseTestbed(t, manifest, "", afterRenderContext, options...)
-			for _, reconciliation := range []string{"creation of the connection", "next reconciliation"} {
-				got := testbed.reconcile(t)
-				release := &kv1alpha1.Release{}
-				if err := testbed.client.Get(context.Background(), types.NamespacedName{Namespace: "apps", Name: "demo"}, release); err != nil {
-					t.Fatal(err)
-				}
-				if got.err != nil || got.status != g.want || release.Status.Phase != kv1alpha1.ReleasePhaseWaitOutputConnections {
-					t.Fatalf("%s: got error %v, phase %q and status %q, want phase %q and status %q", reconciliation, got.err,
-						release.Status.Phase, got.status, kv1alpha1.ReleasePhaseWaitOutputConnections, g.want)
-				}
+	t.Run("gate off fails closed without creating connections", func(t *testing.T) {
+		manifest := fmt.Sprintf(afterRenderPackage, fmt.Sprintf(outputPackage, databaseContract, kv1alpha1.KindConnection, ""), "")
+		testbed := newReleaseTestbed(t, manifest, "", afterRenderContext, withObjects(t, readyHelmRelease()))
+		got := testbed.reconcile(t)
+		release := &kv1alpha1.Release{}
+		if err := testbed.client.Get(context.Background(), types.NamespacedName{Namespace: "apps", Name: "demo"}, release); err != nil {
+			t.Fatal(err)
+		}
+		const want = "package outputs require the connections feature gate to be enabled"
+		if got.err != nil || got.status != want || release.Status.Phase != kv1alpha1.ReleasePhaseError {
+			t.Fatalf("got error %v, phase %q and status %q, want phase %q and status %q", got.err,
+				release.Status.Phase, got.status, kv1alpha1.ReleasePhaseError, want)
+		}
+		conns := &kv1alpha1.ConnectionList{}
+		if err := testbed.client.List(context.Background(), conns, client.InNamespace("apps")); err != nil {
+			t.Fatal(err)
+		}
+		if len(conns.Items) != 0 {
+			t.Fatalf("expected 0 Connection objects when connections feature gate is off, got %d", len(conns.Items))
+		}
+	})
+	t.Run("gate on", func(t *testing.T) {
+		const want = "Connection 'db': not checked yet"
+		manifest := fmt.Sprintf(afterRenderPackage, fmt.Sprintf(outputPackage, databaseContract, kv1alpha1.KindConnection, ""), "")
+		testbed := newReleaseTestbed(t, manifest, "", afterRenderContext, withObjects(t, readyHelmRelease()), withConnectionsGate)
+		for _, reconciliation := range []string{"creation of the connection", "next reconciliation"} {
+			got := testbed.reconcile(t)
+			release := &kv1alpha1.Release{}
+			if err := testbed.client.Get(context.Background(), types.NamespacedName{Namespace: "apps", Name: "demo"}, release); err != nil {
+				t.Fatal(err)
 			}
-		})
-	}
+			if got.err != nil || got.status != want || release.Status.Phase != kv1alpha1.ReleasePhaseWaitOutputConnections {
+				t.Fatalf("%s: got error %v, phase %q and status %q, want phase %q and status %q", reconciliation, got.err,
+					release.Status.Phase, got.status, kv1alpha1.ReleasePhaseWaitOutputConnections, want)
+			}
+		}
+	})
 }
 
 // twoOutputsPackage has the outputs a and b.
@@ -349,7 +361,7 @@ func TestAnOutputConnectionKeepsItsStoredMessageOutOfTheRelease(t *testing.T) {
 	for name, s := range scenarios {
 		t.Run(name, func(t *testing.T) {
 			manifest := fmt.Sprintf(afterRenderPackage, fmt.Sprintf(outputPackage, databaseContract, kv1alpha1.KindConnection, propertyFromTheContext), "")
-			options := append([]func(*ReleaseReconciler){withObjects(t, readyHelmRelease(), contract.DeepCopy(), clusterContract.DeepCopy()),
+			options := append([]func(*ReleaseReconciler){withConnectionsGate, withObjects(t, readyHelmRelease(), contract.DeepCopy(), clusterContract.DeepCopy()),
 				withStoredMessage(t)}, s.release...)
 			testbed := newReleaseTestbed(t, manifest, "", afterRenderContext, options...)
 			if s.refresh != nil {

@@ -114,7 +114,7 @@ func assertOCITLSRefused(t *testing.T, f *ociRegistryFixture, err error) {
 	}
 }
 func testOCICredentialTLS(t *testing.T, push bool) {
-	for _, credentials := range []string{"deprecated", ociTestRegistryMode, "helper", "secretOnly"} {
+	for _, credentials := range []string{ociTestRegistryMode, "helper", "secretOnly"} {
 		t.Run(credentials, func(t *testing.T) {
 			f := newOCIRegistryFixture(t)
 			f.basic = true
@@ -292,7 +292,7 @@ func TestOCICredentialRedirects(t *testing.T) {
 	t.Run("trustedTLSServer", func(t *testing.T) {
 		f := newOCIRegistryFixture(t)
 		f.basic = true
-		installOCIFixture(t, f, "deprecated")
+		installOCIFixture(t, f, "helper")
 		listener, err := net.Listen("tcp", "127.0.0.1:0")
 		if err != nil {
 			t.Fatal(err)

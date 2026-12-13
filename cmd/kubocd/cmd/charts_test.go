@@ -1039,6 +1039,68 @@ func TestWebhookChartCertificateAnnotationAndEmptyRBAC(t *testing.T) {
 	}
 }
 
+func TestControllerChartSingleReplicaGuard(t *testing.T) {
+	defaults := chartDeployment(t, "kubocd-ctrl", noChange)
+	if defaults.Spec.Replicas == nil || *defaults.Spec.Replicas != 1 {
+		t.Fatalf("default replicas = %v, want 1", defaults.Spec.Replicas)
+	}
+	if defaults.Spec.Strategy.Type != appsv1.RecreateDeploymentStrategyType {
+		t.Fatalf("default strategy = %q, want Recreate", defaults.Spec.Strategy.Type)
+	}
+	args := defaults.Spec.Template.Spec.Containers[0].Args
+	if !slices.Contains(args, "--leaderElect=false") {
+		t.Fatalf("default controller args missing --leaderElect=false: %v", args)
+	}
+	scaledZero := chartDeployment(t, "kubocd-ctrl", func(v map[string]interface{}) {
+		v["controller"].(map[string]interface{})["replicaCount"] = 0
+	})
+	if scaledZero.Spec.Replicas == nil || *scaledZero.Spec.Replicas != 0 {
+		t.Fatalf("replicaCount=0 replicas = %v, want 0", scaledZero.Spec.Replicas)
+	}
+	for _, bad := range []int{-1, 2} {
+		t.Run(fmt.Sprintf("replicaCount=%d", bad), func(t *testing.T) {
+			_, err := renderReleaseResult(t, "kubocd-ctrl", "kubocd-ctrl", "kubocd", func(v map[string]interface{}) {
+				v["controller"].(map[string]interface{})["replicaCount"] = bad
+			})
+			if err == nil || !strings.Contains(err.Error(), "replicaCount") {
+				t.Fatalf("replicaCount=%d: got err %v, want render failure mentioning replicaCount", bad, err)
+			}
+		})
+	}
+}
+
+func TestWebhookChartAutomountServiceAccountToken(t *testing.T) {
+	for _, tc := range []struct {
+		name             string
+		enabled, secured bool
+		wantAutomount    bool
+	}{
+		{"defaults", false, true, false},
+		{"metrics_unsecured", true, false, false},
+		{"metrics_secured", true, true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			docs := renderRelease(t, "kubocd-wh", "kubocd-wh", "kubocd", func(v map[string]interface{}) {
+				m := v["webhook"].(map[string]interface{})["metrics"].(map[string]interface{})
+				m["enabled"] = tc.enabled
+				m["secured"] = tc.secured
+			})
+			dep := deploymentOf(t, docs)
+			if dep.Spec.Template.Spec.AutomountServiceAccountToken == nil ||
+				*dep.Spec.Template.Spec.AutomountServiceAccountToken != tc.wantAutomount {
+				t.Errorf("Deployment automountServiceAccountToken = %v, want %t",
+					dep.Spec.Template.Spec.AutomountServiceAccountToken, tc.wantAutomount)
+			}
+			sa := &corev1.ServiceAccount{}
+			decodeStrict(t, docs, "ServiceAccount", "kubocd-wh-webhook", sa)
+			if sa.AutomountServiceAccountToken == nil || *sa.AutomountServiceAccountToken != tc.wantAutomount {
+				t.Errorf("ServiceAccount automountServiceAccountToken = %v, want %t",
+					sa.AutomountServiceAccountToken, tc.wantAutomount)
+			}
+		})
+	}
+}
+
 func TestChartCRDsMatchConfigCRDBases(t *testing.T) {
 	basesDir := filepath.Join("..", "..", "..", "config", "crd", "bases")
 	entries, err := os.ReadDir(basesDir)
@@ -1098,5 +1160,74 @@ func TestChartCRDsMatchConfigCRDBases(t *testing.T) {
 		if !reflect.DeepEqual(gotCRDs[name], wantCRDs[name]) {
 			t.Errorf("CRD %s in helm/kubocd-ctrl/crds/crds.yaml differs from config/crd/bases", name)
 		}
+	}
+}
+
+func TestControllerChartPackageSourceAndStorageFlags(t *testing.T) {
+	defaults := chartDeployment(t, "kubocd-ctrl", noChange)
+	defaultArgs := defaults.Spec.Template.Spec.Containers[0].Args
+	for _, arg := range defaultArgs {
+		if strings.HasPrefix(arg, "--restrictPackageSources") {
+			t.Fatalf("unexpected optional flag rendered by default: %s", arg)
+		}
+	}
+	if !slices.Contains(defaultArgs, "--maxServerPublishedBytes=125829120") {
+		t.Fatalf("missing default derived --maxServerPublishedBytes=125829120 in args: %v", defaultArgs)
+	}
+
+	derived := chartDeployment(t, "kubocd-ctrl", func(v map[string]interface{}) {
+		ctrl := v["controller"].(map[string]interface{})
+		vol := ctrl["volumeSize"].(map[string]interface{})
+		vol["works"] = "300Mi"
+	})
+	derivedArgs := derived.Spec.Template.Spec.Containers[0].Args
+	if !slices.Contains(derivedArgs, "--maxServerPublishedBytes=230686720") {
+		t.Fatalf("missing derived --maxServerPublishedBytes=230686720 for works=300Mi in args: %v", derivedArgs)
+	}
+
+	configured := chartDeployment(t, "kubocd-ctrl", func(v map[string]interface{}) {
+		ctrl := v["controller"].(map[string]interface{})
+		sec := ctrl["security"].(map[string]interface{})
+		vol := ctrl["volumeSize"].(map[string]interface{})
+		sec["restrictPackageSources"] = true
+		vol["works"] = "300Mi"
+		ctrl["maxServerPublishedBytes"] = 150000000
+	})
+	configuredArgs := configured.Spec.Template.Spec.Containers[0].Args
+	if !slices.Contains(configuredArgs, "--restrictPackageSources=true") {
+		t.Fatalf("missing --restrictPackageSources=true in args: %v", configuredArgs)
+	}
+	if !slices.Contains(configuredArgs, "--maxServerPublishedBytes=150000000") {
+		t.Fatalf("missing --maxServerPublishedBytes=150000000 in args: %v", configuredArgs)
+	}
+
+	if _, err := renderReleaseResult(t, "kubocd-ctrl", "kubocd-ctrl", "kubocd", func(v map[string]interface{}) {
+		ctrl := v["controller"].(map[string]interface{})
+		sec := ctrl["security"].(map[string]interface{})
+		sec["restrictPackageSources"] = "yes"
+	}); err == nil {
+		t.Fatal("expected invalid restrictPackageSources value to fail template rendering")
+	}
+
+	if _, err := renderReleaseResult(t, "kubocd-ctrl", "kubocd-ctrl", "kubocd", func(v map[string]interface{}) {
+		ctrl := v["controller"].(map[string]interface{})
+		ctrl["maxServerPublishedBytes"] = "12MiB"
+	}); err == nil {
+		t.Fatal("expected invalid maxServerPublishedBytes value to fail template rendering")
+	}
+
+	if _, err := renderReleaseResult(t, "kubocd-ctrl", "kubocd-ctrl", "kubocd", func(v map[string]interface{}) {
+		ctrl := v["controller"].(map[string]interface{})
+		ctrl["maxServerPublishedBytes"] = 125829121
+	}); err == nil {
+		t.Fatal("expected maxServerPublishedBytes exceeding works - 80MiB to fail template rendering")
+	}
+
+	if _, err := renderReleaseResult(t, "kubocd-ctrl", "kubocd-ctrl", "kubocd", func(v map[string]interface{}) {
+		ctrl := v["controller"].(map[string]interface{})
+		vol := ctrl["volumeSize"].(map[string]interface{})
+		vol["works"] = "80Mi"
+	}); err == nil {
+		t.Fatal("expected works <= 80Mi to fail template rendering")
 	}
 }

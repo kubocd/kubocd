@@ -2,11 +2,10 @@
 package kuboschema
 
 import (
+	"encoding/json"
 	"reflect"
 	"strings"
 	"testing"
-
-	"github.com/xeipuuv/gojsonschema"
 )
 
 func claimSchema(node map[string]interface{}) KuboSchema {
@@ -32,7 +31,7 @@ func TestDesugarClaim(t *testing.T) {
 	if !reflect.DeepEqual(decls, want) {
 		t.Fatalf("got %+v, want %+v", decls, want)
 	}
-	schema, err := gojsonschema.NewSchema(gojsonschema.NewGoLoader(openAPI))
+	schema, err := CompileSchema(openAPI)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -49,7 +48,11 @@ func TestDesugarClaim(t *testing.T) {
 		`{"db": "ext-pg"}`:                                         false,
 		`{"replicas": 1}`:                                          false,
 	} {
-		result, err := schema.Validate(gojsonschema.NewStringLoader(parameters))
+		var doc interface{}
+		if err := json.Unmarshal([]byte(parameters), &doc); err != nil {
+			t.Fatal(err)
+		}
+		result, err := schema.Validate(doc)
 		if err != nil || result.Valid() != valid {
 			t.Errorf("%s: got valid %v (%v), want %v", parameters, result.Valid(), err, valid)
 		}

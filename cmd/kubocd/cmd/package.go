@@ -22,9 +22,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"kubocd/cmd/kubocd/cmd/cmn"
 	"kubocd/cmd/kubocd/cmd/oci"
 	"kubocd/cmd/kubocd/cmd/tgz"
+	"kubocd/internal/controller"
 	"kubocd/internal/global"
 	"kubocd/internal/kubopackage"
 	"kubocd/internal/misc"
@@ -33,6 +35,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"time"
 
 	v1 "github.com/opencontainers/image-spec/specs-go/v1"
 	"github.com/spf13/cobra"
@@ -53,6 +56,9 @@ import (
 	....
 
 */
+
+// maxPackageImageConfigBytes bounds custom --config blobs read into memory (1 MiB).
+const maxPackageImageConfigBytes = 1 << 20
 
 var packageParams struct {
 	sourceOptions cmn.SourceOptions
@@ -174,9 +180,6 @@ func pack(pck string) error {
 		return err
 	}
 	defer func() { _ = work.Root.Close() }()
-	if _, err := misc.PrepareDir(work, "fs"); err != nil {
-		return err
-	}
 	assembly, err := misc.PrepareDir(work, "assembly")
 	if err != nil {
 		return err
@@ -198,25 +201,28 @@ func pack(pck string) error {
 		return err
 	}
 
+	// Strip any embedded Git/HelmRepository URL credentials before serializing into the OCI package (C1).
+	cmn.SanitizePackageURLCredentials(pckOriginal)
+	cmn.SanitizePackageURLCredentials(pckGroomed)
+
 	// ------------------------------------- Produce meta files
-	//fmt.Printf("index.yaml:\n%s\n", misc.Map2YamlStr(index))
 	// Generate the index file to be included in archive
-	err = assembly.WriteFile("index.yaml", misc.Any2Yaml(index), os.ModePerm)
+	err = assembly.WriteFile(chartIndexFileName, misc.Any2Yaml(index), 0o600)
 	if err != nil {
 		return err
 	}
 	// Generate the original.yaml file to be included in archive
-	err = assembly.WriteFile("original.yaml", misc.Any2Yaml(pckOriginal), os.ModePerm)
+	err = assembly.WriteFile("original.yaml", misc.Any2Yaml(pckOriginal), 0o600)
 	if err != nil {
 		return err
 	}
 	// Generate the groomed.yaml file to be included in archive
-	err = assembly.WriteFile("groomed.yaml", misc.Any2Yaml(pckGroomed), os.ModePerm)
+	err = assembly.WriteFile("groomed.yaml", misc.Any2Yaml(pckGroomed), 0o600)
 	if err != nil {
 		return err
 	}
-	// Generate the groomed.yaml file to be included in archive
-	err = assembly.WriteFile("status.yaml", misc.Any2Yaml(status), os.ModePerm)
+	// Generate the status.yaml file to be included in archive
+	err = assembly.WriteFile("status.yaml", misc.Any2Yaml(status), 0o600)
 	if err != nil {
 		return err
 	}
@@ -224,12 +230,12 @@ func pack(pck string) error {
 	image, config := packageImage, misc.Map2Json(pckGroomed)
 	if packageParams.config != "" {
 		image = imageConfig{file: "config.json", mediaType: packageParams.configMediaType}
-		if config, err = os.ReadFile(packageParams.config); err != nil {
+		if config, err = readBoundedConfigFile(packageParams.config, maxPackageImageConfigBytes); err != nil {
 			return err
 		}
 	}
 	image.artifactType = packageParams.artifactType
-	err = assembly.WriteFile(image.file, config, os.ModePerm)
+	err = assembly.WriteFile(image.file, config, 0o600)
 	if err != nil {
 		return err
 	}
@@ -240,6 +246,7 @@ func pack(pck string) error {
 	if err != nil {
 		return err
 	}
+	warnIfPackageExceedsControllerDefaults(assembly, chartSet, os.Stderr)
 
 	// Build and push image
 	err = pushImage(assemblyPath, repository, tag, packageParams.plainHTTP, image,
@@ -261,7 +268,7 @@ func buildAssembly(assembly misc.RootedDir, archives []cmn.ArchiveInfo) (err err
 	defer func() { err = errors.Join(err, gw.Close()) }()
 	tw := tar.NewWriter(gw)
 	defer func() { err = errors.Join(err, tw.Close()) }()
-	for _, name := range []string{"original.yaml", "groomed.yaml", "index.yaml", "status.yaml"} {
+	for _, name := range []string{"original.yaml", "groomed.yaml", chartIndexFileName, "status.yaml"} {
 		if err := tgz.AddToArchiveAt(tw, assembly, name, name); err != nil {
 			return err
 		}
@@ -274,6 +281,82 @@ func buildAssembly(assembly misc.RootedDir, archives []cmn.ArchiveInfo) (err err
 	return nil
 }
 
+func readBoundedConfigFile(filePath string, maxBytes int64) ([]byte, error) {
+	info, err := os.Lstat(filePath)
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("--config path %q must be a regular file", filePath)
+	}
+	if info.Size() > maxBytes {
+		return nil, fmt.Errorf("--config file %q exceeds maximum size of %d bytes", filePath, maxBytes)
+	}
+	f, err := os.Open(filePath)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = f.Close() }()
+	fInfo, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !fInfo.Mode().IsRegular() || !os.SameFile(info, fInfo) {
+		return nil, fmt.Errorf("--config path %q changed while opening", filePath)
+	}
+	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > maxBytes {
+		return nil, fmt.Errorf("--config file %q exceeds maximum size of %d bytes", filePath, maxBytes)
+	}
+	return data, nil
+}
+
+func warnIfPackageExceedsControllerDefaults(assembly misc.RootedDir, archives []cmn.ArchiveInfo, warnOut *os.File) {
+	defaults := controller.DefaultPackageLimits
+	if f, err := assembly.OpenRegular("assembly.tgz"); err == nil {
+		if info, statErr := f.Stat(); statErr == nil && info.Size() > defaults.ArtifactSize {
+			_, _ = fmt.Fprintf(warnOut,
+				"WARNING: assembled package archive is %d bytes, exceeding controller default "+
+					"--maxPackageArtifactSize (%d bytes)\n",
+				info.Size(), defaults.ArtifactSize)
+		}
+		_ = f.Close()
+	}
+	var totalContent int64
+	entries := 0
+	for _, name := range []string{"original.yaml", "groomed.yaml", chartIndexFileName, "status.yaml"} {
+		if f, err := assembly.OpenRegular(name); err == nil {
+			if info, statErr := f.Stat(); statErr == nil {
+				totalContent += info.Size()
+				entries++
+			}
+			_ = f.Close()
+		}
+	}
+	for _, archive := range archives {
+		if f, err := assembly.OpenRegular(archive.Name); err == nil {
+			if info, statErr := f.Stat(); statErr == nil {
+				totalContent += info.Size()
+				entries++
+			}
+			_ = f.Close()
+		}
+	}
+	if totalContent > defaults.ContentSize {
+		_, _ = fmt.Fprintf(warnOut,
+			"WARNING: assembled package content is %d bytes, exceeding controller default --maxPackageContentSize (%d bytes)\n",
+			totalContent, defaults.ContentSize)
+	}
+	if entries > defaults.Entries {
+		_, _ = fmt.Fprintf(warnOut,
+			"WARNING: assembled package contains %d entries, exceeding controller default --maxPackageEntries (%d)\n",
+			entries, defaults.Entries)
+	}
+}
+
 func pushImage(assemblyPath string, repository string, tag string, plainHTTP bool, image imageConfig,
 	credentialOptions ...oci.CredentialOptions) error {
 	fmt.Printf("--- push OCI image: %s:%s\n", repository, tag)
@@ -283,7 +366,8 @@ func pushImage(assemblyPath string, repository string, tag string, plainHTTP boo
 		return fmt.Errorf("failed to create OCI file system: %w", err)
 	}
 	defer ociFs.Close()
-	ctx := context.Background()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
 
 	// 1. Add files to the file store
 	mediaType := global.PackageContentMediaType
@@ -292,10 +376,9 @@ func pushImage(assemblyPath string, repository string, tag string, plainHTTP boo
 	for _, name := range fileNames {
 		fileDescriptor, err := ociFs.Add(ctx, name, mediaType, "")
 		if err != nil {
-			panic(err)
+			return fmt.Errorf("failed to add %s to the OCI file system: %w", name, err)
 		}
 		fileDescriptors = append(fileDescriptors, fileDescriptor)
-		//fmt.Printf("file descriptor for %s: %v\n", name, fileDescriptor)
 	}
 
 	// Add config stuff

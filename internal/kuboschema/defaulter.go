@@ -37,15 +37,12 @@ func BaseDefaulter(schema KuboSchema) (interface{}, error) {
 	if misc.IsZero(schema) {
 		return map[string]interface{}{}, nil
 	}
-	//schema, ok := sch.(map[string]interface{})
-	//if !ok {
-	//	return nil, fmt.Errorf("schema is not a map")
-	//}
 	_, ok := schema["$schema"]
 	if !ok {
 		return nil, fmt.Errorf("$schema is not defined. Seems it is not an openAPI schema")
 	}
-	result, err := defaulterHandleNode("", schema)
+	nodes := 0
+	result, err := defaulterHandleNode("", schema, 0, &nodes)
 	if err != nil {
 		return nil, err
 	}
@@ -55,10 +52,17 @@ func BaseDefaulter(schema KuboSchema) (interface{}, error) {
 	return result, nil
 }
 
-func defaulterHandleNode(path string, node map[string]interface{}) (interface{}, error) {
+func defaulterHandleNode(path string, node map[string]interface{}, depth int, nodes *int) (interface{}, error) {
+	if depth > MaxSchemaDepth {
+		return nil, fmt.Errorf("schema exceeds maximum nesting depth of %d", MaxSchemaDepth)
+	}
+	*nodes++
+	if *nodes > MaxSchemaNodes {
+		return nil, fmt.Errorf("schema exceeds maximum node limit of %d", MaxSchemaNodes)
+	}
 	// A default declared on the node wins over the one built from its properties or its type.
 	if defaultVal, ok := node["default"]; ok {
-		return defaultVal, nil
+		return cloneDefaultValue(defaultVal, depth, nodes)
 	}
 	properties, ok := node["properties"]
 	if ok {
@@ -76,7 +80,7 @@ func defaulterHandleNode(path string, node map[string]interface{}) (interface{},
 			if path != "" {
 				propertyPath = path + "." + k
 			}
-			node2, err := defaulterHandleNode(propertyPath, property)
+			node2, err := defaulterHandleNode(propertyPath, property, depth+1, nodes)
 			if err != nil {
 				return nil, err
 			}
@@ -98,4 +102,42 @@ func defaulterHandleNode(path string, node map[string]interface{}) (interface{},
 		}
 	}
 	return nil, nil
+}
+
+func cloneDefaultValue(val interface{}, depth int, nodes *int) (interface{}, error) {
+	if depth > MaxSchemaDepth {
+		return nil, fmt.Errorf("schema exceeds maximum nesting depth of %d", MaxSchemaDepth)
+	}
+	switch v := val.(type) {
+	case map[string]interface{}:
+		out := make(map[string]interface{}, len(v))
+		for k, item := range v {
+			*nodes++
+			if *nodes > MaxSchemaNodes {
+				return nil, fmt.Errorf("schema exceeds maximum node limit of %d", MaxSchemaNodes)
+			}
+			cloned, err := cloneDefaultValue(item, depth+1, nodes)
+			if err != nil {
+				return nil, err
+			}
+			out[k] = cloned
+		}
+		return out, nil
+	case []interface{}:
+		out := make([]interface{}, len(v))
+		for i, item := range v {
+			*nodes++
+			if *nodes > MaxSchemaNodes {
+				return nil, fmt.Errorf("schema exceeds maximum node limit of %d", MaxSchemaNodes)
+			}
+			cloned, err := cloneDefaultValue(item, depth+1, nodes)
+			if err != nil {
+				return nil, err
+			}
+			out[i] = cloned
+		}
+		return out, nil
+	default:
+		return v, nil
+	}
 }

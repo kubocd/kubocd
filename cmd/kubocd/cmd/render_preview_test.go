@@ -88,10 +88,14 @@ type helmCall struct {
 func (c helmCall) target(t *testing.T) (namespace string, name string) {
 	t.Helper()
 	i := slices.Index(c.args, "-n")
-	if c.args[0] != "template" || i < 0 || i+2 >= len(c.args) {
+	sep := slices.Index(c.args, "--")
+	if c.args[0] != "template" || i < 0 || i+1 >= len(c.args) || sep < 0 || sep+1 >= len(c.args) {
 		t.Fatalf("unexpected helm arguments %q", c.args)
 	}
-	return c.args[i+1], c.args[i+2]
+	if slices.Contains(c.args[:sep], "--debug") {
+		t.Fatalf("unexpected --debug flag in helm arguments %q", c.args)
+	}
+	return c.args[i+1], c.args[sep+1]
 }
 
 // preview is a Release rendered with previewPackage, as kubocd render does
@@ -190,10 +194,25 @@ func previewOf(t *testing.T, release *kapi.Release) map[string]helmCall {
 	if err := p.run(helm, diagnostics); err != nil {
 		t.Fatal(err)
 	}
-	if got := diagnostics.String(); got != strings.Repeat(helmDebugLine, len(calls)) {
-		t.Fatalf("got the diagnostics %q, want the standard error of each call of helm", got)
+	if got := diagnostics.String(); got != "" {
+		t.Fatalf(
+			"got unexpected stdout/stderr diagnostics %q on success, want raw helm stderr written only to helm-error.log",
+			got,
+		)
 	}
 	for module := range calls {
+		logPath := filepath.Join(p.output, "modules", module, "helm-error.log")
+		info, err := os.Stat(logPath)
+		if err != nil {
+			t.Fatalf("missing helm-error.log for module %s: %v", module, err)
+		}
+		if perm := info.Mode().Perm(); perm != 0o600 {
+			t.Fatalf("helm-error.log permissions = %04o, want 0600", perm)
+		}
+		logBytes, err := os.ReadFile(logPath)
+		if err != nil || string(logBytes) != helmDebugLine {
+			t.Fatalf("helm-error.log = %q (%v), want %q", string(logBytes), err, helmDebugLine)
+		}
 		manifests, err := os.ReadFile(filepath.Join(p.output, "modules", module, "manifests.yaml"))
 		if err != nil {
 			t.Fatal(err)
@@ -299,9 +318,9 @@ func TestRunHelmReturnsItsStandardOutputApartFromItsStandardError(t *testing.T) 
 	}
 }
 
-func TestAFailingHelmTemplateStopsThePreviewAndPrintsBothOutputs(t *testing.T) {
+func TestAFailingHelmTemplateStopsThePreviewAndWritesOnlyDiagnostics(t *testing.T) {
 	failing := func(args ...string) ([]byte, []byte, error) {
-		return []byte("---\nbroken: [\n"), []byte("Error: YAML parse error\n"), errors.New("exit status 1")
+		return []byte("---\nsecret: should-never-leak\n"), []byte("Error: YAML parse error\n"), errors.New("exit status 1")
 	}
 	p := renderForPreview(t, previewRelease("web", ""))
 	read, write, err := os.Pipe()
@@ -310,7 +329,8 @@ func TestAFailingHelmTemplateStopsThePreviewAndPrintsBothOutputs(t *testing.T) {
 	}
 	stdout := os.Stdout
 	os.Stdout = write
-	err = p.run(failing, io.Discard)
+	diagnostics := &bytes.Buffer{}
+	err = p.run(failing, diagnostics)
 	os.Stdout = stdout
 	_ = write.Close()
 	printed, _ := io.ReadAll(read)
@@ -318,7 +338,70 @@ func TestAFailingHelmTemplateStopsThePreviewAndPrintsBothOutputs(t *testing.T) {
 		t.Fatalf("got the error %v, want the failure of helm", err)
 	}
 	text := string(printed)
-	if !strings.Contains(text, "---\nbroken: [\n") || !strings.Contains(text, "Error: YAML parse error\n") {
-		t.Fatalf("printed %q, want both outputs of helm", printed)
+	if strings.Contains(text, "should-never-leak") || strings.Contains(text, "Error: YAML parse error") {
+		t.Fatalf("stdout leaked rendered manifests or helm failure output: %q", text)
+	}
+	if got := diagnostics.String(); !strings.Contains(got, "helm-error.log") ||
+		strings.Contains(got, "Error: YAML parse error") ||
+		strings.Contains(got, "should-never-leak") {
+		t.Fatalf("diagnostics = %q, want 1-line sanitized helm-error.log path without raw stderr or manifests", got)
+	}
+	logPath := filepath.Join(p.output, "modules", "main", "helm-error.log")
+	info, err := os.Stat(logPath)
+	if err != nil {
+		t.Fatalf("expected helm-error.log on failure: %v", err)
+	}
+	if perm := info.Mode().Perm(); perm != 0o600 {
+		t.Fatalf("helm-error.log permissions = %04o, want 0600", perm)
+	}
+	logData, err := os.ReadFile(logPath)
+	if err != nil || string(logData) != "Error: YAML parse error\n" {
+		t.Fatalf("helm-error.log content = %q (%v), want raw helm stderr", string(logData), err)
+	}
+}
+
+func TestRunHelmBoundsStdoutAndStderrAndCancelsSubprocess(t *testing.T) {
+	t.Run("stdout overflow cancels and fails closed", func(t *testing.T) {
+		bin := t.TempDir()
+		script := "#!/bin/sh\ndd if=/dev/zero bs=1024 count=64 2>/dev/null | tr '\\0' 'a'\n"
+		if err := os.WriteFile(filepath.Join(bin, "helm"), []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+		_, _, err := runHelmWithLimits(renderHelmTimeout, 4096, 4096, "template")
+		if err == nil || !strings.Contains(err.Error(), "helm stdout exceeded limit") {
+			t.Fatalf("expected stdout overflow error, got %v", err)
+		}
+	})
+
+	t.Run("stderr overflow cancels and fails closed", func(t *testing.T) {
+		bin := t.TempDir()
+		script := "#!/bin/sh\ndd if=/dev/zero bs=1024 count=64 2>/dev/null | tr '\\0' 'e' >&2\n"
+		if err := os.WriteFile(filepath.Join(bin, "helm"), []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+		_, _, err := runHelmWithLimits(renderHelmTimeout, 4096, 4096, "template")
+		if err == nil || !strings.Contains(err.Error(), "helm stderr exceeded limit") {
+			t.Fatalf("expected stderr overflow error, got %v", err)
+		}
+	})
+}
+
+func TestRenderRestrictPackageSourcesFlagBinding(t *testing.T) {
+	flag := renderCmd.PersistentFlags().Lookup("restrictPackageSources")
+	if flag == nil {
+		t.Fatal("renderCmd is missing --restrictPackageSources flag")
+	}
+	if flag.DefValue != "false" {
+		t.Fatalf("--restrictPackageSources default = %q, want false", flag.DefValue)
+	}
+	prev := renderParams.ociRepositoryOptions.RestrictPackageSources
+	t.Cleanup(func() { renderParams.ociRepositoryOptions.RestrictPackageSources = prev })
+	if err := flag.Value.Set("true"); err != nil {
+		t.Fatal(err)
+	}
+	if !renderParams.ociRepositoryOptions.RestrictPackageSources {
+		t.Fatal("--restrictPackageSources flag did not bind to renderParams.ociRepositoryOptions")
 	}
 }

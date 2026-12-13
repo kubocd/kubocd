@@ -79,3 +79,31 @@ func TestPackSetsConfigAndConfigMediaTypeTogether(t *testing.T) {
 		}
 	}
 }
+
+func TestReadBoundedConfigFileRejectsOversizedAndSymlink(t *testing.T) {
+	dir := t.TempDir()
+	okFile := filepath.Join(dir, "ok.json")
+	if err := os.WriteFile(okFile, []byte(`{"ok":true}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got, err := readBoundedConfigFile(okFile, 64)
+	if err != nil || string(got) != `{"ok":true}` {
+		t.Fatalf("expected regular config read to succeed, got %q err=%v", got, err)
+	}
+
+	tooBig := filepath.Join(dir, "big.json")
+	if err := os.WriteFile(tooBig, bytes.Repeat([]byte("a"), 129), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readBoundedConfigFile(tooBig, 128); err == nil || !strings.Contains(err.Error(), "exceeds maximum size") {
+		t.Fatalf("expected oversized config rejection, got %v", err)
+	}
+
+	linkPath := filepath.Join(dir, "link.json")
+	if err := os.Symlink(okFile, linkPath); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readBoundedConfigFile(linkPath, 64); err == nil || !strings.Contains(err.Error(), "regular file") {
+		t.Fatalf("expected symlink config rejection, got %v", err)
+	}
+}

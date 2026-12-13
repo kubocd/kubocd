@@ -34,27 +34,36 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
-// Changing this list changes what every package and Release template can do.
-var expectedFunctions = []string{
-	"add", "add1", "all", "any", "append", "atoi", "b64dec", "b64enc",
-	"camelcase", "coalesce", "compact", "concat", "contains", "deepEqual", "default", "dict",
-	"dig", "div", "divf", "empty", "fail", "first", "float64", "fromJson",
-	"fromYaml", "get", "has", "hasKey", "hasPrefix", "hasSuffix", "imageRedirect", "indent",
+// Changing these lists changes what Release and package templates can do.
+var expectedReleaseFunctions = []string{
+	"add", "add1", "all", "any", "atoi", "b64dec", "b64enc",
+	"camelcase", "coalesce", "contains", "default",
+	"div", "divf", "empty", "fail", "first", "float64",
+	"get", "hasKey", "hasPrefix", "hasSuffix", "imageRedirect", "indent",
 	"int", "int64", "join", "kebabcase", "keys", "kindIs", "kindOf", "last",
-	"list", "lower", "max", "min", "mod", "mul", "mulf", "nindent",
-	"nospace", "omit", "prepend", "quote", "regexMatch", "regexReplaceAll", "repeat", "replace",
-	"required", "semverCompare", "seq", "set", "sha256sum", "snakecase", "sortAlpha", "split",
-	"splitList", "splitn", "sub", "substr", "ternary", "title", "toJson", "toYaml",
-	"trim", "trimAll", "trimPrefix", "trimSuffix", "trunc", "uniq", "until", "untilStep",
-	"upper", "urlParse", "without",
+	"lower", "max", "min", "mod", "mul", "mulf", "nindent",
+	"nospace", "quote", "repeat", "replace",
+	"required", "sha256sum", "snakecase",
+	"sub", "substr", "ternary", "title", "toJson", "toYaml",
+	"trim", "trimAll", "trimPrefix", "trimSuffix", "trunc",
+	"upper", "urlParse",
 }
 
 // packageOnlyFunctions are available to package templates, never to Release
 // parameters.
-var packageOnlyFunctions = []string{"resolveDNS"}
+var packageOnlyFunctions = []string{
+	"append", "compact", "concat", "deepEqual", "dict", "dig",
+	"fromJson", "fromYaml", "has", "list", "omit", "prepend",
+	"regexMatch", "regexReplaceAll", "resolveDNS", "semverCompare",
+	"seq", "set", "sortAlpha", "split", "splitList", "splitn",
+	"uniq", "until", "untilStep", "without",
+}
 
-// overriddenBuiltins are text/template builtins replaced by a KuboCD version.
-var overriddenBuiltins = []string{"printf"}
+// releaseOverriddenBuiltins are text/template builtins replaced in ReleaseFunctions.
+var releaseOverriddenBuiltins = []string{"print", "printf", "println"}
+
+// packageOverriddenBuiltins are text/template builtins replaced in PackageFunctions.
+var packageOverriddenBuiltins = []string{"html", "js", "print", "printf", "println", "urlquery"}
 
 func functionNames(f Functions) []string {
 	return slices.Sorted(maps.Keys(f.funcs))
@@ -69,16 +78,16 @@ func TestFunctionListIsFrozen(t *testing.T) {
 		functions Functions
 		want      []string
 	}{
-		"release":              {ReleaseFunctions(), sortedCopy(expectedFunctions, overriddenBuiltins)},
-		"package":              {PackageFunctions(false), sortedCopy(expectedFunctions, overriddenBuiltins, packageOnlyFunctions)},
-		"package with DNS set": {PackageFunctions(true), sortedCopy(expectedFunctions, overriddenBuiltins, packageOnlyFunctions)},
+		"release":              {ReleaseFunctions(), sortedCopy(expectedReleaseFunctions, releaseOverriddenBuiltins)},
+		packageFunctionSetName: {PackageFunctions(false), sortedCopy(expectedReleaseFunctions, packageOnlyFunctions, packageOverriddenBuiltins)},
+		"package with DNS set": {PackageFunctions(true), sortedCopy(expectedReleaseFunctions, packageOnlyFunctions, packageOverriddenBuiltins)},
 	}
 	for name, set := range sets {
 		if got := functionNames(set.functions); !slices.Equal(got, set.want) {
 			t.Errorf("%s functions differ from the frozen list\ngot:  %v\nwant: %v", name, got, set.want)
 		}
 	}
-	for _, name := range overriddenBuiltins {
+	for _, name := range packageOverriddenBuiltins {
 		if _, err := template.New("").Parse(fmt.Sprintf("{{ %s }}", name)); err != nil {
 			t.Errorf("%s is not a text/template builtin: %v", name, err)
 		}
@@ -92,8 +101,9 @@ func TestExcludedFunctionsAreRejected(t *testing.T) {
 		"merge", "mergeOverwrite", "mustWithout", "unset", "pick", "values", "semver", "toStrings", "toString",
 		"readFile", "lookup", "include", "tpl", "toToml", "fromYamlArray", "fromJsonArray",
 	}
+	allAllowed := sortedCopy(expectedReleaseFunctions, packageOnlyFunctions)
 	for name := range sprig.TxtFuncMap() {
-		if slices.Contains(expectedFunctions, name) {
+		if slices.Contains(allAllowed, name) {
 			continue
 		}
 		// Skip the sprig names that are also text/template builtins
@@ -115,7 +125,7 @@ func TestExcludedFunctionsAreRejected(t *testing.T) {
 	}
 	for _, name := range excluded {
 		check("release", ReleaseFunctions(), name)
-		check("package", PackageFunctions(true), name)
+		check(packageFunctionSetName, PackageFunctions(true), name)
 	}
 	for _, name := range packageOnlyFunctions {
 		check("release", ReleaseFunctions(), name)
@@ -123,104 +133,133 @@ func TestExcludedFunctionsAreRejected(t *testing.T) {
 }
 
 func TestAllowedFunctionsWork(t *testing.T) {
-	cases := map[string]struct {
+	releaseCases := map[string]struct {
 		text string
 		want string
 	}{
-		"add":             {`{{ add 1 2 3 }}`, "6"},
-		"add1":            {`{{ add1 2 }}`, "3"},
-		"all":             {`{{ all true 1 "x" }}`, "true"},
-		"any":             {`{{ any false "" "x" }}`, "true"},
-		"atoi":            {`{{ atoi "42" }}`, "42"},
-		"b64dec":          {`{{ b64dec "aGVsbG8=" }}`, "hello"},
-		"b64enc":          {`{{ b64enc "hello" }}`, "aGVsbG8="},
-		"camelcase":       {`{{ camelcase "hello_world" }}`, "HelloWorld"},
-		"contains":        {`{{ contains "ell" "hello" }}`, "true"},
-		"deepEqual":       {`{{ deepEqual (list 1 2) (list 1 2) }}`, "true"},
-		"hasPrefix":       {`{{ hasPrefix "he" "hello" }}`, "true"},
-		"hasSuffix":       {`{{ hasSuffix "lo" "hello" }}`, "true"},
-		"int64":           {`{{ int64 "42" }}`, "42"},
-		"kebabcase":       {`{{ kebabcase "HelloWorld" }}`, "hello-world"},
-		"kindOf":          {`{{ kindOf (dict) }}`, "map"},
-		"max":             {`{{ max 2 7 4 }}`, "7"},
-		"mod":             {`{{ mod 7 3 }}`, "1"},
-		"mul":             {`{{ mul 2 3 4 }}`, "24"},
-		"regexMatch":      {`{{ regexMatch "^[a-z]+$" "hello" }}`, "true"},
-		"repeat":          {`{{ repeat 3 "ab" }}`, "ababab"},
-		"semverCompare":   {`{{ semverCompare ">=1.2.0" "1.3.0" }}`, "true"},
-		"seq":             {`{{ seq 1 2 5 }}`, "1 3 5"},
-		"snakecase":       {`{{ snakecase "HelloWorld" }}`, "hello_world"},
-		"splitn":          {`{{ (splitn "." 2 "a.b.c")._1 }}`, "b.c"},
-		"sub":             {`{{ sub 7 3 }}`, "4"},
-		"substr":          {`{{ substr 1 4 "hello" }}`, "ell"},
-		"untilStep":       {`{{ untilStep 1 7 2 | toJson }}`, "[1,3,5]"},
+		"add":           {`{{ add 1 2 3 }}`, "6"},
+		"add1":          {`{{ add1 2 }}`, "3"},
+		"all":           {`{{ all true 1 "x" }}`, "true"},
+		"any":           {`{{ any false "" "x" }}`, "true"},
+		"atoi":          {`{{ atoi "42" }}`, "42"},
+		"b64dec":        {`{{ b64dec "aGVsbG8=" }}`, "hello"},
+		"b64enc":        {`{{ b64enc "hello" }}`, "aGVsbG8="},
+		"camelcase":     {`{{ camelcase "hello_world" }}`, "HelloWorld"},
+		"coalesce":      {`{{ coalesce "" .missing "x" }}`, "x"},
+		"contains":      {`{{ contains "ell" "hello" }}`, "true"},
+		"default":       {`{{ .missing | default "d" }}`, "d"},
+		"div":           {`{{ div 7 2 }}`, "3"},
+		"divf":          {`{{ divf 7 2 }}`, "3.5"},
+		"empty":         {`{{ empty "" }}`, "true"},
+		"fail":          {`{{ if false }}{{ fail "never" }}{{ end }}ok`, "ok"},
+		"first":         {`{{ first .list }}`, "a"},
+		"float64":       {`{{ float64 "1.5" }}`, "1.5"},
+		"get":           {`{{ get .dict "a" }}`, "v"},
+		"hasKey":        {`{{ hasKey .dict "a" }}`, "true"},
+		"hasPrefix":     {`{{ hasPrefix "he" "hello" }}`, "true"},
+		"hasSuffix":     {`{{ hasSuffix "lo" "hello" }}`, "true"},
+		"imageRedirect": {`{{ (imageRedirect "quay.io/org/img:1.0" .).registry }}`, "quay.io"},
+		"indent":        {`{{ indent 2 "a" }}`, "  a"},
+		"int":           {`{{ int "42" }}`, "42"},
+		"int64":         {`{{ int64 "42" }}`, "42"},
+		"join":          {`{{ join "," .list }}`, "a,b"},
+		"kebabcase":     {`{{ kebabcase "HelloWorld" }}`, "hello-world"},
+		"keys":          {`{{ keys .dict | toJson }}`, `["a"]`},
+		"kindIs":        {`{{ kindIs "map" .dict }}`, "true"},
+		"kindOf":        {`{{ kindOf .dict }}`, "map"},
+		"last":          {`{{ last .list }}`, "b"},
+		"lower":         {`{{ lower "ABC" }}`, "abc"},
+		"max":           {`{{ max 2 7 4 }}`, "7"},
+		"min":           {`{{ min 4 2 3 }}`, "2"},
+		"mod":           {`{{ mod 7 3 }}`, "1"},
+		"mul":           {`{{ mul 2 3 4 }}`, "24"},
+		"mulf":          {`{{ mulf 1.5 2 }}`, "3"},
+		"nindent":       {`{{ nindent 2 "a" }}`, "\n  a"},
+		"nospace":       {`{{ nospace "a b c" }}`, "abc"},
+		"quote":         {`{{ quote "a" }}`, `"a"`},
+		"repeat":        {`{{ repeat 3 "ab" }}`, "ababab"},
+		"replace":       {`{{ replace "." "-" "a.b" }}`, "a-b"},
+		"required":      {`{{ required "needed" "v" }}`, "v"},
+		"sha256sum":     {`{{ sha256sum "a" }}`, "ca978112ca1bbdcafac231b39a23dc4da786eff8147c4e72b9807785afee48bb"},
+		"snakecase":     {`{{ snakecase "HelloWorld" }}`, "hello_world"},
+		"sub":           {`{{ sub 7 3 }}`, "4"},
+		"substr":        {`{{ substr 1 4 "hello" }}`, "ell"},
+		"ternary":       {`{{ ternary "y" "n" true }}`, "y"},
+		"title":         {`{{ title "hello world" }}`, "Hello World"},
+		"toJson":        {`{{ toJson .list }}`, `["a","b"]`},
+		"toYaml":        {`{{ toYaml .dict }}`, "a: v"},
+		"trim":          {`{{ trim "  a  " }}`, "a"},
+		"trimAll":       {`{{ trimAll "-" "--a--" }}`, "a"},
+		"trimPrefix":    {`{{ trimPrefix "v" "v1.0" }}`, "1.0"},
+		"trimSuffix":    {`{{ trimSuffix ".csv" "data.csv" }}`, "data"},
+		"trunc":         {`{{ trunc 3 "abcdef" }}`, "abc"},
+		"upper":         {`{{ upper "abc" }}`, "ABC"},
+		"urlParse":      {`{{ (urlParse "https://h:8443/p").host }}`, "h:8443"},
+	}
+	packageCases := map[string]struct {
+		text string
+		want string
+	}{
 		"append":          {`{{ append (list 1) 2 | toJson }}`, "[1,2]"},
-		"coalesce":        {`{{ coalesce "" .missing "x" }}`, "x"},
 		"compact":         {`{{ compact (list "a" "" "b") | toJson }}`, `["a","b"]`},
 		"concat":          {`{{ concat (list 1) (list 2 3) | toJson }}`, "[1,2,3]"},
-		"default":         {`{{ .missing | default "d" }}`, "d"},
+		"deepEqual":       {`{{ deepEqual (list 1 2) (list 1 2) }}`, "true"},
 		"dict":            {`{{ dict "a" 1 | toJson }}`, `{"a":1}`},
 		"dig":             {`{{ dig "a" "b" "none" (dict "a" (dict "b" "v")) }}`, "v"},
-		"div":             {`{{ div 7 2 }}`, "3"},
-		"divf":            {`{{ divf 7 2 }}`, "3.5"},
-		"empty":           {`{{ empty "" }}`, "true"},
-		"fail":            {`{{ if false }}{{ fail "never" }}{{ end }}ok`, "ok"},
-		"first":           {`{{ first (list "a" "b") }}`, "a"},
-		"float64":         {`{{ float64 "1.5" }}`, "1.5"},
 		"fromJson":        {`{{ (fromJson "{\"a\":\"b\"}").a }}`, "b"},
 		"fromYaml":        {`{{ (fromYaml "a: b").a }}`, "b"},
-		"get":             {`{{ get (dict "a" "v") "a" }}`, "v"},
 		"has":             {`{{ has 2 (list 1 2) }}`, "true"},
-		"hasKey":          {`{{ hasKey (dict "a" 1) "a" }}`, "true"},
-		"imageRedirect":   {`{{ (imageRedirect "quay.io/org/img:1.0" .).registry }}`, "quay.io"},
-		"indent":          {`{{ indent 2 "a" }}`, "  a"},
-		"int":             {`{{ int "42" }}`, "42"},
-		"join":            {`{{ join "," (list "a" "b") }}`, "a,b"},
-		"keys":            {`{{ keys (dict "a" 1) | toJson }}`, `["a"]`},
-		"kindIs":          {`{{ kindIs "map" (dict) }}`, "true"},
-		"last":            {`{{ last (list "a" "b") }}`, "b"},
 		"list":            {`{{ list 1 2 | toJson }}`, "[1,2]"},
-		"lower":           {`{{ lower "ABC" }}`, "abc"},
-		"min":             {`{{ min 4 2 3 }}`, "2"},
-		"mulf":            {`{{ mulf 1.5 2 }}`, "3"},
-		"nindent":         {`{{ nindent 2 "a" }}`, "\n  a"},
-		"nospace":         {`{{ nospace "a b c" }}`, "abc"},
 		"omit":            {`{{ omit (dict "a" 1 "b" 2) "a" | toJson }}`, `{"b":2}`},
 		"prepend":         {`{{ prepend (list 2) 1 | toJson }}`, "[1,2]"},
-		"quote":           {`{{ quote "a" }}`, `"a"`},
+		"regexMatch":      {`{{ regexMatch "^[a-z]+$" "hello" }}`, "true"},
 		"regexReplaceAll": {`{{ regexReplaceAll "[0-9]" "a1b2" "-" }}`, "a-b-"},
-		"replace":         {`{{ replace "." "-" "a.b" }}`, "a-b"},
-		"required":        {`{{ required "needed" "v" }}`, "v"},
+		"semverCompare":   {`{{ semverCompare ">=1.2.0" "1.3.0" }}`, "true"},
+		"seq":             {`{{ seq 1 2 5 }}`, "1 3 5"},
 		"set":             {`{{ $d := dict }}{{ $_ := set $d "a" 1 }}{{ toJson $d }}`, `{"a":1}`},
-		"sha256sum":       {`{{ sha256sum "a" }}`, "ca978112ca1bbdcafac231b39a23dc4da786eff8147c4e72b9807785afee48bb"},
 		"sortAlpha":       {`{{ sortAlpha (list "b" "a") | toJson }}`, `["a","b"]`},
 		"split":           {`{{ (split "." "a.b")._1 }}`, "b"},
 		"splitList":       {`{{ splitList "." "a.b" | toJson }}`, `["a","b"]`},
-		"ternary":         {`{{ ternary "y" "n" true }}`, "y"},
-		"title":           {`{{ title "hello world" }}`, "Hello World"},
-		"toJson":          {`{{ toJson (list "a") }}`, `["a"]`},
-		"toYaml":          {`{{ toYaml (dict "a" 1) }}`, "a: 1"},
-		"trim":            {`{{ trim "  a  " }}`, "a"},
-		"trimAll":         {`{{ trimAll "-" "--a--" }}`, "a"},
-		"trimPrefix":      {`{{ trimPrefix "v" "v1.0" }}`, "1.0"},
-		"trimSuffix":      {`{{ trimSuffix ".csv" "data.csv" }}`, "data"},
-		"trunc":           {`{{ trunc 3 "abcdef" }}`, "abc"},
+		"splitn":          {`{{ (splitn "." 2 "a.b.c")._1 }}`, "b.c"},
 		"uniq":            {`{{ uniq (list 1 1 2) | toJson }}`, "[1,2]"},
 		"until":           {`{{ until 3 | toJson }}`, "[0,1,2]"},
-		"upper":           {`{{ upper "abc" }}`, "ABC"},
-		"urlParse":        {`{{ (urlParse "https://h:8443/p").host }}`, "h:8443"},
+		"untilStep":       {`{{ untilStep 1 7 2 | toJson }}`, "[1,3,5]"},
 		"without":         {`{{ without (list "a" "b" "a" "c") "a" "c" | toJson }}`, `["b"]`},
 	}
-	if got, want := slices.Sorted(maps.Keys(cases)), sortedCopy(expectedFunctions); !slices.Equal(got, want) {
-		t.Fatalf("test cases differ from the frozen list\ngot:  %v\nwant: %v", got, want)
+	if got, want := slices.Sorted(maps.Keys(releaseCases)), sortedCopy(expectedReleaseFunctions); !slices.Equal(got, want) {
+		t.Fatalf("release test cases differ from the frozen list\ngot:  %v\nwant: %v", got, want)
 	}
-	for name, c := range cases {
-		t.Run(name, func(t *testing.T) {
+	wantPkgOnly := slices.DeleteFunc(slices.Clone(packageOnlyFunctions), func(s string) bool { return s == "resolveDNS" })
+	if got, want := slices.Sorted(maps.Keys(packageCases)), sortedCopy(wantPkgOnly); !slices.Equal(got, want) {
+		t.Fatalf("package-only test cases differ from the frozen list\ngot:  %v\nwant: %v", got, want)
+	}
+	model := map[string]interface{}{
+		"list":            []interface{}{"a", "b"},
+		"dict":            map[string]interface{}{"a": "v"},
+		ImageRedirectsKey: ImageRedirectTable(nil),
+	}
+	for name, c := range releaseCases {
+		t.Run("release/"+name, func(t *testing.T) {
 			tt, err := New("", c.text, "", ReleaseFunctions())
 			if err != nil {
 				t.Fatalf("parse error: %v", err)
 			}
-			got, err := tt.RenderToText(map[string]interface{}{ImageRedirectsKey: ImageRedirectTable(nil)})
+			got, err := tt.RenderToText(model)
+			if err != nil {
+				t.Fatalf("render error: %v", err)
+			}
+			if got != c.want {
+				t.Fatalf("got %q, want %q", got, c.want)
+			}
+		})
+	}
+	for name, c := range packageCases {
+		t.Run("package/"+name, func(t *testing.T) {
+			tt, err := New("", c.text, "", PackageFunctions(false))
+			if err != nil {
+				t.Fatalf("parse error: %v", err)
+			}
+			got, err := tt.RenderToText(model)
 			if err != nil {
 				t.Fatalf("render error: %v", err)
 			}
@@ -371,15 +410,15 @@ func TestBuildFunctionsRejectsAnInconsistentList(t *testing.T) {
 }
 
 func TestTextTemplateBuiltinsAreAvailable(t *testing.T) {
-	text := `{{ printf "%s-%d" "a" 1 }} {{ len .l }} {{ index .l 0 }} {{ slice "abc" 1 }} ` +
+	packageText := `{{ printf "%s-%d" "a" 1 }} {{ len .l }} {{ index .l 0 }} {{ slice "abc" 1 }} ` +
 		`{{ eq 1 1 }} {{ ne 1 2 }} {{ lt 1 2 }} {{ le 1 1 }} {{ gt 2 1 }} {{ ge 1 1 }} ` +
 		`{{ and true false }} {{ or false true }} {{ not false }} {{ print "p" }} {{ println "q" }}` +
 		`{{ html "<" }} {{ js "'" }} {{ urlquery "a b" }}`
 	model := map[string]interface{}{"l": []string{"x"}}
-	want := `a-1 1 x bc true true true true true true false true true p q
+	wantPackage := `a-1 1 x bc true true true true true true false true true p q
 &lt; \' a+b`
 
-	bare, err := template.New("").Parse(text)
+	bare, err := template.New("").Parse(packageText)
 	if err != nil {
 		t.Fatalf("builtins need no FuncMap: %v", err)
 	}
@@ -387,11 +426,11 @@ func TestTextTemplateBuiltinsAreAvailable(t *testing.T) {
 	if err := bare.Execute(buf, model); err != nil {
 		t.Fatalf("render error: %v", err)
 	}
-	if buf.String() != want {
-		t.Fatalf("got %q, want %q", buf.String(), want)
+	if buf.String() != wantPackage {
+		t.Fatalf("got %q, want %q", buf.String(), wantPackage)
 	}
 
-	tt, err := New("", text, "", ReleaseFunctions())
+	tt, err := New("", packageText, "", PackageFunctions(false))
 	if err != nil {
 		t.Fatalf("parse error: %v", err)
 	}
@@ -399,18 +438,37 @@ func TestTextTemplateBuiltinsAreAvailable(t *testing.T) {
 	if err != nil {
 		t.Fatalf("render error: %v", err)
 	}
-	if got != want {
-		t.Fatalf("got %q, want %q", got, want)
+	if got != wantPackage {
+		t.Fatalf("got %q, want %q", got, wantPackage)
+	}
+
+	releaseText := `{{ printf "%s-%d" "a" 1 }} {{ len .l }} {{ index .l 0 }} ` +
+		`{{ eq 1 1 }} {{ ne 1 2 }} {{ lt 1 2 }} {{ le 1 1 }} {{ gt 2 1 }} {{ ge 1 1 }} ` +
+		`{{ and true false }} {{ or false true }} {{ not false }} {{ print "p" }} {{ println "q" }}`
+	wantRelease := "a-1 1 x true true true true true true false true true p q\n"
+	rt, err := New("", releaseText, "", ReleaseFunctions())
+	if err != nil {
+		t.Fatalf("release parse error: %v", err)
+	}
+	gotRelease, err := rt.RenderToText(model)
+	if err != nil || gotRelease != wantRelease {
+		t.Fatalf("release got %q (%v), want %q", gotRelease, err, wantRelease)
+	}
+
+	for _, forbidden := range []string{`{{ html "<" }}`, `{{ js "'" }}`, `{{ urlquery "a b" }}`, `{{ slice "abc" 1 }}`} {
+		if _, err := New("", forbidden, "", ReleaseFunctions()); err == nil || !errors.Is(err, ErrLimit) {
+			t.Errorf("release should reject builtin %s with ErrLimit, got %v", forbidden, err)
+		}
 	}
 }
 
 func TestKubocdToJsonOverridesSprig(t *testing.T) {
-	toJson, ok := ReleaseFunctions().funcs["toJson"].(func(interface{}) string)
+	toJson, ok := ReleaseFunctions().funcs["toJson"].(func(interface{}) (string, error))
 	if !ok {
 		t.Fatalf("toJson is not the KuboCD function: %T", ReleaseFunctions().funcs["toJson"])
 	}
-	if got := toJson(make(chan int)); !strings.HasPrefix(got, "!!!!!! ERROR:") {
-		t.Fatalf("toJson should report marshal errors, got %q", got)
+	if got, err := toJson(make(chan int)); err == nil || got != "" {
+		t.Fatalf("toJson should return an error on unmarshalable values, got %q and %v", got, err)
 	}
 }
 
@@ -582,7 +640,11 @@ func TestKeysAreSorted(t *testing.T) {
 	model := map[string]interface{}{"labels": map[string]interface{}{"tier": "x", "app": "y", "team": "z"}}
 	for name, c := range cases {
 		t.Run(name, func(t *testing.T) {
-			tt, err := New("", c.text, "", ReleaseFunctions())
+			funcs := PackageFunctions(false)
+			if name == "dict from the model" || name == "no dict" {
+				funcs = ReleaseFunctions()
+			}
+			tt, err := New("", c.text, "", funcs)
 			if err != nil {
 				t.Fatal(err)
 			}

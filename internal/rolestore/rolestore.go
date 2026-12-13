@@ -32,19 +32,21 @@ type RoleStore interface {
 }
 
 type roleStore struct {
-	mutex          sync.Mutex
-	rolesByRelease map[types.NamespacedName][]string
-	configStore    configstore.ConfigStore
-	logger         logr.Logger
+	mutex           sync.Mutex
+	rolesByRelease  map[types.NamespacedName][]string
+	providersByRole map[string]map[string]map[string]struct{}
+	configStore     configstore.ConfigStore
+	logger          logr.Logger
 }
 
 var _ RoleStore = &roleStore{}
 
 func New(configStore configstore.ConfigStore, logger logr.Logger) RoleStore {
 	return &roleStore{
-		configStore:    configStore,
-		logger:         logger,
-		rolesByRelease: make(map[types.NamespacedName][]string),
+		configStore:     configStore,
+		logger:          logger,
+		rolesByRelease:  make(map[types.NamespacedName][]string),
+		providersByRole: make(map[string]map[string]map[string]struct{}),
 	}
 }
 
@@ -53,12 +55,17 @@ func (store *roleStore) isDependencyOK(configuration configstore.Configuration, 
 		store.logger.V(1).Info("dependency OK (cluster role)", "dependency", dependency, "requester", requester.String())
 		return true
 	}
-	for provider, roles := range store.rolesByRelease {
-		if provider.Namespace != requester.Namespace && !configuration.IsTrustedRoleNamespace(provider.Namespace) {
-			continue
-		}
-		if slices.Contains(roles, dependency) {
-			store.logger.V(1).Info("dependency OK", "dependency", dependency, "provider", provider.String(), "requester", requester.String())
+	byNamespace := store.providersByRole[dependency]
+	if len(byNamespace) == 0 {
+		return false
+	}
+	if len(byNamespace[requester.Namespace]) > 0 {
+		store.logger.V(1).Info("dependency OK (same namespace)", "dependency", dependency, "namespace", requester.Namespace, "requester", requester.String())
+		return true
+	}
+	for _, ns := range configuration.GetTrustedRoleNamespaces() {
+		if len(byNamespace[ns]) > 0 {
+			store.logger.V(1).Info("dependency OK (trusted namespace)", "dependency", dependency, "namespace", ns, "requester", requester.String())
 			return true
 		}
 	}
@@ -81,16 +88,55 @@ func (store *roleStore) MissingDependency(requester types.NamespacedName, depend
 	return ""
 }
 
+func (store *roleStore) removeProviderLocked(namespacedName types.NamespacedName) {
+	oldRoles, exists := store.rolesByRelease[namespacedName]
+	if !exists {
+		return
+	}
+	for _, role := range oldRoles {
+		byNS := store.providersByRole[role]
+		if byNS == nil {
+			continue
+		}
+		providers := byNS[namespacedName.Namespace]
+		delete(providers, namespacedName.Name)
+		if len(providers) == 0 {
+			delete(byNS, namespacedName.Namespace)
+		}
+		if len(byNS) == 0 {
+			delete(store.providersByRole, role)
+		}
+	}
+	delete(store.rolesByRelease, namespacedName)
+}
+
 func (store *roleStore) RegisterRelease(namespacedName types.NamespacedName, roles []string) {
 	store.mutex.Lock()
 	defer store.mutex.Unlock()
-	store.rolesByRelease[namespacedName] = slices.Clone(roles)
-	store.logger.V(1).Info("registered release role(s)", "release", namespacedName, "roles", roles)
+	store.removeProviderLocked(namespacedName)
+	cloned := slices.Clone(roles)
+	slices.Sort(cloned)
+	cloned = slices.Compact(cloned)
+	store.rolesByRelease[namespacedName] = cloned
+	for _, role := range cloned {
+		byNS := store.providersByRole[role]
+		if byNS == nil {
+			byNS = make(map[string]map[string]struct{})
+			store.providersByRole[role] = byNS
+		}
+		providers := byNS[namespacedName.Namespace]
+		if providers == nil {
+			providers = make(map[string]struct{})
+			byNS[namespacedName.Namespace] = providers
+		}
+		providers[namespacedName.Name] = struct{}{}
+	}
+	store.logger.V(1).Info("registered release role(s)", "release", namespacedName, "roles", cloned)
 }
 
 func (store *roleStore) UnRegisterRelease(namespacedName types.NamespacedName) {
 	store.mutex.Lock()
 	defer store.mutex.Unlock()
-	delete(store.rolesByRelease, namespacedName)
+	store.removeProviderLocked(namespacedName)
 	store.logger.V(1).Info("un-registered release role(s)", "release", namespacedName)
 }

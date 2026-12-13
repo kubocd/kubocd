@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	stderrors "errors"
 	"fmt"
 	kv1alpha1 "kubocd/api/v1alpha1"
 	"math/big"
@@ -107,21 +108,32 @@ func (r *ContextReconciler) reconcile2(ctx context.Context, req ctrl.Request, lo
 		}
 		kcontext.Status.Parents = strings.Join(parents, ",")
 
-		if cycle := parentCycle(ctx, r, kcontext); cycle != "" {
+		cycle, fetchedParents, walkErr := parentCycle(ctx, r, kcontext)
+		if walkErr != nil {
+			reason := "GetParent"
+			if stderrors.Is(walkErr, errContextParentLimit) {
+				reason = "ParentDepth"
+			}
+			return r.reportError(op, NewReconcileError(walkErr, false, reason))
+		}
+		if cycle != "" {
 			return r.reportError(op, NewReconcileError(fmt.Errorf("parents form a cycle: %s", cycle), true, "ParentCycle"))
 		}
 
 		// ------ And now, build the current context
 		base := make(map[string]interface{})
 		for _, parent := range kcontext.Spec.Parents {
-			parentContext := &kv1alpha1.Context{}
-			err = r.Get(ctx, parent.ToObjectKey(), parentContext)
-			if err != nil {
-				if errors.IsNotFound(err) {
-					// Not retried: the watch of the parents reconciles the child when the parent comes
-					return r.reportError(op, NewReconcileError(fmt.Errorf("parent '%s' not found or not accessible", parent.String()), true, "MissingParent"))
+			parentContext, ok := fetchedParents[parent]
+			if !ok {
+				parentContext = &kv1alpha1.Context{}
+				err = r.Get(ctx, parent.ToObjectKey(), parentContext)
+				if err != nil {
+					if errors.IsNotFound(err) {
+						// Not retried: the watch of the parents reconciles the child when the parent comes
+						return r.reportError(op, NewReconcileError(fmt.Errorf("parent '%s' not found or not accessible", parent.String()), true, "MissingParent"))
+					}
+					return r.reportError(op, NewReconcileError(fmt.Errorf("could not get parent '%s': %s", parent.String(), apiError(err)), false, "GetParent"))
 				}
-				return r.reportError(op, NewReconcileError(fmt.Errorf("could not get parent '%s': %w", parent.String(), err), false, "GetParent"))
 			}
 			if !parentContext.AllowsNamespace(kcontext.Namespace) {
 				return r.reportError(op, NewReconcileError(fmt.Errorf("parent '%s' not found or not accessible", parent.String()), true, "MissingParent"))
@@ -157,52 +169,124 @@ func (r *ContextReconciler) reconcile2(ctx context.Context, req ctrl.Request, lo
 	}
 }
 
-// parentCycle follows the parents of the Context, then theirs, and returns the
-// path that leads back to the Context, such as apps:a -> apps:b -> apps:a, or
-// "" when none does. A parent that cannot be read or is not accessible to its
-// child namespace ends its branch: the loop on the parents of the Context, or
-// the Context whose parent it is, reports it.
-func parentCycle(ctx context.Context, reader client.Reader, kcontext *kv1alpha1.Context) string {
+const (
+	maxContextParentDepth  = 32
+	maxContextVisitedNodes = 256
+)
+
+const (
+	colorUnvisited uint8 = 0
+	colorVisiting  uint8 = 1
+	colorVisited   uint8 = 2
+)
+
+// parentCycle follows the parents of the Context using a bounded 3-color DFS with a single
+// mutable path slice (avoiding O(D^2) copies), returning the cycle path (such as
+// "apps:a -> apps:b -> apps:a"), the fetched parent objects for reuse during merge, and any
+// depth/visited limit error.
+var errContextParentLimit = stderrors.New("context parent graph limit")
+
+func parentCycle(ctx context.Context, reader client.Reader, kcontext *kv1alpha1.Context) (string, map[kv1alpha1.NamespacedName]*kv1alpha1.Context, error) {
 	self := kv1alpha1.NamespacedName{Namespace: kcontext.Namespace, Name: kcontext.Name}
-	explored := make(map[kv1alpha1.NamespacedName]bool)
-	var walk func(path []kv1alpha1.NamespacedName, childNamespace string, parents []kv1alpha1.NamespacedName) []kv1alpha1.NamespacedName
-	walk = func(path []kv1alpha1.NamespacedName, childNamespace string, parents []kv1alpha1.NamespacedName) []kv1alpha1.NamespacedName {
+	colors := map[kv1alpha1.NamespacedName]uint8{self: colorVisiting}
+	fetched := make(map[kv1alpha1.NamespacedName]*kv1alpha1.Context)
+	path := []kv1alpha1.NamespacedName{self}
+	visitedCount := 1
+
+	var cycle []kv1alpha1.NamespacedName
+	var walkErr error
+	maxBelow := make(map[kv1alpha1.NamespacedName]int)
+
+	var walk func(depth int, childNamespace string, parents []kv1alpha1.NamespacedName) (bool, int)
+	walk = func(depth int, childNamespace string, parents []kv1alpha1.NamespacedName) (bool, int) {
+		if len(parents) == 0 {
+			return false, 0
+		}
+		if depth > maxContextParentDepth {
+			walkErr = fmt.Errorf("parent chain exceeds maximum depth of %d: %w", maxContextParentDepth, errContextParentLimit)
+			return true, 0
+		}
+		bestHeight := 0
 		for _, parent := range parents {
 			if parent == self {
 				if kcontext.AllowsNamespace(childNamespace) {
-					return append(slices.Clip(path), parent)
+					cycle = append(slices.Clone(path), parent)
+					return true, 0
 				}
 				continue
 			}
-			if explored[parent] {
+			switch colors[parent] {
+			case colorVisited:
+				if cachedCtx := fetched[parent]; cachedCtx != nil && !cachedCtx.AllowsNamespace(childNamespace) {
+					continue
+				}
+				subHeight := maxBelow[parent]
+				if depth+subHeight > maxContextParentDepth {
+					walkErr = fmt.Errorf("parent chain exceeds maximum depth of %d: %w", maxContextParentDepth, errContextParentLimit)
+					return true, 0
+				}
+				if branchHeight := 1 + subHeight; branchHeight > bestHeight {
+					bestHeight = branchHeight
+				}
+				continue
+			case colorVisiting:
+				// Cycle among ancestors (not involving self): stop this branch, ancestor reconciles its own cycle
 				continue
 			}
-			parentContext := &kv1alpha1.Context{}
-			if err := reader.Get(ctx, parent.ToObjectKey(), parentContext); err != nil {
-				continue
+			parentContext, cached := fetched[parent]
+			if !cached {
+				visitedCount++
+				if visitedCount > maxContextVisitedNodes {
+					walkErr = fmt.Errorf("parent graph exceeds maximum of %d visited contexts: %w", maxContextVisitedNodes, errContextParentLimit)
+					return true, 0
+				}
+				parentContext = &kv1alpha1.Context{}
+				if err := reader.Get(ctx, parent.ToObjectKey(), parentContext); err != nil {
+					if errors.IsNotFound(err) {
+						continue
+					}
+					walkErr = fmt.Errorf("could not get parent '%s': %s", parent.String(), apiError(err))
+					return true, 0
+				}
+				fetched[parent] = parentContext
 			}
 			if !parentContext.AllowsNamespace(childNamespace) {
 				continue
 			}
-			explored[parent] = true
+			colors[parent] = colorVisiting
+			path = append(path, parent)
 			grandParents := slices.Clone(parentContext.Spec.Parents)
 			for i := range grandParents {
 				if grandParents[i].Namespace == "" {
 					grandParents[i].Namespace = parentContext.Namespace
 				}
 			}
-			if cycle := walk(append(slices.Clip(path), parent), parentContext.Namespace, grandParents); cycle != nil {
-				return cycle
+			stopped, subHeight := walk(depth+1, parentContext.Namespace, grandParents)
+			path = path[:len(path)-1]
+			colors[parent] = colorVisited
+			maxBelow[parent] = subHeight
+			if stopped {
+				return true, 0
+			}
+			if branchHeight := 1 + subHeight; branchHeight > bestHeight {
+				bestHeight = branchHeight
 			}
 		}
-		return nil
+		return false, bestHeight
 	}
-	cycle := walk([]kv1alpha1.NamespacedName{self}, kcontext.Namespace, kcontext.Spec.Parents)
+
+	_, _ = walk(1, kcontext.Namespace, kcontext.Spec.Parents)
+	if walkErr != nil {
+		return "", fetched, walkErr
+	}
+	if len(cycle) == 0 {
+		return "", fetched, nil
+	}
 	names := make([]string, len(cycle))
 	for i := range cycle {
 		names[i] = cycle[i].String()
 	}
-	return strings.Join(names, " -> ")
+	return strings.Join(names, " -> "), fetched, nil
 }
 
 func groomContext(kcontext *kv1alpha1.Context, logger logr.Logger) ReconcileError {
@@ -241,7 +325,7 @@ func (r *ContextReconciler) reportError(op *contextOperation, rErr ReconcileErro
 		return ctrl.Result{}, rErr // Will retry
 	}
 	if rErr.GetEventReason() != "" && rErr.GetBaseError() != nil {
-		r.Event(op.kcontext, "Warning", rErr.GetEventReason(), rErr.Error())
+		r.Event(op.kcontext, "Warning", rErr.GetEventReason(), truncateStatusMessage(rErr.Error()))
 	}
 	if rErr.IsFatal() {
 		op.logger.Error(rErr, "Wait for this to be fixed")

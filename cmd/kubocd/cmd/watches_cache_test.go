@@ -50,7 +50,7 @@ func startReleaseCache(t *testing.T) *releaseCache {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := indexReleases(informers); err != nil {
+	if err := indexReleases(informers, false); err != nil {
 		t.Fatal(err)
 	}
 	ctx, cancel := context.WithCancel(context.Background())

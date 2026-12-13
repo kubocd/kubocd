@@ -37,6 +37,9 @@ import (
 // grant revocations and drift corrections take effect even when the Release is suspended or failing.
 // Invalid allowlist entries fail closed by revoking grants to nil on the owned Connection.
 func (r *ReleaseReconciler) syncOwnedOutputConnectionGrants(op *releaseOperation) ReconcileError {
+	if !r.ConnectionsGate {
+		return nil
+	}
 	connections := &kv1alpha1.ConnectionList{}
 	if err := r.List(op.ctx, connections, client.InNamespace(op.release.Namespace)); err != nil {
 		if apierrors.IsNotFound(err) || absentKind(err) {

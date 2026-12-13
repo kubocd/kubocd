@@ -46,7 +46,7 @@ func ensureLocation(loc string) error {
 	info, err := os.Stat(loc)
 	if err != nil {
 		if os.IsNotExist(err) {
-			return os.MkdirAll(loc, os.ModePerm)
+			return os.MkdirAll(loc, 0o700)
 		}
 		return err
 	}
@@ -92,7 +92,7 @@ func SafeRemove(loc string) error {
 
 func setTransientFlag(loc string) error {
 	flag := filepath.Join(loc, transientFlag)
-	f, err := os.Create(flag)
+	f, err := os.OpenFile(flag, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
 	if err != nil {
 		return err
 	}
@@ -156,7 +156,7 @@ func SafeEnsureEmptyAt(parent RootedDir, name string) error {
 	if err != nil {
 		return err
 	}
-	if err := child.MkdirAll(".", os.ModePerm); err != nil {
+	if err := child.MkdirAll(".", 0o700); err != nil {
 		return err
 	}
 	f, err := child.Create(transientFlag)

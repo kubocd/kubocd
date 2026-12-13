@@ -12,7 +12,7 @@ on:
   # whose CI passed.
   workflow_dispatch:
 
-# Required repo configuration (Settings > Secrets and variables > Actions):
+# Required protected environment configuration (Settings > Environments > release, restricted to branch main):
 #   - Variable REGISTRY            e.g. quay.io/kubocd   (becomes $(REGISTRY))
 #   - Secrets  REGISTRY_USERNAME, REGISTRY_PASSWORD      (push to that registry)
 #   - Optional Variable DOCKERHUB_USERNAME + Secret DOCKERHUB_TOKEN (base-image pulls)
@@ -30,6 +30,7 @@ concurrency:
 
 jobs:
   build-artifact:
+    environment: release
     # A branch named main in a fork also matches the branch filter of
     # workflow_run, hence the checks of the event and of the repository.
     if: >-
@@ -77,6 +78,8 @@ jobs:
       # setup-buildx-action step is needed here.
       - name: Set up QEMU
         uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+        with:
+          image: tonistiigi/binfmt:latest@sha256:400a4873b838d1b89194d982c45e5fb3cda4593fbfd7e08a02e76b03b21166f0
 
       - name: Install goreleaser
         uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7.3.0

@@ -38,6 +38,8 @@ import (
 	"k8s.io/client-go/tools/record"
 	"k8s.io/client-go/util/retry"
 	ctrl "sigs.k8s.io/controller-runtime"
+	ctrlcache "sigs.k8s.io/controller-runtime/pkg/cache"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	crconfig "sigs.k8s.io/controller-runtime/pkg/config"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
@@ -144,11 +146,20 @@ func TestAReleaseIsReconciledAgainOnceAChangeOfTheConfigsIsPublished(t *testing.
 	skipNameValidation := true
 	mgr, err := ctrl.NewManager(server.cfg, ctrl.Options{Scheme: server.scheme, HealthProbeBindAddress: "0",
 		Metrics:    metricsserver.Options{BindAddress: "0"},
-		Controller: crconfig.Controller{SkipNameValidation: &skipNameValidation}})
+		Controller: crconfig.Controller{SkipNameValidation: &skipNameValidation},
+		Cache: ctrlcache.Options{
+			ByObject: map[client.Object]ctrlcache.ByObject{
+				&kubocdv1alpha1.Config{}: {
+					Namespaces: map[string]ctrlcache.Config{
+						"kubocd": {},
+					},
+				},
+			},
+		}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := indexReleases(mgr.GetFieldIndexer()); err != nil {
+	if err := indexReleases(mgr.GetFieldIndexer(), false); err != nil {
 		t.Fatal(err)
 	}
 	published := make(chan event.GenericEvent, 1)
@@ -159,7 +170,7 @@ func TestAReleaseIsReconciledAgainOnceAChangeOfTheConfigsIsPublished(t *testing.
 		t.Fatal(err)
 	}
 	recorder := &versionRecorder{store: store}
-	if err := releaseController(mgr, recorder, store, published, logr.Discard()); err != nil {
+	if err := releaseController(mgr, recorder, store, published, "kubocd", false, logr.Discard()); err != nil {
 		t.Fatal(err)
 	}
 	managerCtx, cancel := context.WithCancel(ctx)
@@ -176,15 +187,30 @@ func TestAReleaseIsReconciledAgainOnceAChangeOfTheConfigsIsPublished(t *testing.
 		cancel()
 		<-stopped
 	})
-	// The Config controller publishes the Config of the start once more
+	// Initial Release reconcile runs with store.Version() == 1 (unchanged Config does not bump version).
 	eventually(t, "the start of both controllers", 30*time.Second, func() bool {
-		return store.Version() == 2 && len(recorder.seen()) > 0
+		return store.Version() == 1 && len(recorder.seen()) > 0
 	})
 	eventually(t, "a second without reconciliation", 30*time.Second, func() bool {
 		settled := len(recorder.seen())
 		time.Sleep(time.Second)
 		return len(recorder.seen()) == settled
 	})
+
+	// Foreign-namespace Config change must trigger ZERO ConfigStore bumps and ZERO Release reconciles (K7).
+	beforeForeign := len(recorder.seen())
+	foreignCfg := &kubocdv1alpha1.Config{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "team", Name: "tenant-evil"},
+		Spec:       kubocdv1alpha1.ConfigSpec{SpecPatch: &apiextensionsv1.JSON{Raw: []byte(`{"timeout":"9m"}`)}},
+	}
+	if err := server.client.Create(ctx, foreignCfg); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(500 * time.Millisecond)
+	if store.Version() != 1 || len(recorder.seen()) != beforeForeign {
+		t.Fatalf("foreign Config caused version=%d reconciles=%d (want version=1, reconciles=%d)",
+			store.Version(), len(recorder.seen()), beforeForeign)
+	}
 
 	store.hold()
 	before := len(recorder.seen())
@@ -198,15 +224,14 @@ func TestAReleaseIsReconciledAgainOnceAChangeOfTheConfigsIsPublished(t *testing.
 	if err != nil {
 		t.Fatal(err)
 	}
-	eventually(t, "the reconciliation that the event of the Config gives", 10*time.Second, func() bool {
-		return len(recorder.seen()) > before
-	})
-	if got := recorder.seen()[before:]; slices.ContainsFunc(got, func(v uint64) bool { return v != 2 }) {
-		t.Fatalf("got the versions %v while the publication is held, want 2 only", got)
+	// While Config publication is held, no redundant raw Config watch should wake the Release early.
+	time.Sleep(300 * time.Millisecond)
+	if len(recorder.seen()) != before {
+		t.Fatalf("Release woke prematurely before Config publication: got %v", recorder.seen()[before:])
 	}
 	store.release()
 	eventually(t, "a reconciliation of the Release with the published configuration", 10*time.Second, func() bool {
-		return slices.Contains(recorder.seen(), 3)
+		return slices.Contains(recorder.seen(), 2)
 	})
 	t.Logf("versions of the configuration at each reconciliation of the Release: %v", recorder.seen())
 }

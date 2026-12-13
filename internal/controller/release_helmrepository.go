@@ -47,7 +47,7 @@ func (r *ReleaseReconciler) handleHelmRepository(op *releaseOperation, revision 
 	err := r.Get(op.ctx, types.NamespacedName{Name: op.helmRepositoryName, Namespace: op.release.Namespace}, helmRepository)
 	if err != nil {
 		if !apierrors.IsNotFound(err) {
-			return nil, "", NewReconcileError(fmt.Errorf("on '%s': %w", op.helmRepositoryName, err), false, "HelmRepositoryAccess")
+			return nil, "", NewReconcileError(fmt.Errorf("could not get HelmRepository '%s': %s", op.helmRepositoryName, apiError(err)), false, "HelmRepositoryAccess")
 		}
 		// Must create it
 		op.logger.V(0).Info("Will create associated HelmRepository", "name", op.helmRepositoryName, "namespace", op.release.Namespace)
@@ -76,7 +76,7 @@ func (r *ReleaseReconciler) handleHelmRepository(op *releaseOperation, revision 
 			return nil, waitHelmRepository, nil
 		}
 		if err != nil {
-			return nil, "", NewReconcileError(err, false, "HelmRepositoryDeleteFailed")
+			return nil, "", NewReconcileError(fmt.Errorf("error while deleting HelmRepository '%s': %s", op.helmRepositoryName, apiError(err)), false, "HelmRepositoryDeleteFailed")
 		}
 		r.Event(op.release, "Normal", "HelmRepositoryDeleted", fmt.Sprintf("Delete HelmRepository %q for content change", op.helmRepositoryName))
 		//
@@ -137,7 +137,7 @@ func (r *ReleaseReconciler) createHelmRepository(op *releaseOperation, revision 
 		return fmt.Errorf("unable to set owner reference on HelmRepository '%s': %w", op.helmRepositoryName, err)
 	}
 	if err = r.Create(op.ctx, helmRepository); err != nil {
-		return fmt.Errorf("error while creating associated HelmRepository '%s': %w", op.ociRepositoryName, err)
+		return fmt.Errorf("error while creating associated HelmRepository '%s': %s", op.helmRepositoryName, apiError(err))
 	}
 	return nil
 }
@@ -148,7 +148,7 @@ func (r *ReleaseReconciler) patchHelmRepository(op *releaseOperation, helmReposi
 	PopulateHelmRepository(helmRepository, op.release, repoUrl)
 	err := r.Patch(op.ctx, helmRepository, patch)
 	if err != nil {
-		return false, fmt.Errorf("error while patching HelmRepository '%s': %w", helmRepository.Name, err)
+		return false, fmt.Errorf("error while patching HelmRepository '%s': %s", helmRepository.Name, apiError(err))
 	}
 	return originalGeneration != helmRepository.Generation, nil
 }

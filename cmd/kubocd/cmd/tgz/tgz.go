@@ -19,14 +19,12 @@ package tgz
 import (
 	"archive/tar"
 	"bytes"
+	"context"
 	"fmt"
 	"io"
 	"kubocd/internal/archiveio"
 	"kubocd/internal/misc"
 	"os"
-	"path"
-	"path/filepath"
-	"strings"
 )
 
 func UnmarshalDataFromTgz(tgzPath string, fileName string, data interface{},
@@ -65,60 +63,19 @@ func ExtractAllAt(source misc.RootedDir, name string, target misc.RootedDir, lim
 }
 
 func ExtractAllFromReader(input io.Reader, target misc.RootedDir, limits ...*archiveio.Limits) error {
-	tarReader, err := archiveio.New(input, limits...)
-	if err != nil {
+	if err := target.MkdirAll(".", 0o700); err != nil {
 		return err
 	}
-	defer func() { _ = tarReader.Close() }()
-	if err := target.MkdirAll(".", 0755); err != nil {
-		return err
-	}
-
-	// Iterate through the archive and create files
-	for {
-		header, err := tarReader.Next()
-		if err == io.EOF {
-			break // End of archive
-		}
+	root := target.Root
+	if target.Rel != "." {
+		subRoot, err := target.Root.OpenRoot(target.Rel)
 		if err != nil {
 			return err
 		}
-		if !isLocalEntryName(header.Name) {
-			return fmt.Errorf("archive entry %q is not a relative path inside the target folder", header.Name)
-		}
-		// Link entries are skipped, as only regular files are written.
-		if header.Typeflag == tar.TypeReg {
-			if err := extractFile(target, filepath.FromSlash(header.Name), tarReader); err != nil {
-				return err
-			}
-		}
+		defer func() { _ = subRoot.Close() }()
+		root = subRoot
 	}
-	return nil
-}
-
-// extractFile writes content to the file called name under root, after creating its parent folders.
-func extractFile(root misc.RootedDir, name string, content io.Reader) error {
-	if err := root.MkdirAll(filepath.Dir(name), 0755); err != nil {
-		return err
-	}
-	out, err := root.Create(name)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = out.Close() }()
-	if _, err = io.Copy(out, content); err != nil {
-		return err
-	}
-	if err = out.Sync(); err != nil {
-		return err
-	}
-	return out.Close()
-}
-
-// isLocalEntryName reports whether an archive entry name is a relative path inside the extraction folder. A
-// backslash is refused on every OS, as Windows reads it as a separator.
-func isLocalEntryName(name string) bool {
-	return filepath.IsLocal(name) && !strings.Contains(name, `\`)
+	return archiveio.ExtractToRoot(context.Background(), input, root, limits...)
 }
 
 func ExtractFromTgz(tgzPath string, fileName string, writer io.Writer, limits ...*archiveio.Limits) error {
@@ -127,37 +84,34 @@ func ExtractFromTgz(tgzPath string, fileName string, writer io.Writer, limits ..
 	if err != nil {
 		return err
 	}
-	defer tgzFile.Close()
+	defer func() { _ = tgzFile.Close() }()
 
 	return ExtractFromReader(tgzFile, fileName, writer, limits...)
 }
 
 func ExtractFromReader(input io.Reader, fileName string, writer io.Writer, limits ...*archiveio.Limits) error {
-	reader, err := archiveio.New(input, limits...)
+	return archiveio.ExtractExactFile(context.Background(), input, fileName, writer, limits...)
+}
+
+// ExtractChartMetadataAt validates the chart archive name under source and returns
+// its top-level "<chartDir>/Chart.yaml".
+func ExtractChartMetadataAt(source misc.RootedDir, name string, limits ...*archiveio.Limits) ([]byte, error) {
+	f, err := source.OpenRegular(name)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	defer func() { _ = reader.Close() }()
-	found := false
-	for {
-		header, err := reader.Next()
-		if err == io.EOF {
-			break
-		}
-		if err != nil {
-			return err
-		}
-		if !found && header.Typeflag == tar.TypeReg && path.Base(header.Name) == fileName {
-			if err := reader.CopyMetadata(writer); err != nil {
-				return err
-			}
-			found = true
-		}
+	defer func() { _ = f.Close() }()
+	return archiveio.ExtractChartMetadata(context.Background(), f, limits...)
+}
+
+// ExtractChartMetadataFromTgz validates the chart archive at tgzPath and returns its top-level "<chartDir>/Chart.yaml".
+func ExtractChartMetadataFromTgz(tgzPath string, limits ...*archiveio.Limits) ([]byte, error) {
+	f, err := os.Open(tgzPath)
+	if err != nil {
+		return nil, err
 	}
-	if found {
-		return nil
-	}
-	return fmt.Errorf("file '%s' not found in archive", fileName)
+	defer func() { _ = f.Close() }()
+	return archiveio.ExtractChartMetadata(context.Background(), f, limits...)
 }
 
 func ExtractDataFromTgz(tgzPath string, fileName string, limits ...*archiveio.Limits) ([]byte, error) {

@@ -50,6 +50,10 @@ config:
     # Namespaces whose Releases may satisfy role dependencies in other namespaces (empty by default, platform-admin only).
     trustedRoleNamespaces: []
   #    - kubocd-infra
+    # Package sources accepted when controller.security.restrictPackageSources is true: an exact OCI repository or a
+    # prefix ending in '/', without scheme. With the restriction on, an empty list denies every package source.
+    allowedPackageSources: []
+  #    - quay.io/kubocd/packages/
     defaultContexts: []
   #    - name: cluster
   #      namespace: contexts
@@ -98,7 +102,9 @@ networkPolicies:
   fluxNamespace: flux-system
 
 controller:
-  replicaCount: 2
+  # Single-replica default while the internal HTTP chart server is active (0 is allowed to scale down).
+  # Values > 1 fail chart rendering until OCI chart artifacts replace the internal HTTP chart server.
+  replicaCount: 1
 
   # Allow to change some logger configuration
   logger:
@@ -181,9 +187,25 @@ controller:
       cpu: 100m
       memory: 512Mi
 
+  # EmptyDir sizing for controller working data (/works holds staging, metadata, and locally published charts).
+  # The chart automatically sets --maxServerPublishedBytes to works minus 80 MiB (leaving 40 MiB for transient
+  # staging and 40 MiB of filesystem/headroom slack, and failing chart rendering if works <= 80Mi). For the 200Mi
+  # default, maxServerPublishedBytes derives to 125829120 (120 MiB), covering all concurrent /works/server/hr and
+  # /works/server/meta bytes plus incoming publication (recoverable ChartStorageLimit otherwise).
   volumeSize:
-    works: 100Mi
+    works: 200Mi
     tmp: 100Mi
+
+  # -- Optional override, in bytes, of the cumulative published chart and metadata cap (positive integer, passed
+  # as --maxServerPublishedBytes). Empty derives works minus 80 MiB automatically (125829120 for works: 200Mi).
+  # Values exceeding works minus 80 MiB fail chart rendering.
+  maxServerPublishedBytes: ""
+
+  security:
+    # Restrict Release package sources to Config.spec.allowedPackageSources (--restrictPackageSources). Each entry is
+    # an exact OCI repository or a prefix ending in '/', without scheme. When true and the list is empty, every
+    # package source is denied. Keep false for single-team installs. Set true on shared multi-tenant clusters.
+    restrictPackageSources: false
 
   # Security Context for container
   containerSecurityContext:
@@ -226,8 +248,10 @@ controller:
   # -- Will default to {{ include "kubocd.controller.baseName" . }}
   serviceAccountName:
   # -- Will default to {{ include "kubocd.controller.baseName" . }}
-  # Also names the Lease Role/RoleBinding: <clusterRoleName>-leader-election, in the installation namespace.
-  # The ClusterRole has no Lease access; the Role grants get/create/update only.
+  # Also names two installation-namespace Roles/RoleBindings:
+  # - <clusterRoleName>-leader-election: coordination.k8s.io/leases (get, create, update)
+  # - <clusterRoleName>-config: kubocd.kubotal.io/configs (get, list, watch)
+  # The ClusterRole has no Lease or Config access.
   clusterRoleName:
 
   enabled: true   # Set to false for controller running outside kubernetes, for dev
@@ -242,9 +266,9 @@ controller:
   # behavior may change, or be removed, in any future release without prior notice and without a migration path. Do not
   # use for production and be ready to modify any application using one of these features.
   #
-  # NB: The CRDs of a gated feature are always installed, as helm does not allow conditional CRDs. So a gate only
-  # controls the controller: with 'connections: false', Connection resources can be created, but are never
-  # reconciled, and so never used by a Release.
+  # NB: The CRDs of a gated feature are always installed, as helm does not allow conditional CRDs. With
+  # 'connections: false', controller RBAC omits connections, claims, contracts, and clustercontracts, and
+  # the controller does not index, watch, or reconcile them.
   featureGates:
     # Activate the Contract/Connection subsystem, allowing a Release to publish and consume services.
     connections: false

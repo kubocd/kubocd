@@ -39,13 +39,13 @@ type PackageRedirectSpec struct {
 	// +kubebuilder:validation:Type=string
 	// +kubebuilder:validation:Pattern="^([0-9]+(\\.[0-9]+)?(ms|s|m|h))+$"
 	// +optional
-	Interval metav1.Duration `json:"interval"`
+	Interval Duration `json:"interval"`
 
 	// The timeout for remote OCI Repository operations like pulling
 	// +kubebuilder:validation:Type=string
 	// +kubebuilder:validation:Pattern="^([0-9]+(\\.[0-9]+)?(ms|s|m))+$"
 	// +optional
-	Timeout *metav1.Duration `json:"timeout,omitempty"`
+	Timeout *Duration `json:"timeout,omitempty"`
 }
 
 type ImageRedirectSpec struct {
@@ -84,6 +84,7 @@ type ConfigSpec struct {
 	// This will also allow to add authentication and proxy information.
 	// When merging Configs, values are simply appended. (Configs are sorted by name)
 	// +kubebuilder:validation:Optional
+	// +kubebuilder:validation:XValidation:rule="(oldSelf.hasValue() && self == oldSelf.value()) || self.all(r, (!has(r.interval) || r.interval == '' || duration(r.interval) >= duration('0s')) && (!has(r.timeout) || duration(r.timeout) >= duration('0s')))",message="packageRedirects interval and timeout must be valid non-negative Go durations",optionalOldSelf=true
 	// Default: []
 	PackageRedirects []*PackageRedirectSpec `json:"packageRedirects,omitempty"`
 
@@ -108,6 +109,17 @@ type ConfigSpec struct {
 	// +kubebuilder:validation:Optional
 	TrustedRoleNamespaces AllowedNamespaces `json:"trustedRoleNamespaces,omitempty"`
 
+	// Allowed OCI package repository sources enforced when the controller runs with --restrictPackageSources=true.
+	// Each entry must be an ASCII host[:port][/path] repository path or prefix without scheme, whitespace, '@', '\', '?', '#', '//', '..', or ':' in the path.
+	// Entries ending with '/' act as repository prefixes, while all other entries require an exact match.
+	// When merging Configs, entries are appended in Config name order.
+	// +kubebuilder:validation:Optional
+	// +kubebuilder:validation:MaxItems=256
+	// +kubebuilder:validation:items:MinLength=1
+	// +kubebuilder:validation:items:MaxLength=512
+	// +kubebuilder:validation:XValidation:rule="self.all(s, !s.contains('://') && !s.contains('..') && !s.contains('//') && s.matches('^[]!\"$-.0->A-[^-~]+(/[]!\"$-9;->A-[^-~]*)?$'))",message="allowedPackageSources entries must be ASCII host[:port][/path] repository paths without scheme, whitespace, '@', '\\', '?', '#', '//', '..', or ':' in the path"
+	AllowedPackageSources []string `json:"allowedPackageSources,omitempty"`
+
 	// Define context which will be added to all release, except the one with 'skipDefaultContext' flag
 	// +kubebuilder:validation:Optional
 	// Default: []
@@ -124,21 +136,27 @@ type ConfigSpec struct {
 	DefaultOnFailureStrategy string `json:"defaultOnFailureStrategy,omitempty"`
 
 	// Value to set to helmRelease.spec.timeout
-	// Default: 2mn
+	// Default: 2m
+	// +kubebuilder:validation:Type=string
+	// +kubebuilder:validation:XValidation:rule="(oldSelf.hasValue() && self == oldSelf.value()) || (self.matches(r'^([0-9]+(\\.[0-9]+)?(ms|s|m|h))+$') && duration(self) >= duration('0s'))",message="must be a valid non-negative Go duration",optionalOldSelf=true
 	// +kubebuilder:validation:Optional
-	DefaultHelmTimeout *metav1.Duration `json:"defaultHelmTimeout,omitempty"`
+	DefaultHelmTimeout *Duration `json:"defaultHelmTimeout,omitempty"`
 
 	// Value to set to helmRelease.spec.interval (interval at which to reconcile the Helm release)
 	// Default: 30m
+	// +kubebuilder:validation:Type=string
+	// +kubebuilder:validation:XValidation:rule="(oldSelf.hasValue() && self == oldSelf.value()) || (self.matches(r'^([0-9]+(\\.[0-9]+)?(ms|s|m|h))+$') && duration(self) >= duration('0s'))",message="must be a valid non-negative Go duration",optionalOldSelf=true
 	// +kubebuilder:validation:Optional
-	DefaultHelmInterval *metav1.Duration `json:"defaultHelmInterval,omitempty"`
+	DefaultHelmInterval *Duration `json:"defaultHelmInterval,omitempty"`
 
 	// Interval applied to the OciRepository of a Release, to check against new package version, when its
 	// spec.package.interval is 0s. The API server sets 5m when a Release does not set it, while kubocd render, which
 	// reads the Release from a file, applies this one.
 	// Default: 30m
+	// +kubebuilder:validation:Type=string
+	// +kubebuilder:validation:XValidation:rule="(oldSelf.hasValue() && self == oldSelf.value()) || (self.matches(r'^([0-9]+(\\.[0-9]+)?(ms|s|m|h))+$') && duration(self) >= duration('0s'))",message="must be a valid non-negative Go duration",optionalOldSelf=true
 	// +kubebuilder:validation:Optional
-	DefaultPackageInterval *metav1.Duration `json:"defaultPackageInterval,omitempty"`
+	DefaultPackageInterval *Duration `json:"defaultPackageInterval,omitempty"`
 
 	// Allow to patch the HelmRelease.spec for all modules
 	// +kubebuilder:validation:Optional

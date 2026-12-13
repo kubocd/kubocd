@@ -17,29 +17,79 @@ limitations under the License.
 package cmd
 
 import (
+	"context"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"kubocd/internal/global"
 	"kubocd/internal/misc"
 	webhookkubocdv1alpha1 "kubocd/internal/webhook/v1alpha1"
+	"net"
+	"net/http"
 	"os"
 	"path/filepath"
+	"sync/atomic"
+	"time"
 
 	"github.com/go-logr/logr"
 	"github.com/spf13/cobra"
+	"golang.org/x/sync/errgroup"
+	"k8s.io/client-go/rest"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/certwatcher"
-	"sigs.k8s.io/controller-runtime/pkg/healthz"
 	"sigs.k8s.io/controller-runtime/pkg/metrics/filters"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
-	"sigs.k8s.io/controller-runtime/pkg/webhook"
+	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
+)
+
+const (
+	http11NextProto               = "http/1.1"
+	defaultWebhookBindAddr        = ":9443"
+	defaultWebhookMaxBodyBytes    = 4 << 20 // 4 MiB
+	defaultWebhookReadHeaderTO    = 5 * time.Second
+	defaultWebhookReadTimeout     = 15 * time.Second
+	defaultWebhookWriteTimeout    = 15 * time.Second
+	defaultWebhookIdleTimeout     = 60 * time.Second
+	defaultWebhookMaxHeaderBytes  = 1 << 20
+	releaseWebhookValidatePath    = "/validate-kubocd-kubotal-io-v1alpha1-release"
+	contextWebhookValidatePath    = "/validate-kubocd-kubotal-io-v1alpha1-context"
+	defaultWebhookCertDirFallback = "/tmp/k8s-webhook-server/serving-certs"
 )
 
 var webhookRootLog logr.Logger
 
+type webhookServerConfig struct {
+	webhookAddr string
+	probeAddr   string
+	enableHTTP2 bool
+
+	metricsAddr     string
+	secureMetrics   bool
+	metricsCertPath string
+	metricsCertName string
+	metricsCertKey  string
+
+	webhookCertPath string
+	webhookCertName string
+	webhookCertKey  string
+
+	maxBodyBytes      int64
+	readHeaderTimeout time.Duration
+	readTimeout       time.Duration
+	writeTimeout      time.Duration
+	idleTimeout       time.Duration
+
+	// Optional listeners for deterministic testing (bound externally when non-nil).
+	webhookListener net.Listener
+	probeListener   net.Listener
+	// Optional ready notification callback for testing.
+	onReady func(webhookAddr, probeAddr string)
+}
+
 var webhookParams struct {
 	logConfig misc.LogConfig
 
+	webhookAddr string
 	probeAddr   string
 	enableHTTP2 bool
 
@@ -58,6 +108,12 @@ func init() {
 	webhookCmd.PersistentFlags().StringVar(&webhookParams.logConfig.Level, "logLevel", "INFO", "Log level")
 	webhookCmd.PersistentFlags().StringVar(&webhookParams.logConfig.Mode, "logMode", "dev", "Log mode: 'dev' or 'json'")
 
+	webhookCmd.PersistentFlags().StringVar(
+		&webhookParams.webhookAddr,
+		"webhookBindAddress",
+		defaultWebhookBindAddr,
+		"The address the webhook TLS endpoint binds to.",
+	)
 	webhookCmd.PersistentFlags().StringVar(&webhookParams.probeAddr, "healthProbeBindAddress", ":8081", "The address the probe endpoint binds to.")
 	webhookCmd.PersistentFlags().BoolVar(&webhookParams.enableHTTP2, "enableHttp2", false, "If set, HTTP/2 will be enabled for the metrics and webhook servers")
 
@@ -86,150 +142,298 @@ var webhookCmd = &cobra.Command{
 		}
 	},
 	Run: func(cmd *cobra.Command, args []string) {
-		var tlsOpts []func(*tls.Config)
-
 		ctrl.SetLogger(webhookRootLog)
 		setupLog := ctrl.Log.WithName("setup")
 
 		webhookRootLog.Info("kubocd webhook server start", "version", global.Version, "build", global.BuildTs, "logLevel", webhookParams.logConfig.Level)
 
-		// if the enable-http2 flag is false (the default), http/2 should be disabled
-		// due to its vulnerabilities. More specifically, disabling http/2 will
-		// prevent from being vulnerable to the HTTP/2 Stream Cancellation and
-		// Rapid Reset CVEs. For more information see:
-		// - https://github.com/advisories/GHSA-qppj-fm5r-hxr3
-		// - https://github.com/advisories/GHSA-4374-p667-p6c8
-		disableHTTP2 := func(c *tls.Config) {
-			setupLog.Info("disabling http/2")
-			c.NextProtos = []string{"http/1.1"}
+		cfg := webhookServerConfig{
+			webhookAddr:       webhookParams.webhookAddr,
+			probeAddr:         webhookParams.probeAddr,
+			enableHTTP2:       webhookParams.enableHTTP2,
+			metricsAddr:       webhookParams.metricsAddr,
+			secureMetrics:     webhookParams.secureMetrics,
+			metricsCertPath:   webhookParams.metricsCertPath,
+			metricsCertName:   webhookParams.metricsCertName,
+			metricsCertKey:    webhookParams.metricsCertKey,
+			webhookCertPath:   webhookParams.webhookCertPath,
+			webhookCertName:   webhookParams.webhookCertName,
+			webhookCertKey:    webhookParams.webhookCertKey,
+			maxBodyBytes:      defaultWebhookMaxBodyBytes,
+			readHeaderTimeout: defaultWebhookReadHeaderTO,
+			readTimeout:       defaultWebhookReadTimeout,
+			writeTimeout:      defaultWebhookWriteTimeout,
+			idleTimeout:       defaultWebhookIdleTimeout,
 		}
-
-		if !webhookParams.enableHTTP2 {
-			tlsOpts = append(tlsOpts, disableHTTP2)
-		}
-
-		// Create watchers for webhooks certificate
-		var webhookCertWatcher *certwatcher.CertWatcher
-
-		// Initial webhook TLS options
-		webhookTLSOpts := tlsOpts
-
-		if len(webhookParams.webhookCertPath) > 0 {
-			setupLog.Info("Initializing webhook certificate watcher using provided certificates",
-				"webhook-cert-path", webhookParams.webhookCertPath, "webhook-cert-name", webhookParams.webhookCertName, "webhook-cert-key", webhookParams.webhookCertKey)
-
-			var err error
-			webhookCertWatcher, err = certwatcher.New(
-				filepath.Join(webhookParams.webhookCertPath, webhookParams.webhookCertName),
-				filepath.Join(webhookParams.webhookCertPath, webhookParams.webhookCertKey),
-			)
-			if err != nil {
-				setupLog.Error(err, "Failed to initialize webhook certificate watcher")
-				os.Exit(1)
-			}
-
-			webhookTLSOpts = append(webhookTLSOpts, func(config *tls.Config) {
-				config.GetCertificate = webhookCertWatcher.GetCertificate
-			})
-		}
-
-		webhookServer := webhook.NewServer(webhook.Options{
-			TLSOpts: webhookTLSOpts,
-		})
-
-		// Create watchers for metrics certificates
-		var metricsCertWatcher *certwatcher.CertWatcher
-
-		// The Metrics options configure the server. More info:
-		// - https://pkg.go.dev/sigs.k8s.io/controller-runtime@v0.20.0/pkg/metrics/server
-		// - https://book.kubebuilder.io/reference/metrics.html
-		metricsServerOptions := metricsserver.Options{
-			BindAddress:   webhookParams.metricsAddr,
-			SecureServing: webhookParams.secureMetrics,
-			TLSOpts:       tlsOpts,
-		}
-
-		if webhookParams.secureMetrics {
-			// FilterProvider is used to protect the metrics endpoint with authn/authz.
-			// These configurations ensure that only authorized users and service accounts
-			// can access the metrics endpoint. More info:
-			// https://pkg.go.dev/sigs.k8s.io/controller-runtime@v0.20.0/pkg/metrics/filters#WithAuthenticationAndAuthorization
-			metricsServerOptions.FilterProvider = filters.WithAuthenticationAndAuthorization
-		}
-
-		// If the certificate is not specified, controller-runtime will automatically
-		// generate self-signed certificates for the metrics server. While convenient for development and testing,
-		// this setup is not recommended for production.
-		if len(webhookParams.metricsCertPath) > 0 {
-			setupLog.Info("Initializing metrics certificate watcher using provided certificates",
-				"metricsCertPath", webhookParams.metricsCertPath, "metricsCertName", webhookParams.metricsCertName, "metricsCertKey", webhookParams.metricsCertKey)
-
-			var err error
-			metricsCertWatcher, err = certwatcher.New(
-				filepath.Join(webhookParams.metricsCertPath, webhookParams.metricsCertName),
-				filepath.Join(webhookParams.metricsCertPath, webhookParams.metricsCertKey),
-			)
-			if err != nil {
-				setupLog.Error(err, "to initialize metrics certificate watcher", "error", err)
-				os.Exit(1)
-			}
-
-			metricsServerOptions.TLSOpts = append(metricsServerOptions.TLSOpts, func(config *tls.Config) {
-				config.GetCertificate = metricsCertWatcher.GetCertificate
-			})
-		}
-
-		mgr, err := ctrl.NewManager(ctrl.GetConfigOrDie(), ctrl.Options{
-			Scheme:                 scheme,
-			Metrics:                metricsServerOptions,
-			WebhookServer:          webhookServer,
-			HealthProbeBindAddress: webhookParams.probeAddr,
-			LeaderElection:         false,
-		})
-		if err != nil {
-			setupLog.Error(err, "unable to start manager")
+		if err := runWebhookServer(ctrl.SetupSignalHandler(), cfg, setupLog); err != nil {
+			setupLog.Error(err, "problem running webhook server")
 			os.Exit(1)
 		}
-		if err = webhookkubocdv1alpha1.SetupReleaseWebhookWithManager(mgr); err != nil {
-			setupLog.Error(err, "unable to create webhook", "webhook", "Release")
-			os.Exit(1)
-		}
-		if err = webhookkubocdv1alpha1.SetupContextWebhookWithManager(mgr); err != nil {
-			setupLog.Error(err, "unable to create webhook", "webhook", "Context")
-			os.Exit(1)
-		}
-		// +kubebuilder:scaffold:builder
-
-		if metricsCertWatcher != nil {
-			setupLog.Info("Adding metrics certificate watcher to manager")
-			if err := mgr.Add(metricsCertWatcher); err != nil {
-				setupLog.Error(err, "unable to add metrics certificate watcher to manager")
-				os.Exit(1)
-			}
-		}
-
-		if webhookCertWatcher != nil {
-			setupLog.Info("Adding webhook certificate watcher to manager")
-			if err := mgr.Add(webhookCertWatcher); err != nil {
-				setupLog.Error(err, "unable to add webhook certificate watcher to manager")
-				os.Exit(1)
-			}
-		}
-
-		if err := mgr.AddHealthzCheck("healthz", healthz.Ping); err != nil {
-			setupLog.Error(err, "unable to set up health check")
-			os.Exit(1)
-		}
-		if err := mgr.AddReadyzCheck("readyz", healthz.Ping); err != nil {
-			setupLog.Error(err, "unable to set up ready check")
-			os.Exit(1)
-		}
-
-		setupLog.Info("starting manager")
-		if err := mgr.Start(ctrl.SetupSignalHandler()); err != nil {
-			setupLog.Error(err, "problem running manager")
-			os.Exit(1)
-		}
-
 	},
+}
+
+func runWebhookServer(ctx context.Context, cfg webhookServerConfig, logger logr.Logger) error {
+	cfg = applyWebhookDefaults(cfg)
+
+	webhookCertWatcher, err := certwatcher.New(
+		filepath.Join(cfg.webhookCertPath, cfg.webhookCertName),
+		filepath.Join(cfg.webhookCertPath, cfg.webhookCertKey),
+	)
+	if err != nil {
+		return fmt.Errorf("initialize webhook certificate watcher: %w", err)
+	}
+
+	tlsConfig := &tls.Config{
+		MinVersion:     tls.VersionTLS12,
+		GetCertificate: webhookCertWatcher.GetCertificate,
+	}
+	protocols := &http.Protocols{}
+	protocols.SetHTTP1(true)
+	if cfg.enableHTTP2 {
+		protocols.SetHTTP2(true)
+		tlsConfig.NextProtos = []string{"h2", http11NextProto}
+	} else {
+		logger.Info("disabling http/2")
+		tlsConfig.NextProtos = []string{http11NextProto}
+	}
+
+	webhookHTTPServer := &http.Server{
+		Addr:              cfg.webhookAddr,
+		Handler:           newWebhookMux(cfg.maxBodyBytes, logger),
+		TLSConfig:         tlsConfig,
+		Protocols:         protocols,
+		ReadHeaderTimeout: cfg.readHeaderTimeout,
+		ReadTimeout:       cfg.readTimeout,
+		WriteTimeout:      cfg.writeTimeout,
+		IdleTimeout:       cfg.idleTimeout,
+		MaxHeaderBytes:    defaultWebhookMaxHeaderBytes,
+	}
+	if !cfg.enableHTTP2 {
+		webhookHTTPServer.TLSNextProto = make(map[string]func(*http.Server, *tls.Conn, http.Handler))
+	}
+
+	rawWebhookLn := cfg.webhookListener
+	if rawWebhookLn == nil {
+		rawWebhookLn, err = net.Listen("tcp", cfg.webhookAddr)
+		if err != nil {
+			return fmt.Errorf("bind webhook listener on %s: %w", cfg.webhookAddr, err)
+		}
+	}
+
+	var ready atomic.Bool
+	probeServer, probeLn, err := buildWebhookProbeServer(cfg, &ready)
+	if err != nil {
+		_ = rawWebhookLn.Close()
+		return err
+	}
+
+	metricsSrv, metricsCertWatcher, err := buildWebhookMetricsServer(cfg)
+	if err != nil {
+		_ = rawWebhookLn.Close()
+		if probeLn != nil {
+			_ = probeLn.Close()
+		}
+		return err
+	}
+
+	g, gCtx := errgroup.WithContext(ctx)
+	g.Go(func() error { return webhookCertWatcher.Start(gCtx) })
+	if metricsCertWatcher != nil {
+		g.Go(func() error { return metricsCertWatcher.Start(gCtx) })
+	}
+	if metricsSrv != nil {
+		g.Go(func() error { return metricsSrv.Start(gCtx) })
+	}
+	g.Go(func() error {
+		logger.Info("starting standalone webhook TLS server", "bindAddress", rawWebhookLn.Addr().String())
+		serveErr := webhookHTTPServer.ServeTLS(rawWebhookLn, "", "")
+		if serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
+			return serveErr
+		}
+		return nil
+	})
+	if probeServer != nil && probeLn != nil {
+		g.Go(func() error {
+			logger.Info("starting webhook probe server", "bindAddress", probeLn.Addr().String())
+			if serveErr := probeServer.Serve(probeLn); serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
+				return serveErr
+			}
+			return nil
+		})
+	}
+
+	ready.Store(true)
+	if cfg.onReady != nil {
+		probeAddrStr := ""
+		if probeLn != nil {
+			probeAddrStr = probeLn.Addr().String()
+		}
+		cfg.onReady(rawWebhookLn.Addr().String(), probeAddrStr)
+	}
+
+	g.Go(func() error {
+		<-gCtx.Done()
+		ready.Store(false)
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = webhookHTTPServer.Shutdown(shutdownCtx)
+		if probeServer != nil {
+			_ = probeServer.Shutdown(shutdownCtx)
+		}
+		return nil
+	})
+
+	return g.Wait()
+}
+
+func applyWebhookDefaults(cfg webhookServerConfig) webhookServerConfig {
+	if cfg.webhookAddr == "" {
+		cfg.webhookAddr = defaultWebhookBindAddr
+	}
+	if cfg.maxBodyBytes <= 0 {
+		cfg.maxBodyBytes = defaultWebhookMaxBodyBytes
+	}
+	if cfg.readHeaderTimeout <= 0 {
+		cfg.readHeaderTimeout = defaultWebhookReadHeaderTO
+	}
+	if cfg.readTimeout <= 0 {
+		cfg.readTimeout = defaultWebhookReadTimeout
+	}
+	if cfg.writeTimeout <= 0 {
+		cfg.writeTimeout = defaultWebhookWriteTimeout
+	}
+	if cfg.idleTimeout <= 0 {
+		cfg.idleTimeout = defaultWebhookIdleTimeout
+	}
+	if cfg.webhookCertPath == "" {
+		cfg.webhookCertPath = defaultWebhookCertDirFallback
+	}
+	if cfg.webhookCertName == "" {
+		cfg.webhookCertName = "tls.crt"
+	}
+	if cfg.webhookCertKey == "" {
+		cfg.webhookCertKey = "tls.key"
+	}
+	return cfg
+}
+
+func buildWebhookProbeServer(cfg webhookServerConfig, ready *atomic.Bool) (*http.Server, net.Listener, error) {
+	if cfg.probeAddr == "" || cfg.probeAddr == "0" {
+		return nil, nil, nil
+	}
+	probeMux := http.NewServeMux()
+	probeMux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("ok"))
+	})
+	probeMux.HandleFunc("/readyz", func(w http.ResponseWriter, _ *http.Request) {
+		if !ready.Load() {
+			http.Error(w, "webhook server not ready", http.StatusServiceUnavailable)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("ok"))
+	})
+	probeServer := &http.Server{
+		Addr:              cfg.probeAddr,
+		Handler:           probeMux,
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       10 * time.Second,
+		WriteTimeout:      10 * time.Second,
+		IdleTimeout:       30 * time.Second,
+		MaxHeaderBytes:    defaultWebhookMaxHeaderBytes,
+	}
+	probeLn := cfg.probeListener
+	if probeLn == nil {
+		var err error
+		probeLn, err = net.Listen("tcp", cfg.probeAddr)
+		if err != nil {
+			return nil, nil, fmt.Errorf("bind probe listener on %s: %w", cfg.probeAddr, err)
+		}
+	}
+	return probeServer, probeLn, nil
+}
+
+// buildWebhookMetricsServer loads kubeconfig ONLY when secured metrics are explicitly enabled.
+// In the default posture (metricsAddr == "0"), no ServiceAccount token or API server access is needed.
+func buildWebhookMetricsServer(cfg webhookServerConfig) (metricsserver.Server, *certwatcher.CertWatcher, error) {
+	if cfg.metricsAddr == "" || cfg.metricsAddr == "0" {
+		return nil, nil, nil
+	}
+	var metricsTLSOpts []func(*tls.Config)
+	metricsTLSOpts = append(metricsTLSOpts, func(c *tls.Config) {
+		c.MinVersion = tls.VersionTLS12
+	})
+	if !cfg.enableHTTP2 {
+		metricsTLSOpts = append(metricsTLSOpts, func(c *tls.Config) {
+			c.NextProtos = []string{http11NextProto}
+		})
+	}
+	var metricsCertWatcher *certwatcher.CertWatcher
+	var err error
+	if cfg.metricsCertPath != "" {
+		metricsCertWatcher, err = certwatcher.New(
+			filepath.Join(cfg.metricsCertPath, cfg.metricsCertName),
+			filepath.Join(cfg.metricsCertPath, cfg.metricsCertKey),
+		)
+		if err != nil {
+			return nil, nil, fmt.Errorf("initialize metrics certificate watcher: %w", err)
+		}
+		metricsTLSOpts = append(metricsTLSOpts, func(c *tls.Config) {
+			c.GetCertificate = metricsCertWatcher.GetCertificate
+		})
+	}
+	metricsOpts := metricsserver.Options{
+		BindAddress:   cfg.metricsAddr,
+		SecureServing: cfg.secureMetrics,
+		TLSOpts:       metricsTLSOpts,
+	}
+	var restCfg *rest.Config
+	var httpClient *http.Client
+	if cfg.secureMetrics {
+		metricsOpts.FilterProvider = filters.WithAuthenticationAndAuthorization
+		restCfg, err = ctrl.GetConfig()
+		if err != nil {
+			return nil, nil, fmt.Errorf("load kubeconfig for secured webhook metrics: %w", err)
+		}
+		httpClient, err = rest.HTTPClientFor(restCfg)
+		if err != nil {
+			return nil, nil, fmt.Errorf("build HTTP client for secured webhook metrics: %w", err)
+		}
+	}
+	metricsSrv, err := metricsserver.NewServer(metricsOpts, restCfg, httpClient)
+	if err != nil {
+		return nil, nil, fmt.Errorf("create webhook metrics server: %w", err)
+	}
+	return metricsSrv, metricsCertWatcher, nil
+}
+
+func newWebhookMux(maxBodyBytes int64, logger logr.Logger) *http.ServeMux {
+	releaseHandler := admission.WithValidator(
+		scheme,
+		webhookkubocdv1alpha1.NewReleaseCustomValidator(logger.WithName("release-webhook-validator")),
+	)
+	contextHandler := admission.WithValidator(
+		scheme,
+		webhookkubocdv1alpha1.NewContextCustomValidator(logger.WithName("context-webhook-validator")),
+	)
+	mux := http.NewServeMux()
+	mux.Handle(releaseWebhookValidatePath, limitRequestBody(releaseHandler, maxBodyBytes))
+	mux.Handle(contextWebhookValidatePath, limitRequestBody(contextHandler, maxBodyBytes))
+	return mux
+}
+
+func limitRequestBody(next http.Handler, maxBytes int64) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		if r.ContentLength > maxBytes {
+			http.Error(w, "request body too large", http.StatusRequestEntityTooLarge)
+			return
+		}
+		r.Body = http.MaxBytesReader(w, r.Body, maxBytes)
+		next.ServeHTTP(w, r)
+	})
 }

@@ -18,19 +18,37 @@ func rbacRule(group, resources, verbs string) rbacv1.PolicyRule {
 		Verbs: strings.Split(verbs, ",")}
 }
 
-func controllerRules() []rbacv1.PolicyRule {
+func controllerBaseRules() []rbacv1.PolicyRule {
 	return []rbacv1.PolicyRule{
 		rbacRule("kubocd.kubotal.io", "releases", "get,list,watch,update"),
 		rbacRule("kubocd.kubotal.io", "releases/finalizers", "update"),
 		rbacRule("kubocd.kubotal.io", "releases/status,contexts/status", "update"),
-		rbacRule("kubocd.kubotal.io", "contexts,contracts,clustercontracts,configs", "get,list,watch"),
-		rbacRule("kubocd.kubotal.io", "connections,claims", "get,list,watch,create,patch,delete"),
-		rbacRule("kubocd.kubotal.io", "connections/status,contracts/status,clustercontracts/status,claims/status", "patch"),
+		rbacRule("kubocd.kubotal.io", "contexts", "get,list,watch"),
 		rbacRule("source.toolkit.fluxcd.io", "ocirepositories", "get,list,watch,create,patch,delete"),
 		rbacRule("source.toolkit.fluxcd.io", "helmrepositories", "get,list,watch,create,patch,delete"),
 		rbacRule("helm.toolkit.fluxcd.io", "helmreleases", "get,list,watch,create,patch,delete"),
 		rbacRule("", "events", "create,patch"),
 	}
+}
+
+func controllerConnectionsRules() []rbacv1.PolicyRule {
+	return []rbacv1.PolicyRule{
+		rbacRule("kubocd.kubotal.io", "contracts,clustercontracts", "get,list,watch"),
+		rbacRule("kubocd.kubotal.io", "connections,claims", "get,list,watch,create,patch,delete"),
+		rbacRule("kubocd.kubotal.io", "connections/status,contracts/status,clustercontracts/status,claims/status", "patch"),
+	}
+}
+
+func controllerRules(connections bool) []rbacv1.PolicyRule {
+	rules := controllerBaseRules()
+	if connections {
+		rules = append(rules, controllerConnectionsRules()...)
+	}
+	return rules
+}
+
+func configRules() []rbacv1.PolicyRule {
+	return []rbacv1.PolicyRule{rbacRule("kubocd.kubotal.io", "configs", "get,list,watch")}
 }
 
 func electionRules() []rbacv1.PolicyRule {
@@ -113,8 +131,15 @@ func assertRBACObjects(t *testing.T, documents map[string]string, names []string
 func TestControllerChartExactRBAC(t *testing.T) {
 	forbiddenPrefixes := []string{
 		"/secrets:", "/configmaps:", "/pods:", "/namespaces:",
+		"kubocd.kubotal.io/configs:",
 		"kubocd.kubotal.io/replications:", "kubocd.kubotal.io/replications/status:",
 		"kubocd.kubotal.io/clusterconnections:", "kubocd.kubotal.io/clusterconnections/status:",
+	}
+	connectionsForbiddenPrefixes := []string{
+		"kubocd.kubotal.io/connections:", "kubocd.kubotal.io/connections/status:",
+		"kubocd.kubotal.io/claims:", "kubocd.kubotal.io/claims/status:",
+		"kubocd.kubotal.io/contracts:", "kubocd.kubotal.io/contracts/status:",
+		"kubocd.kubotal.io/clustercontracts:", "kubocd.kubotal.io/clustercontracts/status:",
 	}
 	for _, names := range []struct{ release, ns, base, role, sa string }{
 		{"kubocd-ctrl", "kubocd", "", "kubocd-ctrl-controller", "kubocd-ctrl-controller"},
@@ -122,7 +147,7 @@ func TestControllerChartExactRBAC(t *testing.T) {
 		{"other", "installation", "custom-base", "custom-base", "custom-base"},
 	} {
 		for _, connections := range []bool{false, true} {
-			for _, replicas := range []int{1, 2} {
+			for _, replicas := range []int{0, 1} {
 				name := fmt.Sprintf("%s/%s/connections=%t/replicas=%d",
 					names.ns, names.role, connections, replicas)
 				t.Run(name, func(t *testing.T) {
@@ -138,15 +163,26 @@ func TestControllerChartExactRBAC(t *testing.T) {
 					})
 					main := &rbacv1.ClusterRole{}
 					decodeStrict(t, docs, "ClusterRole", names.role, main)
-					assertRules(t, main.Rules, controllerRules())
+					assertRules(t, main.Rules, controllerRules(connections))
 					tuples := permissionTuples(t, main.Rules)
-					if len(tuples) != 55 {
-						t.Errorf("got %d ClusterRole permission tuples, want 55", len(tuples))
+					wantTuples := 30
+					if connections {
+						wantTuples = 52
+					}
+					if len(tuples) != wantTuples {
+						t.Errorf("got %d ClusterRole permission tuples, want %d", len(tuples), wantTuples)
 					}
 					for _, tuple := range tuples {
 						for _, forbidden := range forbiddenPrefixes {
 							if strings.HasPrefix(tuple, forbidden) {
 								t.Errorf("controller ClusterRole unexpectedly grants forbidden permission: %s", tuple)
+							}
+						}
+						if !connections {
+							for _, forbidden := range connectionsForbiddenPrefixes {
+								if strings.HasPrefix(tuple, forbidden) {
+									t.Errorf("connections=false ClusterRole unexpectedly grants %s", tuple)
+								}
 							}
 						}
 					}
@@ -169,11 +205,28 @@ func TestControllerChartExactRBAC(t *testing.T) {
 						t.Errorf("Lease binding namespace=%q, want %q", binding.Namespace, names.ns)
 					}
 					assertBinding(t, binding.RoleRef, binding.Subjects, "Role", election, names.sa, names.ns)
+					configRoleName := names.role + "-config"
+					cfgRole := &rbacv1.Role{}
+					decodeStrict(t, docs, "Role", configRoleName, cfgRole)
+					assertRules(t, cfgRole.Rules, configRules())
+					if len(permissionTuples(t, cfgRole.Rules)) != 3 {
+						t.Errorf("got %d config Role tuples, want 3", len(permissionTuples(t, cfgRole.Rules)))
+					}
+					if cfgRole.Namespace != names.ns {
+						t.Errorf("Config Role namespace=%q, want %q", cfgRole.Namespace, names.ns)
+					}
+					cfgBinding := &rbacv1.RoleBinding{}
+					decodeStrict(t, docs, "RoleBinding", configRoleName, cfgBinding)
+					if cfgBinding.Namespace != names.ns {
+						t.Errorf("Config binding namespace=%q, want %q", cfgBinding.Namespace, names.ns)
+					}
+					assertBinding(t, cfgBinding.RoleRef, cfgBinding.Subjects, "Role", configRoleName, names.sa, names.ns)
 					for _, obj := range []struct{ labels, annotations map[string]string }{
 						{role.Labels, role.Annotations}, {binding.Labels, binding.Annotations},
+						{cfgRole.Labels, cfgRole.Annotations}, {cfgBinding.Labels, cfgBinding.Annotations},
 					} {
 						if !maps.Equal(obj.labels, main.Labels) || !maps.Equal(obj.annotations, main.Annotations) {
-							t.Errorf("election metadata not propagated: %+v", obj)
+							t.Errorf("namespaced RBAC metadata not propagated: %+v", obj)
 						}
 					}
 					clusterBinding := &rbacv1.ClusterRoleBinding{}
@@ -186,7 +239,9 @@ func TestControllerChartExactRBAC(t *testing.T) {
 						t.Error("deployment and RBAC ServiceAccounts differ")
 					}
 					assertRBACObjects(t, docs, []string{"ServiceAccount/" + names.sa, "ClusterRole/" + names.role,
-						"ClusterRoleBinding/" + bindingName, "Role/" + election, "RoleBinding/" + election})
+						"ClusterRoleBinding/" + bindingName,
+						"Role/" + election, "RoleBinding/" + election,
+						"Role/" + configRoleName, "RoleBinding/" + configRoleName})
 				})
 			}
 		}
@@ -210,7 +265,8 @@ func TestControllerChartMetricsRBAC(t *testing.T) {
 				base := "kubocd-ctrl-controller"
 				names := []string{"ServiceAccount/" + base, "ClusterRole/" + base,
 					"ClusterRoleBinding/" + base + "-" + base + "-binding",
-					"Role/" + base + "-leader-election", "RoleBinding/" + base + "-leader-election"}
+					"Role/" + base + "-leader-election", "RoleBinding/" + base + "-leader-election",
+					"Role/" + base + "-config", "RoleBinding/" + base + "-config"}
 				if enabled && secured {
 					auth, reader := &rbacv1.ClusterRole{}, &rbacv1.ClusterRole{}
 					decodeStrict(t, docs, "ClusterRole", base+"-metrics-auth", auth)
@@ -226,7 +282,7 @@ func TestControllerChartMetricsRBAC(t *testing.T) {
 				}
 				main := &rbacv1.ClusterRole{}
 				decodeStrict(t, docs, "ClusterRole", base, main)
-				assertRules(t, main.Rules, controllerRules())
+				assertRules(t, main.Rules, controllerRules(false))
 				assertRBACObjects(t, docs, names)
 			})
 		}

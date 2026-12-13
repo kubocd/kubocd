@@ -42,9 +42,12 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
-const sourceRaceRevision = "source-race-revision"
-const sourceRaceAnnotation = "kubocd.kubotal.io/package-revision"
-const sourceRaceMarker = "replacement-preserved"
+const (
+	sourceRaceDigest     = "0123456789abcdef0123456789abcdef"
+	sourceRaceRevision   = "0.1.0@sha256:" + sourceRaceDigest
+	sourceRaceAnnotation = "kubocd.kubotal.io/package-revision"
+	sourceRaceMarker     = "replacement-preserved"
+)
 
 const (
 	sourceRaceOciPatch    = "oci-patch"
@@ -187,16 +190,24 @@ func newSourceRaceFixture(t *testing.T, server *apiServer, operation, mode strin
 		if err := server.client.Status().Update(ctx, oci); err != nil {
 			t.Fatal(err)
 		}
-		folder := filepath.Join(root, "hr", sourceRaceNamespace, release.Name)
-		if err := os.MkdirAll(folder, 0o700); err != nil {
+		metaFolder := filepath.Join(root, "meta", sourceRaceNamespace, release.Name)
+		if err := os.MkdirAll(metaFolder, 0o700); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(filepath.Join(folder, "revision.txt"), []byte(sourceRaceRevision), 0o600); err != nil {
+		if err := os.WriteFile(filepath.Join(metaFolder, "revision.txt"), []byte(sourceRaceRevision), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		publishedFolder := filepath.Join(root, "hr", sourceRaceNamespace, release.Name, sourceRaceDigest)
+		if err := os.MkdirAll(publishedFolder, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		idxPath := filepath.Join(publishedFolder, "index.yaml")
+		if err := os.WriteFile(idxPath, []byte("apiVersion: v1\nentries: {}\n"), 0o600); err != nil {
 			t.Fatal(err)
 		}
 		revision := sourceRaceRevision
 		if operation == sourceRaceDelete {
-			revision = "older-source-revision"
+			revision = "0.0.1@sha256:fedcba9876543210fedcba9876543210"
 		}
 		helm := &sourcev1.HelmRepository{ObjectMeta: metav1.ObjectMeta{
 			Namespace: sourceRaceNamespace, Name: "kcd-" + release.Name,
@@ -404,7 +415,7 @@ func assertSameUIDSourceWrite(
 			t.Error("patch changed source status")
 		}
 	case *sourcev1.HelmRepository:
-		want := "http://charts.example/hr/apps/" + b.release.Name
+		want := "http://charts.example/hr/apps/" + b.release.Name + "/" + sourceRaceDigest
 		if source.Spec.URL != want {
 			t.Fatalf("Helm URL=%q want %q", source.Spec.URL, want)
 		}

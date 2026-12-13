@@ -30,6 +30,8 @@ const DeprecatedOciSecretEnvVar = "KCD_OCI_SECRET"
 
 const OciUserEnvVarFormat = "KCD_OCI_%s_USER"
 const OciSecretEnvVarFormat = "KCD_OCI_%s_SECRET"
+const OciHostEnvVarFormat = "KCD_OCI_%s_HOST"
+const OciCredentialHostsEnvVar = "KCD_OCI_CREDENTIAL_HOSTS"
 
 const DockerCredentialHelperEnvVar = "KCD_DOCKER_CREDENTIAL_HELPER"
 

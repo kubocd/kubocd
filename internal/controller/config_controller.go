@@ -44,7 +44,7 @@ type ConfigReconciler struct {
 	Published chan<- event.GenericEvent
 }
 
-// +kubebuilder:rbac:groups=kubocd.kubotal.io,resources=configs,verbs=get;list;watch
+// +kubebuilder:rbac:groups=kubocd.kubotal.io,resources=configs,verbs=get;list;watch,namespace=kubocd,roleName=config-reader-role
 
 // Reconcile is part of the main kubernetes reconciliation loop which aims to
 // move the current state of the cluster closer to the desired state.
@@ -61,20 +61,23 @@ func (r *ConfigReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 }
 
 func (r *ConfigReconciler) reconcile2(ctx context.Context, req ctrl.Request, logger logr.Logger) (ctrl.Result, error) {
-	// We don't care about who trigger this. We fetch all configs which are in our namespace and store them in configStore
+	if req.Namespace != r.MyPodNamespace {
+		return ctrl.Result{}, nil
+	}
 	configs := &kv1alpha1.ConfigList{}
 	err := r.List(ctx, configs, client.InNamespace(r.MyPodNamespace))
 	if err != nil {
-		return ctrl.Result{}, err
+		return ctrl.Result{}, fmt.Errorf("could not list Configs: %s", apiError(err))
 	}
+	prevVersion := r.ConfigStore.Version()
 	err = r.ConfigStore.AddConfigs(configs, r.MyPodNamespace)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
-	if r.Published != nil {
+	if r.Published != nil && r.ConfigStore.Version() != prevVersion {
 		select {
 		case r.Published <- event.GenericEvent{Object: &kv1alpha1.Config{
-			ObjectMeta: metav1.ObjectMeta{Namespace: req.Namespace, Name: req.Name}}}:
+			ObjectMeta: metav1.ObjectMeta{Namespace: r.MyPodNamespace, Name: req.Name}}}:
 		default:
 		}
 	}

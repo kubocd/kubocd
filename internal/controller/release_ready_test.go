@@ -224,7 +224,7 @@ func TestNoStaleReadyAfterAContextChange(t *testing.T) {
 
 func TestNoStaleReadyAfterAnInputConnectionChange(t *testing.T) {
 	testbed := newReleaseTestbed(t, connectionRefPackage, "", `{"dbName":"pg"}`,
-		withObjects(t, helmReleaseOfGeneration(1, 1, metav1.ConditionTrue), readyConnection("pg", "database", `{"host":"pg-1"}`)),
+		withConnectionsGate, withObjects(t, helmReleaseOfGeneration(1, 1, metav1.ConditionTrue), readyConnection("pg", "database", `{"host":"pg-1"}`)),
 		bumpingGenerations(t))
 	changeRelease(t, testbed, func(*kv1alpha1.Release) {})
 	reconcileUntilReady(t, testbed)

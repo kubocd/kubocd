@@ -23,6 +23,7 @@ import (
 	kv1alpha1 "kubocd/api/v1alpha1"
 	"kubocd/internal/cache"
 	"kubocd/internal/global"
+	"kubocd/internal/kubopackage"
 	"kubocd/internal/rolestore"
 	"os"
 	"path/filepath"
@@ -142,15 +143,26 @@ func newReleaseTestbed(t *testing.T, manifest string, parameters string, context
 		}).Build()
 
 	serverRoot := t.TempDir()
-	folder := filepath.Join(serverRoot, "hr", "apps", "demo")
-	files := map[string]string{"revision.txt": reconcileRevision, "original.yaml": manifest, "status.yaml": "apiVersion: v1alpha1\nchartByModule:\n  main: {name: demo, version: 1.0.0}\n"}
-	if err := os.MkdirAll(folder, 0o755); err != nil {
+	_, revDigest, err := kubopackage.ExtractRevisionDigest(reconcileRevision)
+	if err != nil {
 		t.Fatal(err)
 	}
-	for name, content := range files {
-		if err := os.WriteFile(filepath.Join(folder, name), []byte(content), 0o600); err != nil {
+	metaFolder := filepath.Join(serverRoot, "meta", "apps", "demo")
+	hrFolder := filepath.Join(serverRoot, "hr", "apps", "demo", revDigest)
+	if err := os.MkdirAll(metaFolder, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(hrFolder, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	metaFiles := map[string]string{"revision.txt": reconcileRevision, "original.yaml": manifest, "status.yaml": "apiVersion: v1alpha1\nchartByModule:\n  main: {name: demo, version: 1.0.0}\n"}
+	for name, content := range metaFiles {
+		if err := os.WriteFile(filepath.Join(metaFolder, name), []byte(content), 0o600); err != nil {
 			t.Fatal(err)
 		}
+	}
+	if err := os.WriteFile(filepath.Join(hrFolder, "index.yaml"), []byte("apiVersion: v1\nentries: {}\n"), 0o600); err != nil {
+		t.Fatal(err)
 	}
 
 	log := &logBuffer{}
@@ -304,11 +316,11 @@ func TestConnectionNameSetByTheReleaseIsNotParsed(t *testing.T) {
 	}{
 		"name set by the Release, from the Context": {`{"db":"{{ .Context.db.name }}","replicas":"many"}`,
 			"could not validate parameters: parameters schema validation error: replicas: Invalid type. Expected: integer, given: string"},
-		"templated default": {"", "input#1: Waiting for connection 'apps:pg'"},
+		"templated default": {"", "input#1: waiting for connection"},
 	}
 	for name, c := range cases {
 		t.Run(name, func(t *testing.T) {
-			got := reconcileRelease(t, connectionRefPackage, c.parameters, contextValues)
+			got := reconcileRelease(t, connectionRefPackage, c.parameters, contextValues, withConnectionsGate)
 			for sink, text := range got.sinks() {
 				if strings.Contains(text, canaryName) || strings.Contains(text, "not defined") {
 					t.Errorf("the %s quotes the data:\n%s", sink, text)

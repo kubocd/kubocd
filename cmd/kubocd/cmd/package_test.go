@@ -30,6 +30,7 @@ func TestAPushWithoutManifestJSONNamesIt(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(assembly, "assembly.tgz"), []byte("archive"), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	t.Setenv("KCD_OCI_127_0_0_1_1_HOST", "127.0.0.1:1")
 	t.Setenv("KCD_OCI_127_0_0_1_1_USER", "user")
 	t.Setenv("KCD_OCI_127_0_0_1_1_SECRET", "secret")
 	err := pushImage(assembly, "127.0.0.1:1/kubocd/packages/demo", "0.1.0", true, packageImage)

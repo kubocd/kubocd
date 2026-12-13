@@ -350,6 +350,11 @@ func (in *ConfigSpec) DeepCopyInto(out *ConfigSpec) {
 		*out = make(AllowedNamespaces, len(*in))
 		copy(*out, *in)
 	}
+	if in.AllowedPackageSources != nil {
+		in, out := &in.AllowedPackageSources, &out.AllowedPackageSources
+		*out = make([]string, len(*in))
+		copy(*out, *in)
+	}
 	if in.DefaultContexts != nil {
 		in, out := &in.DefaultContexts, &out.DefaultContexts
 		*out = make([]NamespacedName, len(*in))
@@ -373,18 +378,18 @@ func (in *ConfigSpec) DeepCopyInto(out *ConfigSpec) {
 	}
 	if in.DefaultHelmTimeout != nil {
 		in, out := &in.DefaultHelmTimeout, &out.DefaultHelmTimeout
-		*out = new(metav1.Duration)
-		**out = **in
+		*out = new(Duration)
+		(*in).DeepCopyInto(*out)
 	}
 	if in.DefaultHelmInterval != nil {
 		in, out := &in.DefaultHelmInterval, &out.DefaultHelmInterval
-		*out = new(metav1.Duration)
-		**out = **in
+		*out = new(Duration)
+		(*in).DeepCopyInto(*out)
 	}
 	if in.DefaultPackageInterval != nil {
 		in, out := &in.DefaultPackageInterval, &out.DefaultPackageInterval
-		*out = new(metav1.Duration)
-		**out = **in
+		*out = new(Duration)
+		(*in).DeepCopyInto(*out)
 	}
 	if in.SpecPatch != nil {
 		in, out := &in.SpecPatch, &out.SpecPatch
@@ -931,11 +936,11 @@ func (in *OnFailureStrategySpec) DeepCopy() *OnFailureStrategySpec {
 func (in *PackageRedirectSpec) DeepCopyInto(out *PackageRedirectSpec) {
 	*out = *in
 	in.OciAddOn.DeepCopyInto(&out.OciAddOn)
-	out.Interval = in.Interval
+	in.Interval.DeepCopyInto(&out.Interval)
 	if in.Timeout != nil {
 		in, out := &in.Timeout, &out.Timeout
-		*out = new(metav1.Duration)
-		**out = **in
+		*out = new(Duration)
+		(*in).DeepCopyInto(*out)
 	}
 }
 

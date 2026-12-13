@@ -53,7 +53,7 @@ func refusingOwnerLists(index string, resource string) func(*ReleaseReconciler) 
 func TestAReleaseIsNotReadyWhileItsConnectionsCannotBeListed(t *testing.T) {
 	want := "could not list its Connections: the API server answered Forbidden, " + objectWithheld
 	got := reconcileRelease(t, fmt.Sprintf(afterRenderPackage, "", ""), "", afterRenderContext,
-		withObjects(t, readyHelmRelease()), refusingOwnerLists(ReleaseIndexOnOutputConnection, "connections"))
+		withConnectionsGate, withObjects(t, readyHelmRelease()), refusingOwnerLists(ReleaseIndexOnOutputConnection, "connections"))
 	for sink, text := range got.sinks() {
 		if strings.Contains(text, canaryPassword[:7]) {
 			t.Errorf("the %s quotes the answer:\n%s", sink, text)

@@ -33,13 +33,19 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/go-logr/logr/funcr"
 )
 
-const chartTestIndex = "apiVersion: v1\nentries: {}\n"
+const (
+	chartTestIndex     = "apiVersion: v1\nentries: {}\n"
+	chartTestPrefix    = "/hr/ns/rel/0123456789abcdef"
+	chartTestIndexPath = chartTestPrefix + "/index.yaml"
+	chartTestRelDir    = "hr/ns/rel/0123456789abcdef"
+)
 
 // TestChartServerProcess is the child process of the chart server tests. It
 // sets the timeout flags by name, and runs the server without a flag it lacks.
@@ -75,7 +81,16 @@ func TestChartServerProcess(t *testing.T) {
 		if err := os.WriteFile(filepath.Join(root, "address"), []byte(address), 0600); err != nil {
 			t.Fatal(err)
 		}
-		startFileServer(root, address, logger)
+		var ready atomic.Bool
+		runnable := &helmRepoServerRunnable{
+			serverRoot:        root,
+			bindAddr:          address,
+			readHeaderTimeout: controllerParams.helmRepoReadHeaderTimeout,
+			idleTimeout:       controllerParams.helmRepoIdleTimeout,
+			ready:             &ready,
+			logger:            logger,
+		}
+		_ = runnable.Start(context.Background())
 	}
 	t.Fatal("chart server could not bind after three attempts")
 }
@@ -83,10 +98,12 @@ func TestChartServerProcess(t *testing.T) {
 func chartServerProcess(t *testing.T, header, idle string) (string, string) {
 	t.Helper()
 	root := t.TempDir()
-	for name, content := range map[string]string{"index.yaml": chartTestIndex, "ready": root} {
-		if err := os.WriteFile(filepath.Join(root, name), []byte(content), 0600); err != nil {
-			t.Fatal(err)
-		}
+	chartDir := filepath.Join(root, filepath.FromSlash(chartTestRelDir))
+	if err := os.MkdirAll(chartDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(chartDir, "index.yaml"), []byte(chartTestIndex), 0600); err != nil {
+		t.Fatal(err)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
 	command := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestChartServerProcess$", "-test.v")
@@ -124,13 +141,13 @@ func chartServerProcess(t *testing.T, header, idle string) (string, string) {
 		if err != nil {
 			continue
 		}
-		response, err := client.Get("http://" + string(address) + "/ready")
+		response, err := client.Get("http://" + string(address) + chartTestIndexPath)
 		if err != nil {
 			continue
 		}
 		body, readErr := io.ReadAll(response.Body)
 		_ = response.Body.Close()
-		if readErr == nil && response.StatusCode == http.StatusOK && string(body) == root {
+		if readErr == nil && response.StatusCode == http.StatusOK && string(body) == chartTestIndex {
 			return string(address), root
 		}
 	}
@@ -176,7 +193,7 @@ func chartConnectionCut(t *testing.T, address string, headers bool) {
 	conn := chartTestConn(t, address)
 	reader := bufio.NewReader(conn)
 	if headers {
-		chartWrite(t, conn, "GET /index.yaml HTTP/1.1\r\nHost: chart.test\r\nX-Slow: ")
+		chartWrite(t, conn, "GET "+chartTestIndexPath+" HTTP/1.1\r\nHost: chart.test\r\nX-Slow: ")
 		stop, stopped := make(chan struct{}), make(chan struct{})
 		go func() {
 			defer close(stopped)
@@ -199,7 +216,7 @@ func chartConnectionCut(t *testing.T, address string, headers bool) {
 			<-stopped
 		}()
 	} else {
-		chartWrite(t, conn, "GET /index.yaml HTTP/1.1\r\nHost: chart.test\r\n\r\n")
+		chartWrite(t, conn, "GET "+chartTestIndexPath+" HTTP/1.1\r\nHost: chart.test\r\n\r\n")
 		chartIndexResponse(t, reader)
 	}
 	if err := conn.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
@@ -214,7 +231,7 @@ func chartConnectionCut(t *testing.T, address string, headers bool) {
 	}
 	// A child crash must not count as enforcement of a connection timeout.
 	healthy := chartTestConn(t, address)
-	chartWrite(t, healthy, "GET /index.yaml HTTP/1.1\r\nHost: chart.test\r\n\r\n")
+	chartWrite(t, healthy, "GET "+chartTestIndexPath+" HTTP/1.1\r\nHost: chart.test\r\n\r\n")
 	chartIndexResponse(t, bufio.NewReader(healthy))
 }
 
@@ -269,7 +286,7 @@ func TestChartServerZeroDisablesTimeouts(t *testing.T) {
 				}
 				conn := chartTestConn(t, address)
 				reader := bufio.NewReader(conn)
-				request := "GET /index.yaml HTTP/1.1\r\nHost: chart.test\r\n\r\n"
+				request := "GET " + chartTestIndexPath + " HTTP/1.1\r\nHost: chart.test\r\n\r\n"
 				if i == 0 {
 					chartWrite(t, conn, strings.TrimSuffix(request, "\r\n"))
 					time.Sleep(800 * time.Millisecond)
@@ -312,7 +329,8 @@ func chartArchive(t *testing.T, root string, payloadSize int) []byte {
 	if err := gzipWriter.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(root, "demo-1.0.0.tgz"), buffer.Bytes(), 0600); err != nil {
+	chartPath := filepath.Join(root, filepath.FromSlash(chartTestRelDir), "demo-1.0.0.tgz")
+	if err := os.WriteFile(chartPath, buffer.Bytes(), 0600); err != nil {
 		t.Fatal(err)
 	}
 	return buffer.Bytes()
@@ -329,10 +347,10 @@ func TestChartServerPreservesFileResponses(t *testing.T) {
 		status                  int
 		body                    []byte
 	}{
-		{http.MethodGet, "/index.yaml", "", 200, []byte(chartTestIndex)},
-		{http.MethodGet, "/demo-1.0.0.tgz", "", 200, chart},
-		{http.MethodHead, "/demo-1.0.0.tgz", "", 200, nil},
-		{http.MethodGet, "/demo-1.0.0.tgz", "bytes=2-5", 206, chart[2:6]},
+		{http.MethodGet, chartTestIndexPath, "", 200, []byte(chartTestIndex)},
+		{http.MethodGet, chartTestPrefix + "/demo-1.0.0.tgz", "", 200, chart},
+		{http.MethodHead, chartTestPrefix + "/demo-1.0.0.tgz", "", 200, nil},
+		{http.MethodGet, chartTestPrefix + "/demo-1.0.0.tgz", "bytes=2-5", 206, chart[2:6]},
 	} {
 		t.Run(test.method+test.path+test.byteRange, func(t *testing.T) {
 			request, err := http.NewRequest(test.method, "http://"+address+test.path, nil)
@@ -377,7 +395,7 @@ func TestChartServerCompletesSlowDownload(t *testing.T) {
 		t.Fatal(err)
 	}
 	start := time.Now()
-	chartWrite(t, conn, "GET /demo-1.0.0.tgz HTTP/1.1\r\nHost: chart.test\r\n\r\n")
+	chartWrite(t, conn, "GET "+chartTestPrefix+"/demo-1.0.0.tgz HTTP/1.1\r\nHost: chart.test\r\n\r\n")
 	response, err := http.ReadResponse(bufio.NewReader(conn), nil)
 	if err != nil {
 		t.Fatal(err)

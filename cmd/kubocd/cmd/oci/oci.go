@@ -31,12 +31,19 @@ import (
 	"path"
 	"runtime"
 	"strings"
+	"time"
 
 	"github.com/opencontainers/go-digest"
 	v1 "github.com/opencontainers/image-spec/specs-go/v1"
 	"oras.land/oras-go/v2"
 	"oras.land/oras-go/v2/content/oci"
 	"oras.land/oras-go/v2/registry/remote"
+)
+
+const (
+	ociPullTimeout             = 5 * time.Minute
+	credentialHelperTimeout    = 10 * time.Second
+	maxCredentialHelperOutByte = 64 << 10
 )
 
 type Operation struct {
@@ -96,7 +103,8 @@ func DumpOci(op *Operation) error {
 }
 
 func FetchOciImage(printPrefix string, op *Operation) (string, error) {
-	ctx := context.Background()
+	ctx, cancel := context.WithTimeout(context.Background(), ociPullTimeout)
+	defer cancel()
 
 	// Prepare target archive folder
 	work, err := misc.OpenRootedDir(op.WorkDir)
@@ -207,35 +215,40 @@ func loadBlobJSON(source misc.RootedDir, value digest.Digest, object interface{}
 	return loadJSONAt(source, name, object)
 }
 
-// GetCredentials retrieves stored credentials from the macOS/linux/windows Keychain
+// GetCredentials retrieves registry-scoped credentials from environment variables
+// (bound strictly to the exact registry host) or the configured Docker credential helper.
 func GetCredentials(registry string) (string, string, error) {
-
-	registryTag := strings.Replace(registry, ":", "_", -1)
-	registryTag = strings.Replace(registryTag, "/", "_", -1)
-	registryTag = strings.Replace(registryTag, "-", "_", -1)
-	registryTag = strings.Replace(registryTag, ".", "_", -1)
-	registryTag = strings.ToUpper(registryTag)
+	if registry == "" || strings.ContainsAny(registry, "/@ \t\r\n") {
+		return "", "", fmt.Errorf("invalid OCI registry host %q", registry)
+	}
+	registryTag := foldRegistryTag(registry)
 
 	userEnvVar := fmt.Sprintf(global.OciUserEnvVarFormat, registryTag)
 	secretEnvVar := fmt.Sprintf(global.OciSecretEnvVarFormat, registryTag)
+	hostEnvVar := fmt.Sprintf(global.OciHostEnvVarFormat, registryTag)
 
-	user := os.Getenv(global.DeprecatedOciUserEnvVar)
-	secret := os.Getenv(global.DeprecatedOciSecretEnvVar)
-	if user != "" && secret != "" {
-		fmt.Printf("    User authentication for '%s' found in %s and %s\n", registry, global.DeprecatedOciUserEnvVar, global.DeprecatedOciSecretEnvVar)
-		fmt.Printf("    WARNING: This is deprecated. Use %s and %s instead if you need authentication on this registry\n", userEnvVar, secretEnvVar)
-		return user, secret, nil
-	} else {
-		slog.Debug("Deprecated credential environment variables not found. skipping", "registry", registry, "userEnvVar", global.DeprecatedOciUserEnvVar, "secretEnvVar", global.DeprecatedOciSecretEnvVar)
+	if os.Getenv(global.DeprecatedOciUserEnvVar) != "" || os.Getenv(global.DeprecatedOciSecretEnvVar) != "" {
+		return "", "", fmt.Errorf(
+			"global %s/%s credentials are no longer supported: set registry-scoped %s and %s with %s=%s (or %s)",
+			global.DeprecatedOciUserEnvVar, global.DeprecatedOciSecretEnvVar,
+			userEnvVar, secretEnvVar, hostEnvVar, registry, global.OciCredentialHostsEnvVar,
+		)
 	}
 
-	user = os.Getenv(userEnvVar)
-	secret = os.Getenv(secretEnvVar)
+	user := os.Getenv(userEnvVar)
+	secret := os.Getenv(secretEnvVar)
 	if user != "" && secret != "" {
-		fmt.Printf("    User authentication for '%s' found in %s and %s\n", registry, userEnvVar, secretEnvVar)
-		return user, secret, nil
+		ok, err := checkRegistryEnvBinding(registry, registryTag, userEnvVar, secretEnvVar, hostEnvVar)
+		if err != nil {
+			return "", "", err
+		}
+		if ok {
+			fmt.Printf("    User authentication for '%s' found in %s and %s\n", registry, userEnvVar, secretEnvVar)
+			return user, secret, nil
+		}
 	} else {
-		slog.Debug("Credential environment variables not found. Skipping", "registry", registry, "userEnvVar", userEnvVar, "secretEnvVar", secretEnvVar)
+		slog.Debug("Credential environment variables not found. Skipping",
+			"registry", registry, "userEnvVar", userEnvVar, "secretEnvVar", secretEnvVar)
 	}
 
 	helper, err := getDockerCredentialsHelper()
@@ -247,25 +260,108 @@ func GetCredentials(registry string) (string, string, error) {
 		return "", "", nil
 	}
 	slog.Debug(fmt.Sprintf("Using credentials helper: %s", helper))
-	// Run docker-credential-osxkeychain get <registry>
-	cmd := exec.Command(helper, "get")
-	// Pass the registry name as input
+	ctx, cancel := context.WithTimeout(context.Background(), credentialHelperTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, helper, "get")
 	cmd.Stdin = bytes.NewBufferString(registry)
-	// Capture the output
-	output, err := cmd.Output()
-	if err != nil {
-		//return "", "", fmt.Errorf("failed to get credentials: %w", err)
-		return "", "", nil // We don't have creds for this repository host. Not an error
+	var limitedOut limitedBuffer
+	limitedOut.limit = maxCredentialHelperOutByte
+	cmd.Stdout = &limitedOut
+	if err := cmd.Run(); err != nil {
+		if ctx.Err() != nil {
+			return "", "", fmt.Errorf("credential helper %q timed out: %w", helper, ctx.Err())
+		}
+		if limitedOut.overflow {
+			return "", "", fmt.Errorf("credential helper %q output exceeded %d bytes", helper, maxCredentialHelperOutByte)
+		}
+		return "", "", nil // No credentials stored for this registry host.
 	}
-	// Parse JSON output
 	var creds struct {
 		Username string `json:"Username"`
 		Secret   string `json:"Secret"`
 	}
-	if err := json.Unmarshal(output, &creds); err != nil {
+	if err := json.Unmarshal(limitedOut.buf.Bytes(), &creds); err != nil {
 		return "", "", fmt.Errorf("failed to parse credentials: %w", err)
 	}
 	return creds.Username, creds.Secret, nil
+}
+
+func foldRegistryTag(registry string) string {
+	tag := strings.ReplaceAll(registry, ":", "_")
+	tag = strings.ReplaceAll(tag, "/", "_")
+	tag = strings.ReplaceAll(tag, "-", "_")
+	tag = strings.ReplaceAll(tag, ".", "_")
+	return strings.ToUpper(tag)
+}
+
+func checkRegistryEnvBinding(registry, registryTag, userEnvVar, secretEnvVar, hostEnvVar string) (bool, error) {
+	expectedHost := strings.TrimSpace(os.Getenv(hostEnvVar))
+	allowedHosts := strings.TrimSpace(os.Getenv(global.OciCredentialHostsEnvVar))
+	if expectedHost == "" && allowedHosts == "" {
+		return false, fmt.Errorf(
+			"credentials in %s/%s require exact host binding via %s=%s or %s",
+			userEnvVar, secretEnvVar, hostEnvVar, registry, global.OciCredentialHostsEnvVar,
+		)
+	}
+	if expectedHost != "" && !strings.EqualFold(expectedHost, registry) {
+		slog.Debug("Credential environment variables host binding does not match target registry. Skipping",
+			"registry", registry, "boundHost", expectedHost, "userEnvVar", userEnvVar)
+		return false, nil
+	}
+	if allowedHosts != "" {
+		if expectedHost == "" && hasCollidingAllowedHost(registryTag, allowedHosts) {
+			return false, fmt.Errorf(
+				"%s lists multiple distinct hosts colliding on %s: set %s=%s to disambiguate",
+				global.OciCredentialHostsEnvVar, userEnvVar, hostEnvVar, registry,
+			)
+		}
+		if !registryHostAllowed(registry, allowedHosts) {
+			slog.Debug("Target registry not listed in KCD_OCI_CREDENTIAL_HOSTS. Skipping env credentials",
+				"registry", registry, "userEnvVar", userEnvVar)
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
+func hasCollidingAllowedHost(registryTag, allowList string) bool {
+	seen := make(map[string]struct{})
+	for _, entry := range strings.Split(allowList, ",") {
+		host := strings.ToLower(strings.TrimSpace(entry))
+		if host == "" {
+			continue
+		}
+		if foldRegistryTag(host) == registryTag {
+			seen[host] = struct{}{}
+			if len(seen) > 1 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func registryHostAllowed(registry, allowList string) bool {
+	for _, entry := range strings.Split(allowList, ",") {
+		if strings.EqualFold(strings.TrimSpace(entry), registry) {
+			return true
+		}
+	}
+	return false
+}
+
+type limitedBuffer struct {
+	buf      bytes.Buffer
+	limit    int
+	overflow bool
+}
+
+func (b *limitedBuffer) Write(p []byte) (int, error) {
+	if b.buf.Len()+len(p) > b.limit {
+		b.overflow = true
+		return 0, fmt.Errorf("output limit exceeded")
+	}
+	return b.buf.Write(p)
 }
 
 func getDockerCredentialsHelper() (string, error) {

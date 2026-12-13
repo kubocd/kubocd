@@ -18,21 +18,33 @@ package cmn
 
 import (
 	"archive/tar"
+	"bytes"
 	"compress/gzip"
+	"context"
 	"errors"
 	"fmt"
 	"io"
 	"io/fs"
 	"kubocd/internal/archiveio"
 	"kubocd/internal/misc"
+	"net/url"
 	"os"
 	"os/exec"
 	"path"
 	"path/filepath"
+	"regexp"
 	"strings"
+	"time"
 
 	chart "helm.sh/helm/v4/pkg/chart/v2"
+	"helm.sh/helm/v4/pkg/ignore"
 	"sigs.k8s.io/yaml"
+)
+
+const (
+	helmDependencyTimeout    = 2 * time.Minute
+	maxDependencyOutputBytes = 64 << 10
+	maxDependencyChartsBytes = 256 << 20
 )
 
 type SourceOptions struct {
@@ -277,11 +289,160 @@ func validateGeneratedTree(root *os.Root, chartDir string) error {
 }
 
 func updateChartDependencies(chartDir string) error {
-	cmd := exec.Command("helm", "dependency", "update", chartDir)
-	if _, err := cmd.CombinedOutput(); err != nil {
+	helmHome, err := os.MkdirTemp("", "kubocd-helm-dep-*")
+	if err != nil {
+		return fmt.Errorf("create isolated helm home: %w", err)
+	}
+	defer func() { _ = os.RemoveAll(helmHome) }()
+	if err := os.Chmod(helmHome, 0o700); err != nil {
+		return fmt.Errorf("restrict isolated helm home permissions: %w", err)
+	}
+	for _, sub := range []string{"config", "cache", "data", "plugins", "repo-cache"} {
+		if err := os.MkdirAll(filepath.Join(helmHome, sub), 0o700); err != nil {
+			return fmt.Errorf("create isolated helm subdir %s: %w", sub, err)
+		}
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), helmDependencyTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "helm", "dependency", "update", "--", chartDir)
+	env := []string{
+		"HOME=" + helmHome,
+		"HELM_CONFIG_HOME=" + filepath.Join(helmHome, "config"),
+		"HELM_CACHE_HOME=" + filepath.Join(helmHome, "cache"),
+		"HELM_DATA_HOME=" + filepath.Join(helmHome, "data"),
+		"HELM_PLUGINS=" + filepath.Join(helmHome, "plugins"),
+		"HELM_REGISTRY_CONFIG=" + filepath.Join(helmHome, "config", "registry.json"),
+		"HELM_REPOSITORY_CONFIG=" + filepath.Join(helmHome, "config", "repositories.yaml"),
+		"HELM_REPOSITORY_CACHE=" + filepath.Join(helmHome, "repo-cache"),
+	}
+	allowedEnvKeys := []string{
+		"PATH", "TMPDIR", "TEMP", "TMP",
+		"HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY",
+		"http_proxy", "https_proxy", "no_proxy",
+		"SSL_CERT_FILE", "SSL_CERT_DIR",
+	}
+	for _, key := range allowedEnvKeys {
+		if val, ok := os.LookupEnv(key); ok {
+			env = append(env, key+"="+val)
+		}
+	}
+	cmd.Env = env
+	outBuf := &cappedOutputWriter{limit: maxDependencyOutputBytes}
+	cmd.Stdout = outBuf
+	cmd.Stderr = outBuf
+	if err := cmd.Run(); err != nil {
+		if detail := redactDependencyOutput(outBuf.buf.String()); detail != "" {
+			return fmt.Errorf("failed to build chart dependencies: %w: %s", err, detail)
+		}
 		return fmt.Errorf("failed to build chart dependencies: %w", err)
 	}
+	if err := checkDependencyChartsSize(filepath.Join(chartDir, "charts"), maxDependencyChartsBytes); err != nil {
+		return err
+	}
 	return nil
+}
+
+const maxDependencyErrorDetailBytes = 4096
+
+var (
+	dependencyAuthHeaderPattern  = regexp.MustCompile(`(?i)\b(bearer|basic)\s+[^\s"'(),;]+`)
+	dependencySecretParamPattern = regexp.MustCompile(
+		`(?i)\b([a-z0-9._-]*(?:token|password|passwd|secret|apikey|api_key|signature)[a-z0-9._-]*)=([^\s"'&;,)]+)`,
+	)
+)
+
+func redactDependencyOutput(raw string) string {
+	redacted := gitDiagnosticURL.ReplaceAllStringFunc(raw, redactDependencyURL)
+	redacted = dependencyAuthHeaderPattern.ReplaceAllString(redacted, "$1 <redacted>")
+	redacted = dependencySecretParamPattern.ReplaceAllString(redacted, "$1=<redacted>")
+	redacted = strings.TrimSpace(redacted)
+	if len(redacted) > maxDependencyErrorDetailBytes {
+		redacted = redacted[:maxDependencyErrorDetailBytes] + "... [truncated]"
+	}
+	return redacted
+}
+
+func redactDependencyURL(match string) string {
+	trimmed := strings.TrimRight(match, "'\"()]}.,;:")
+	suffix := match[len(trimmed):]
+	clean := StripURLCredentials(trimmed)
+	u, err := url.Parse(clean)
+	if err == nil && u.Scheme != "" {
+		if !strings.EqualFold(u.Scheme, "ssh") {
+			u.User = nil
+		}
+		// Catch user:1234/secret@host/path where a numeric password token mimicked a port.
+		if atIdx := strings.LastIndex(u.Path, "@"); atIdx >= 0 && strings.Contains(u.Path[atIdx+1:], "/") {
+			if schemeIdx := strings.Index(clean, "://"); schemeIdx >= 0 {
+				rest := clean[schemeIdx+3:]
+				if fullAt := strings.LastIndex(rest, "@"); fullAt >= 0 {
+					if reparsed, rerr := url.Parse(clean[:schemeIdx+3] + rest[fullAt+1:]); rerr == nil && reparsed.Scheme != "" {
+						u = reparsed
+						if !strings.EqualFold(u.Scheme, "ssh") {
+							u.User = nil
+						}
+					}
+				}
+			}
+		}
+		u.RawQuery = ""
+		u.ForceQuery = false
+		u.Fragment = ""
+		u.RawFragment = ""
+		return u.String() + suffix
+	}
+	if cut := strings.IndexAny(clean, "?#"); cut >= 0 {
+		clean = clean[:cut]
+	}
+	if schemeIdx := strings.Index(clean, "://"); schemeIdx >= 0 {
+		rest := clean[schemeIdx+3:]
+		if atIdx := strings.LastIndex(rest, "@"); atIdx >= 0 {
+			clean = clean[:schemeIdx+3] + rest[atIdx+1:]
+		}
+	}
+	return clean + suffix
+}
+
+type cappedOutputWriter struct {
+	buf   bytes.Buffer
+	limit int
+}
+
+func (w *cappedOutputWriter) Write(p []byte) (int, error) {
+	if rem := w.limit - w.buf.Len(); rem > 0 {
+		if len(p) > rem {
+			_, _ = w.buf.Write(p[:rem])
+		} else {
+			_, _ = w.buf.Write(p)
+		}
+	}
+	return len(p), nil
+}
+
+func checkDependencyChartsSize(chartsDir string, maxBytes int64) error {
+	var total int64
+	err := filepath.WalkDir(chartsDir, func(_ string, entry fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			if os.IsNotExist(walkErr) {
+				return nil
+			}
+			return walkErr
+		}
+		if entry.IsDir() {
+			return nil
+		}
+		info, err := entry.Info()
+		if err != nil {
+			return err
+		}
+		if info.Size() > maxBytes-total {
+			return fmt.Errorf("downloaded chart dependencies exceed %d bytes", maxBytes)
+		}
+		total += info.Size()
+		return nil
+	})
+	return err
 }
 
 func checkLegacyChart(chartDir, scratch string, visited map[string]bool) error {
@@ -345,22 +506,58 @@ func archiveChart(chartDir string, destination misc.RootedDir, archive, module s
 	if err != nil {
 		return err
 	}
+	rules := ignore.Empty()
+	if _, statErr := source.Root.Lstat(filepath.Join(start, ignore.HelmIgnore)); statErr == nil {
+		ignoreFile, openErr := source.OpenRegular(ignore.HelmIgnore)
+		if openErr != nil {
+			return fmt.Errorf("open %s: %w", ignore.HelmIgnore, openErr)
+		}
+		parsed, parseErr := ignore.Parse(ignoreFile)
+		_ = ignoreFile.Close()
+		if parseErr != nil {
+			return fmt.Errorf("parse %s: %w", ignore.HelmIgnore, parseErr)
+		}
+		rules = parsed
+	} else if !errors.Is(statErr, os.ErrNotExist) {
+		return fmt.Errorf("stat %s: %w", ignore.HelmIgnore, statErr)
+	}
+	rules.AddDefaults()
 	return fs.WalkDir(source.Root.FS(), filepath.ToSlash(start),
 		func(name string, entry fs.DirEntry, walkErr error) error {
 			if walkErr != nil {
 				return walkErr
 			}
-			if entry.IsDir() {
-				return nil
-			}
 			rel, err := filepath.Rel(start, filepath.FromSlash(name))
 			if err != nil {
 				return err
 			}
-			if gitChart && !isChartItem("/"+filepath.ToSlash(rel), prefixes) {
+			relSlash := filepath.ToSlash(rel)
+			if relSlash == "." {
 				return nil
 			}
-			return addChartFile(tw, source, rel, path.Join(module, filepath.ToSlash(rel)))
+			if relSlash == ".git" || strings.HasPrefix(relSlash, ".git/") {
+				if entry.IsDir() {
+					return filepath.SkipDir
+				}
+				return nil
+			}
+			info, err := entry.Info()
+			if err != nil {
+				return err
+			}
+			if rules.Ignore(relSlash, info) {
+				if entry.IsDir() {
+					return filepath.SkipDir
+				}
+				return nil
+			}
+			if entry.IsDir() {
+				return nil
+			}
+			if gitChart && !isChartItem("/"+relSlash, prefixes) {
+				return nil
+			}
+			return addChartFile(tw, source, rel, path.Join(module, relSlash))
 		})
 }
 
@@ -379,6 +576,13 @@ func addChartFile(tw *tar.Writer, source *misc.ChartSource, name, archiveName st
 		return err
 	}
 	header.Name = archiveName
+	header.ModTime = time.Time{}
+	header.AccessTime = time.Time{}
+	header.ChangeTime = time.Time{}
+	header.Uid = 0
+	header.Gid = 0
+	header.Uname = ""
+	header.Gname = ""
 	if err := tw.WriteHeader(header); err != nil {
 		return err
 	}

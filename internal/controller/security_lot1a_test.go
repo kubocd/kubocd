@@ -695,7 +695,7 @@ func TestMissingConnectionsEventIsDeduplicatedAcrossRepeatedReconciles(t *testin
       namespace: platform
       name: private-pg`, "")
 
-	bed := newReleaseTestbed(t, pkg, "", afterRenderContext)
+	bed := newReleaseTestbed(t, pkg, "", afterRenderContext, withConnectionsGate)
 	first := bed.reconcile(t)
 	if first.err != nil || bed.phase(t) != kv1alpha1.ReleasePhaseWaitInputConnections {
 		t.Fatalf("first reconcile: err=%v phase=%q", first.err, bed.phase(t))
@@ -734,11 +734,11 @@ func TestFullReconcileDeniedVsMissingCrossNamespaceConnectionParity(t *testing.T
 		},
 	}
 
-	missingBed := newReleaseTestbed(t, pkg, "", afterRenderContext)
+	missingBed := newReleaseTestbed(t, pkg, "", afterRenderContext, withConnectionsGate)
 	missingGot := missingBed.reconcile(t)
 	missingRel := getDemo(t, missingBed)
 
-	deniedBed := newReleaseTestbed(t, pkg, "", afterRenderContext, withObjects(t, deniedConn))
+	deniedBed := newReleaseTestbed(t, pkg, "", afterRenderContext, withConnectionsGate, withObjects(t, deniedConn))
 	deniedGot := deniedBed.reconcile(t)
 	deniedRel := getDemo(t, deniedBed)
 
@@ -788,7 +788,7 @@ func TestSyncOwnedOutputConnectionGrantsRunsBeforeSuspendDurationFailureAndOrpha
 			},
 		}
 		manifest := fmt.Sprintf(afterRenderPackage, fmt.Sprintf(outputPackage, databaseContract, kv1alpha1.KindConnection, ""), "")
-		bed := newReleaseTestbed(t, manifest, "", afterRenderContext, withObjects(t, readyHelmRelease(), conn))
+		bed := newReleaseTestbed(t, manifest, "", afterRenderContext, withConnectionsGate, withObjects(t, readyHelmRelease(), conn))
 
 		rel := getDemo(t, bed)
 		rel.Spec.Suspended = true
@@ -824,7 +824,7 @@ func TestSyncOwnedOutputConnectionGrantsRunsBeforeSuspendDurationFailureAndOrpha
 		stuckHR := readyHelmRelease()
 		stuckHR.Finalizers = []string{"test.kubocd.io/stuck"}
 		manifest := fmt.Sprintf(afterRenderPackage, fmt.Sprintf(outputPackage, databaseContract, kv1alpha1.KindConnection, ""), "")
-		bed := newReleaseTestbed(t, manifest, "", afterRenderContext, withObjects(t, stuckHR, conn))
+		bed := newReleaseTestbed(t, manifest, "", afterRenderContext, withConnectionsGate, withObjects(t, stuckHR, conn))
 
 		rel := getDemo(t, bed)
 		rel.Finalizers = []string{global.FinalizerName}
@@ -862,7 +862,7 @@ func TestSyncOwnedOutputConnectionGrantsRunsBeforeSuspendDurationFailureAndOrpha
 			},
 		}
 		manifest := fmt.Sprintf(afterRenderPackage, fmt.Sprintf(outputPackage, databaseContract, kv1alpha1.KindConnection, ""), "")
-		bed := newReleaseTestbed(t, manifest, "", afterRenderContext, withObjects(t, readyHelmRelease(), conn))
+		bed := newReleaseTestbed(t, manifest, "", afterRenderContext, withConnectionsGate, withObjects(t, readyHelmRelease(), conn))
 
 		rel := getDemo(t, bed)
 		if err := json.Unmarshal([]byte(`"9999999h"`), &rel.Spec.Package.Interval); err != nil {
@@ -896,7 +896,7 @@ func TestSyncOwnedOutputConnectionGrantsRunsBeforeSuspendDurationFailureAndOrpha
 			},
 		}
 		manifest := fmt.Sprintf(afterRenderPackage, fmt.Sprintf(outputPackage, databaseContract, kv1alpha1.KindConnection, ""), "")
-		bed := newReleaseTestbed(t, manifest, "", afterRenderContext, withObjects(t, readyHelmRelease(), conn))
+		bed := newReleaseTestbed(t, manifest, "", afterRenderContext, withConnectionsGate, withObjects(t, readyHelmRelease(), conn))
 
 		rel := getDemo(t, bed)
 		rel.Spec.Dependencies = []string{"missing-role"}
@@ -928,7 +928,7 @@ func TestOutputAllowedNamespacesValidationAndOrphanUIDChecks(t *testing.T) {
 
 	t.Run("outputs rendering null still rejects non-empty outputAllowedNamespaces as unknown key", func(t *testing.T) {
 		nullOutputsPkg := fmt.Sprintf(afterRenderPackage, "outputs: \"null\"", "")
-		bed := newReleaseTestbed(t, nullOutputsPkg, "", afterRenderContext, withObjects(t, readyHelmRelease()))
+		bed := newReleaseTestbed(t, nullOutputsPkg, "", afterRenderContext, withConnectionsGate, withObjects(t, readyHelmRelease()))
 
 		rel := getDemo(t, bed)
 		rel.Spec.OutputAllowedNamespaces = map[string]kv1alpha1.AllowedNamespaces{
@@ -961,7 +961,7 @@ func TestOutputAllowedNamespacesValidationAndOrphanUIDChecks(t *testing.T) {
 			},
 		}
 		manifest := fmt.Sprintf(afterRenderPackage, fmt.Sprintf(outputPackage, databaseContract, kv1alpha1.KindConnection, ""), "")
-		bed := newReleaseTestbed(t, manifest, "", afterRenderContext, withObjects(t, readyHelmRelease(), conn))
+		bed := newReleaseTestbed(t, manifest, "", afterRenderContext, withConnectionsGate, withObjects(t, readyHelmRelease(), conn))
 
 		rel := getDemo(t, bed)
 		rel.Spec.OutputAllowedNamespaces = map[string]kv1alpha1.AllowedNamespaces{
@@ -998,7 +998,7 @@ func TestOutputAllowedNamespacesValidationAndOrphanUIDChecks(t *testing.T) {
 			},
 		}
 		manifest := fmt.Sprintf(afterRenderPackage, fmt.Sprintf(outputPackage, databaseContract, kv1alpha1.KindConnection, ""), "")
-		bed := newReleaseTestbed(t, manifest, "", afterRenderContext, withObjects(t, readyHelmRelease(), conn))
+		bed := newReleaseTestbed(t, manifest, "", afterRenderContext, withConnectionsGate, withObjects(t, readyHelmRelease(), conn))
 
 		rel := getDemo(t, bed)
 		rel.Spec.OutputAllowedNamespaces = make(map[string]kv1alpha1.AllowedNamespaces, kv1alpha1.MaxOutputAllowedNamespaces+1)
@@ -1034,7 +1034,7 @@ func TestOutputAllowedNamespacesValidationAndOrphanUIDChecks(t *testing.T) {
 			},
 		}
 		manifest := fmt.Sprintf(afterRenderPackage, fmt.Sprintf(outputPackage, databaseContract, kv1alpha1.KindConnection, ""), "")
-		bed := newReleaseTestbed(t, manifest, "", afterRenderContext, withObjects(t, readyHelmRelease(), conn))
+		bed := newReleaseTestbed(t, manifest, "", afterRenderContext, withConnectionsGate, withObjects(t, readyHelmRelease(), conn))
 
 		rel := getDemo(t, bed)
 		rel.Spec.OutputAllowedNamespaces = map[string]kv1alpha1.AllowedNamespaces{
@@ -1100,7 +1100,7 @@ func TestOutputAllowedNamespacesValidationAndOrphanUIDChecks(t *testing.T) {
 
 		manifest := fmt.Sprintf(afterRenderPackage, "", "")
 		bed := newReleaseTestbed(t, manifest, "", afterRenderContext,
-			withObjects(t, readyHelmRelease(), ownedOrphan, foreignOrphan), recordDeletes)
+			withConnectionsGate, withObjects(t, readyHelmRelease(), ownedOrphan, foreignOrphan), recordDeletes)
 		got := bed.reconcile(t)
 		if got.err != nil {
 			t.Fatalf("reconcile failed: %v", got.err)
@@ -1261,7 +1261,10 @@ func TestContextAllowedNamespacesIsolationInComputeContextAndContextReconciler(t
 			Status: kv1alpha1.ContextStatus{Phase: kv1alpha1.ContextPhaseReady},
 		}
 		cl := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(ctxA, ctxB, ctxC).WithObjects(ctxA, ctxB, ctxC).Build()
-		cycle := parentCycle(context.Background(), cl, ctxA)
+		cycle, _, err := parentCycle(context.Background(), cl, ctxA)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
 		want := "tenant-a:a -> tenant-b:b -> tenant-b:c -> tenant-a:a"
 		if cycle != want {
 			t.Fatalf("parentCycle = %q, want %q", cycle, want)
@@ -1534,7 +1537,7 @@ func TestClaimHardeningRejectsInvalidTargetConnectionAndStaleConnectionAndUsesUI
 			})
 		}
 
-		bed := newReleaseTestbed(t, claimPackage, `{"db": {"provisioner": "postgresql", "requirements": {"dbName": "a"}}}`, "", checkClaimPreconditions)
+		bed := newReleaseTestbed(t, claimPackage, `{"db": {"provisioner": "postgresql", "requirements": {"dbName": "a"}}}`, "", withConnectionsGate, checkClaimPreconditions)
 		if got := bed.reconcile(t); got.err != nil {
 			t.Fatalf("initial claim creation failed: %v", got.err)
 		}

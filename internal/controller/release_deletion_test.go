@@ -331,7 +331,7 @@ func TestReconcileDeleteWritesStatusOncePerPassAndReportsErrors(t *testing.T) {
 		},
 		"step 2 error writes status once and emits DeletionError event": {
 			options: func(t *testing.T) []func(*ReleaseReconciler) {
-				return []func(*ReleaseReconciler){refuseClaimList}
+				return []func(*ReleaseReconciler){withConnectionsGate, refuseClaimList}
 			},
 			wantUpdates:   1,
 			wantErr:       "could not list the Claims of the Release: the API server answered Forbidden, " + objectWithheld,

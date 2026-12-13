@@ -46,8 +46,12 @@ func TestATemplateRendersUpToTheLimitAndNoMore(t *testing.T) {
 	}
 	for name, build := range cases {
 		t.Run(name, func(t *testing.T) {
+			funcs := ReleaseFunctions()
+			if name == "writes added up" {
+				funcs = PackageFunctions(false)
+			}
 			text, model := build(0)
-			tt, err := New("", text, "", ReleaseFunctions())
+			tt, err := New("", text, "", funcs)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -56,7 +60,7 @@ func TestATemplateRendersUpToTheLimitAndNoMore(t *testing.T) {
 				t.Fatalf("got %d bytes and the error %v, want %d bytes", len(got), err, maxRenderedText)
 			}
 			text, model = build(1)
-			if tt, err = New("", text, "", ReleaseFunctions()); err != nil {
+			if tt, err = New("", text, "", funcs); err != nil {
 				t.Fatal(err)
 			}
 			_, err = tt.RenderToText(model)
@@ -89,10 +93,13 @@ func TestAMapRendersUpToTheLimitAndNoMore(t *testing.T) {
 func TestARenderStopsAtTheLimit(t *testing.T) {
 	const piece = 1024
 	calls := 0
-	functions := Functions{funcs: withFunction(releaseFunctions.funcs, "piece", func() string {
-		calls++
-		return strings.Repeat("a", piece)
-	})}
+	functions := Functions{
+		funcs: withFunction(packageFunctions.funcs, "piece", func() string {
+			calls++
+			return strings.Repeat("a", piece)
+		}),
+		tier: tierPackage,
+	}
 	tt, err := New("", "{{ range 10000 }}{{ piece }}{{ end }}", "", functions)
 	if err != nil {
 		t.Fatal(err)
@@ -114,7 +121,7 @@ func TestUntilBuildsUpToTheLimitEitherWay(t *testing.T) {
 	}
 	const refusal = "line 1, column 4: error calling until: until: the count is beyond the limit of 10000"
 	for _, count := range []string{"10001", "-10001"} {
-		tt, err := New("", "{{ until "+count+" | len }}", "", ReleaseFunctions())
+		tt, err := New("", "{{ until "+count+" | len }}", "", PackageFunctions(false))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -126,19 +133,20 @@ func TestUntilBuildsUpToTheLimitEitherWay(t *testing.T) {
 }
 
 const (
-	amplifierWidthKey     = "width"
-	amplifierCountKey     = "count"
-	seqFunctionName       = "seq"
-	untilStepFunctionName = "untilStep"
-	repeatFunctionName    = "repeat"
-	nindentFunctionName   = "nindent"
-	amplifierSourceKey    = "source"
-	amplifierSourceCanary = "source-canary"
-	indentFunctionName    = "indent"
+	amplifierWidthKey      = "width"
+	amplifierCountKey      = "count"
+	seqFunctionName        = "seq"
+	untilStepFunctionName  = "untilStep"
+	repeatFunctionName     = "repeat"
+	nindentFunctionName    = "nindent"
+	amplifierSourceKey     = "source"
+	amplifierSourceCanary  = "source-canary"
+	indentFunctionName     = "indent"
+	packageFunctionSetName = "package"
 )
 
 var amplifierFunctionSets = map[string]Functions{
-	"release": ReleaseFunctions(), "package": PackageFunctions(false), "package with DNS": PackageFunctions(true),
+	packageFunctionSetName: PackageFunctions(false), "package with DNS": PackageFunctions(true),
 }
 
 func checkTemplateAmplifier(t *testing.T, name, call string, model map[string]interface{}, want string, refused bool) {

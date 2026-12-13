@@ -10,7 +10,6 @@ import (
 	"reflect"
 
 	"github.com/go-logr/logr"
-	"github.com/xeipuuv/gojsonschema"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
@@ -63,7 +62,7 @@ func (r *ConnectionReconciler) reconcile2(ctx context.Context, req ctrl.Request,
 	connection.Status.ObservedGeneration = connection.Generation
 
 	if err := kv1alpha1.ValidateAllowedNamespaces(connection.Spec.AllowedNamespaces); err != nil {
-		message := err.Error()
+		message := truncateStatusMessage(err.Error())
 		if connection.Status.Message != message {
 			r.Event(connection, "Warning", "Status", message)
 		}
@@ -90,7 +89,7 @@ func (r *ConnectionReconciler) reconcile2(ctx context.Context, req ctrl.Request,
 				finalError = nil
 			} else {
 				connection.Status.Phase = kv1alpha1.ConnectionPhaseError
-				message := err.Error()
+				message := truncateStatusMessage(err.Error())
 				if connection.Status.Message != message {
 					r.Event(connection, "Warning", "Status", message)
 				}
@@ -100,7 +99,7 @@ func (r *ConnectionReconciler) reconcile2(ctx context.Context, req ctrl.Request,
 		} else {
 			if err := checkConnection(contract, connection); err != nil {
 				logger.V(0).Error(err, "unable to validate connection", "connection", req.String())
-				message := err.Error()
+				message := truncateStatusMessage(err.Error())
 				if connection.Status.Message != message {
 					r.Event(connection, "Warning", "Status", message)
 				}
@@ -212,7 +211,7 @@ func checkConnection(contract kv1alpha1.ContractFacade, connection *kv1alpha1.Co
 	}
 	values = misc.MergeMaps(defaultValue, values)
 	// Must check against contract schema
-	validate, err := goSchema.Validate(gojsonschema.NewGoLoader(values))
+	validate, err := goSchema.Validate(values)
 	if err != nil {
 		return errors.New("unable to check connection values against the contract")
 	}

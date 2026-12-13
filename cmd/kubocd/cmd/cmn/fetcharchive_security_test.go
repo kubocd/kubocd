@@ -20,6 +20,7 @@ package cmn
 import (
 	"archive/tar"
 	"compress/gzip"
+	"fmt"
 	"io"
 	"os"
 	"os/exec"
@@ -59,11 +60,13 @@ func sourceHelm(t *testing.T, script string) string {
 	bin := t.TempDir()
 	marker := filepath.Join(t.TempDir(), "helm-called")
 	name := filepath.Join(bin, "helm")
-	sourceWrite(t, name, "#!/bin/sh\nset -eu\nprintf '%s' \"$3\" > \"$HELM_MARKER\"\n"+script+"\n")
+	header := fmt.Sprintf("#!/bin/sh\nset -eu\n"+
+		"if [ \"${3:-}\" = \"--\" ]; then\n  set -- \"$1\" \"$2\" \"$4\"\nfi\n"+
+		"printf '%%s' \"$3\" > %q\n", marker)
+	sourceWrite(t, name, header+script+"\n")
 	if err := os.Chmod(name, 0700); err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("HELM_MARKER", marker)
 	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
 	return marker
 }
@@ -196,8 +199,10 @@ func TestGitDependencyClosure(t *testing.T) {
 				"dependencies:\n- name: leaf\n  version: 0.1.0\n  repository: '"+ref+"'\n")
 			sourceLink(t, "/not-present", filepath.Join(repo, "docs", "bad"))
 			sourceRepo(t, repo)
-			marker := sourceHelm(t, ":")
-			archive, err := getHelmChartArchiveFromGit("", repo, "main", "", "apps/main", "main", t.TempDir(), nil)
+			marker := sourceHelm(t,
+				`test -f "$3/../../libs/common/Chart.yaml" && test -f "$3/../../libs/space %2e leaf/Chart.yaml"`)
+			workDir := t.TempDir()
+			archive, err := getHelmChartArchiveFromGit("", repo, "main", "", "apps/main", "main", workDir, nil)
 			if hostile {
 				sourceRefused(t, err, marker, "local chart dependency")
 				return
@@ -209,10 +214,8 @@ func TestGitDependencyClosure(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			for _, name := range []string{"../../libs/common/Chart.yaml", "../../libs/space %2e leaf/Chart.yaml"} {
-				if _, err := os.Stat(filepath.Join(string(staged), name)); err != nil {
-					t.Fatalf("local dependency closure was not staged: %v", err)
-				}
+			if _, err := os.Stat(string(staged)); !os.IsNotExist(err) {
+				t.Fatalf("expected git staging directory %q to be cleaned up on return, stat err=%v", staged, err)
 			}
 			if sourceContents(t, archive)["main/values.yaml"] != "healthy: true\n" {
 				t.Fatal("chart payload changed")
@@ -328,8 +331,7 @@ func TestGeneratedChartTreeIsValidated(t *testing.T) {
 			if target == "/outside" {
 				target = outside
 			}
-			t.Setenv("GENERATED_TARGET", target)
-			sourceHelm(t, "mkdir -p \"$3/charts\"\nln -s \"$GENERATED_TARGET\" \"$3/charts/generated\"")
+			sourceHelm(t, fmt.Sprintf("mkdir -p \"$3/charts\"\nln -s %q \"$3/charts/generated\"", target))
 			_, err := getHelmCharArchiveFromLocal("", chart, "main", t.TempDir())
 			if err == nil || !strings.Contains(err.Error(), "generated chart path") {
 				t.Fatalf("generated link was not refused: %v", err)

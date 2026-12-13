@@ -20,6 +20,7 @@ import (
 	"archive/tar"
 	"bytes"
 	"compress/gzip"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -27,6 +28,7 @@ import (
 )
 
 type Reader struct {
+	ctx         context.Context
 	gzip        *gzip.Reader
 	tar         *tar.Reader
 	stream      *streamReader
@@ -38,6 +40,16 @@ type Reader struct {
 }
 
 func New(input io.Reader, options ...*Limits) (*Reader, error) {
+	return NewWithContext(context.Background(), input, options...)
+}
+
+func NewWithContext(ctx context.Context, input io.Reader, options ...*Limits) (*Reader, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	limits, err := resolve(options)
 	if err != nil {
 		return nil, err
@@ -46,14 +58,14 @@ func New(input io.Reader, options ...*Limits) (*Reader, error) {
 	if err != nil {
 		return nil, archiveError(err)
 	}
-	r := &Reader{gzip: gz, budget: budget{limits: limits}, directories: make(map[string]bool)}
-	r.stream = &streamReader{input: gz, budget: &r.budget, requireEnd: true}
+	r := &Reader{ctx: ctx, gzip: gz, budget: budget{limits: limits}, directories: make(map[string]bool)}
+	r.stream = &streamReader{ctx: ctx, input: gz, budget: &r.budget, requireEnd: true}
 	r.tar = tar.NewReader(r.stream)
 	return r, nil
 }
 
 func archiveError(err error) error {
-	if err == nil || errors.Is(err, ErrLimit) {
+	if err == nil || errors.Is(err, ErrLimit) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return err
 	}
 	return fmt.Errorf("read archive: %w", err)
@@ -113,6 +125,11 @@ func (r *Reader) account(h *tar.Header) error {
 }
 
 func (r *Reader) Read(p []byte) (int, error) {
+	if r.ctx != nil {
+		if err := r.ctx.Err(); err != nil {
+			return 0, err
+		}
+	}
 	n, err := r.tar.Read(p)
 	if err != nil && err != io.EOF {
 		return n, archiveError(err)
@@ -130,6 +147,22 @@ func (r *Reader) CopyMetadata(out io.Writer) error {
 }
 
 func (r *Reader) ReserveListing(n int64) error { return r.budget.reserveListing(n) }
+
+// Stats summarizes cumulative bytes and entries consumed by a Reader.
+type Stats struct {
+	StreamBytes  int64
+	ContentBytes int64
+	Entries      int64
+}
+
+// Stats returns the stream bytes, content bytes, and entry count consumed so far.
+func (r *Reader) Stats() Stats {
+	return Stats{
+		StreamBytes:  r.budget.stream,
+		ContentBytes: r.budget.content,
+		Entries:      r.budget.entries,
+	}
+}
 
 func (r *Reader) finish() error {
 	r.stream.requireEnd = false
@@ -151,6 +184,7 @@ func (r *Reader) finish() error {
 }
 
 type streamReader struct {
+	ctx        context.Context
 	input      io.Reader
 	budget     *budget
 	requireEnd bool
@@ -158,6 +192,11 @@ type streamReader struct {
 }
 
 func (r *streamReader) Read(p []byte) (int, error) {
+	if r.ctx != nil {
+		if err := r.ctx.Err(); err != nil {
+			return 0, err
+		}
+	}
 	if len(p) == 0 {
 		return 0, nil
 	}

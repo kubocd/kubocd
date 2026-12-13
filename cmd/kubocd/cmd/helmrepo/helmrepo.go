@@ -18,22 +18,190 @@ package helmrepo
 
 import (
 	"bytes"
+	"context"
+	"errors"
 	"fmt"
 	"io"
 	"kubocd/cmd/kubocd/cmd/tgz"
 	"kubocd/internal/archiveio"
 	"kubocd/internal/misc"
 	"log/slog"
+	"net/http"
+	"net/url"
+	"os"
 	"path"
+	"path/filepath"
 	"sort"
 	"strings"
+	"time"
 
 	helmclient "github.com/mittwald/go-helm-client"
-	"helm.sh/helm/v4/pkg/action"
 	chart "helm.sh/helm/v4/pkg/chart/v2"
+	"helm.sh/helm/v4/pkg/downloader"
+	"helm.sh/helm/v4/pkg/getter"
+	"helm.sh/helm/v4/pkg/registry"
 	"helm.sh/helm/v4/pkg/repo/v1"
 	"sigs.k8s.io/yaml"
 )
+
+const (
+	helmRepoTimeout          = 5 * time.Minute
+	maxHelmRepoResponseBytes = 256 << 20 // 256 MiB
+)
+
+func redactURL(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return "<redacted-url>"
+	}
+	u.User = nil
+	u.RawQuery = ""
+	return u.String()
+}
+
+type boundedHTTPGetter struct {
+	timeout  time.Duration
+	maxBytes int64
+}
+
+func (g *boundedHTTPGetter) Get(href string, _ ...getter.Option) (*bytes.Buffer, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), g.timeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, href, nil)
+	if err != nil {
+		return nil, fmt.Errorf("failed to prepare request for %s", redactURL(href))
+	}
+	client := &http.Client{Timeout: g.timeout}
+	resp, err := client.Do(req)
+	if err != nil {
+		var urlErr *url.Error
+		if errors.As(err, &urlErr) {
+			return nil, fmt.Errorf("failed to fetch %s: %w", redactURL(href), urlErr.Err)
+		}
+		return nil, fmt.Errorf("failed to fetch %s: %w", redactURL(href), err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("failed to fetch %s: %s", redactURL(href), resp.Status)
+	}
+	if resp.ContentLength > g.maxBytes {
+		return nil, fmt.Errorf("helm repository response exceeds %d bytes", g.maxBytes)
+	}
+	var buf bytes.Buffer
+	n, err := io.Copy(&buf, io.LimitReader(resp.Body, g.maxBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if n > g.maxBytes {
+		return nil, fmt.Errorf("helm repository response exceeds %d bytes", g.maxBytes)
+	}
+	return &buf, nil
+}
+
+type boundedRoundTripper struct {
+	base     http.RoundTripper
+	maxBytes int64
+}
+
+func (rt *boundedRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	base := rt.base
+	if base == nil {
+		base = http.DefaultTransport
+	}
+	resp, err := base.RoundTrip(req)
+	if err != nil {
+		return nil, err
+	}
+	if resp.ContentLength > rt.maxBytes {
+		_ = resp.Body.Close()
+		return nil, fmt.Errorf("helm OCI response exceeds %d bytes", rt.maxBytes)
+	}
+	resp.Body = &boundedReadCloser{rc: resp.Body, remaining: rt.maxBytes, maxBytes: rt.maxBytes}
+	return resp, nil
+}
+
+type boundedReadCloser struct {
+	rc        io.ReadCloser
+	remaining int64
+	maxBytes  int64
+}
+
+func (b *boundedReadCloser) Read(p []byte) (int, error) {
+	if b.remaining <= 0 {
+		var probe [1]byte
+		n, err := b.rc.Read(probe[:])
+		if n > 0 {
+			return 0, fmt.Errorf("helm OCI response exceeds %d bytes", b.maxBytes)
+		}
+		if err != nil {
+			return 0, err
+		}
+		return 0, io.EOF
+	}
+	if int64(len(p)) > b.remaining {
+		p = p[:b.remaining]
+	}
+	n, err := b.rc.Read(p)
+	b.remaining -= int64(n)
+	return n, err
+}
+
+func (b *boundedReadCloser) Close() error {
+	return b.rc.Close()
+}
+
+type boundedOCIGetter struct {
+	inner    getter.Getter
+	maxBytes int64
+}
+
+func (g *boundedOCIGetter) Get(href string, options ...getter.Option) (*bytes.Buffer, error) {
+	buf, err := g.inner.Get(href, options...)
+	if err != nil {
+		return nil, err
+	}
+	if buf != nil && int64(buf.Len()) > g.maxBytes {
+		return nil, fmt.Errorf("helm OCI response exceeds %d bytes", g.maxBytes)
+	}
+	return buf, nil
+}
+
+func newBoundedOCIGetter(maxBytes int64, options ...getter.Option) (getter.Getter, error) {
+	regClient, err := registry.NewClient(
+		registry.ClientOptHTTPClient(&http.Client{
+			Timeout:   helmRepoTimeout,
+			Transport: &boundedRoundTripper{base: http.DefaultTransport, maxBytes: maxBytes},
+		}),
+	)
+	if err != nil {
+		return nil, err
+	}
+	opts := make([]getter.Option, 0, len(options)+2)
+	opts = append(opts, options...)
+	opts = append(opts, getter.WithTimeout(helmRepoTimeout), getter.WithRegistryClient(regClient))
+	inner, err := getter.NewOCIGetter(opts...)
+	if err != nil {
+		return nil, err
+	}
+	return &boundedOCIGetter{inner: inner, maxBytes: maxBytes}, nil
+}
+
+func helmRepoProviders() getter.Providers {
+	return getter.Providers{
+		{
+			Schemes: []string{"http", "https"},
+			New: func(_ ...getter.Option) (getter.Getter, error) {
+				return &boundedHTTPGetter{timeout: helmRepoTimeout, maxBytes: maxHelmRepoResponseBytes}, nil
+			},
+		},
+		{
+			Schemes: []string{registry.OCIScheme},
+			New: func(options ...getter.Option) (getter.Getter, error) {
+				return newBoundedOCIGetter(maxHelmRepoResponseBytes, options...)
+			},
+		},
+	}
+}
 
 type Operation struct {
 	ArchiveLimits *archiveio.Limits
@@ -144,6 +312,11 @@ func SetupHelmRepo(op *Operation, repoName string) (loc string, helmClient helmc
 	if err != nil {
 		return loc, nil, err
 	}
+	concrete, ok := helmClient.(*helmclient.HelmClient)
+	if !ok {
+		return loc, nil, fmt.Errorf("unexpected helm client type %T: cannot install bounded providers", helmClient)
+	}
+	concrete.Providers = helmRepoProviders()
 
 	chartRepo := repo.Entry{
 		Name: repoName,
@@ -191,9 +364,35 @@ func loadChartIndex(data []byte, source string) (*repo.IndexFile, error) {
 	return i, nil
 }
 
-func GetChartArchiveFromHelmRepo(printPrefix string, helmClient helmclient.Client, repoName string, op *Operation) (chart *chart.Chart, archive string, err error) {
+func GetChartArchiveFromHelmRepo(
+	printPrefix string, helmClient helmclient.Client, repoName string, op *Operation,
+) (*chart.Chart, string, error) {
 	fmt.Printf("%sFetching chart %s:%s...\n", printPrefix, op.ChartName, op.ChartVersion)
-	return helmClient.GetChart(fmt.Sprintf("%s/%s", repoName, op.ChartName), &action.ChartPathOptions{Version: op.ChartVersion})
+	settings := helmClient.GetSettings()
+	if settings == nil {
+		return nil, "", fmt.Errorf("helm client settings are not initialized")
+	}
+	if err := os.MkdirAll(settings.RepositoryCache, 0o700); err != nil {
+		return nil, "", err
+	}
+	dl := downloader.ChartDownloader{
+		Out:              io.Discard,
+		Getters:          helmRepoProviders(),
+		Options:          []getter.Option{getter.WithTimeout(helmRepoTimeout)},
+		RepositoryConfig: settings.RepositoryConfig,
+		RepositoryCache:  settings.RepositoryCache,
+		ContentCache:     settings.ContentCache,
+	}
+	ref := fmt.Sprintf("%s/%s", repoName, op.ChartName)
+	filename, _, err := dl.DownloadToCache(ref, strings.TrimSpace(op.ChartVersion))
+	if err != nil {
+		return nil, "", err
+	}
+	absPath, err := filepath.Abs(filename)
+	if err != nil {
+		return nil, filename, err
+	}
+	return nil, absPath, nil
 }
 
 func dumpChartAt(source misc.RootedDir, name string, op *Operation) error {

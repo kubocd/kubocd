@@ -6,7 +6,6 @@ import (
 	kv1alpha1 "kubocd/api/v1alpha1"
 	"kubocd/internal/kubopackage"
 	"sort"
-	"strings"
 
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -210,18 +209,9 @@ func bimFilterConnection(ctx context.Context, helper BuildInputModelHelper, cons
 	}
 	if len(electedConnections) == 0 {
 		if !input.Optional {
-			var mess string
-			if input.ReleaseRef.Name != "" {
-				mess = fmt.Sprintf("input#%d: Waiting for connection from release '%s:%s'", idx+1, input.ReleaseRef.Namespace, input.ReleaseRef.Name)
-			} else if input.ConnectionRef.Name != "" {
-				mess = fmt.Sprintf("input#%d: Waiting for connection '%s:%s'", idx+1, input.ConnectionRef.Namespace, input.ConnectionRef.Name)
-			} else if input.GetContractLookupNamespace() != "" {
-				mess = fmt.Sprintf("input#%d: Waiting for a connection with contract '%s' in namespace '%s'", idx+1, input.Contract, input.GetContractLookupNamespace())
-			} else {
-				mess = fmt.Sprintf("input#%d: Waiting for a connection with contract '%s'", idx+1, input.Contract)
-			}
+			mess := fmt.Sprintf("input#%d: waiting for connection", idx+1)
 			if len(possibleConnectionNames) > 0 {
-				mess = fmt.Sprintf("%s  (%s not ready)", mess, strings.Join(possibleConnectionNames, ", "))
+				mess = fmt.Sprintf("input#%d: waiting for connection (not ready)", idx+1)
 			}
 			resultCollector.Messages = append(resultCollector.Messages, mess)
 		}
@@ -229,7 +219,7 @@ func bimFilterConnection(ctx context.Context, helper BuildInputModelHelper, cons
 	}
 	if !input.AllowMultiple {
 		if len(possibleConnectionNames) > 1 {
-			resultCollector.Messages = append(resultCollector.Messages, fmt.Sprintf("input#%d: Too many possible connections: %s", idx+1, strings.Join(possibleConnectionNames, ",")))
+			resultCollector.Messages = append(resultCollector.Messages, fmt.Sprintf("input#%d: multiple matching connections", idx+1))
 			return nil
 		}
 		values, err := parseValue(idx, electedConnections[0])

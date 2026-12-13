@@ -82,11 +82,11 @@ func isolationModel() map[string]interface{} {
 func TestEachExecutionWorksOnItsOwnCopy(t *testing.T) {
 	writer, err := New("", `{{ $_ := set .Parameters.labels "team" "changed" }}{{ $_ := set . "added" 1 }}`+
 		`{{ $_ := set (index .Entries 0) "k" "changed" }}{{ sortAlpha .Secrets | toJson }} `+
-		`{{ .Parameters.labels.team }} {{ .added }} {{ (index .Entries 0).k }}`, "", ReleaseFunctions())
+		`{{ .Parameters.labels.team }} {{ .added }} {{ (index .Entries 0).k }}`, "", PackageFunctions(false))
 	if err != nil {
 		t.Fatal(err)
 	}
-	reader, err := New("", `{{ toJson .Secrets }} {{ .Parameters.labels.team }} {{ .added }} {{ (index .Entries 0).k }}`, "", ReleaseFunctions())
+	reader, err := New("", `{{ toJson .Secrets }} {{ .Parameters.labels.team }} {{ .added }} {{ (index .Entries 0).k }}`, "", PackageFunctions(false))
 	if err != nil {
 		t.Fatal(err)
 	}

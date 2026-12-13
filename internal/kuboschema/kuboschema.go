@@ -36,33 +36,36 @@ func Kubo2openAPI(schema KuboSchema, additionalProperties bool) (map[string]inte
 	}
 	_, ok := schema["$schema"]
 	if ok {
-		// It is already an openAPI schema
+		// It is already an openAPI schema: shape claims first, then compile through
+		// the single Schema facade so every consumer sees the validated decoded tree.
 		shapeClaims(schema)
-		return schema, nil
+		compiled, err := CompileSchema(schema)
+		if err != nil {
+			return nil, err
+		}
+		return compiled.Decoded(), nil
 	}
-	//_, ok = schema["properties"]
-	//if !ok {
-	//	_, ok = schema["type"]
-	//	if !ok {
-	//		// 'properties' envelope is by default
-	//		s2 := make(map[string]interface{})
-	//		s2["properties"] = schema
-	//		schema = s2
-	//	}
-	//}
-	//_, ok = schema["properties"]
-	//if !ok {
-	//	return nil, fmt.Errorf("schema does not look like a KuboCD one. (does not contain 'properties')")
-	//}
-	node, _, err := handleNode("", schema, additionalProperties)
+	nodes := 0
+	node, _, err := handleNode("", schema, additionalProperties, 0, &nodes)
 	if err != nil {
 		return nil, err
 	}
 	node["$schema"] = "http://json-schema.org/schema#"
-	return node, nil
+	compiled, err := CompileSchema(node)
+	if err != nil {
+		return nil, err
+	}
+	return compiled.Decoded(), nil
 }
 
-func handleNode(path string, node2 map[string]interface{}, additionalProperties bool) (openAPI map[string]interface{}, required bool, err error) {
+func handleNode(path string, node2 map[string]interface{}, additionalProperties bool, depth int, nodes *int) (openAPI map[string]interface{}, required bool, err error) {
+	if depth > MaxSchemaDepth {
+		return nil, false, fmt.Errorf("schema exceeds maximum nesting depth of %d", MaxSchemaDepth)
+	}
+	*nodes++
+	if *nodes > MaxSchemaNodes {
+		return nil, false, fmt.Errorf("schema exceeds maximum node limit of %d", MaxSchemaNodes)
+	}
 	node := maps.Clone(node2)
 	// Lookup type
 	t, ok := node["type"]
@@ -111,49 +114,7 @@ func handleNode(path string, node2 map[string]interface{}, additionalProperties 
 		}
 		return node, required, nil
 	case "object":
-		required, err := handleRequired(node)
-		if err != nil {
-			return nil, false, fmt.Errorf("node '%s': %w", path, err)
-		}
-		openApiProperties := make(map[string]interface{})
-		openApiRequired := make([]string, 0)
-		kuboProperties, ok := node["properties"]
-		if !ok {
-			return nil, false, fmt.Errorf("missing 'properties' attribute for node '%s'", path)
-		}
-		addProps, ok := node["additionalProperties"]
-		if ok {
-			_, ok = addProps.(bool)
-			if !ok {
-				return nil, false, fmt.Errorf("invalud 'additionalProperties' attribute for node '%s' (type is not a boolean)", path)
-			}
-			additionalProperties = addProps.(bool)
-		}
-
-		kuboPropertiesMap, ok := kuboProperties.(map[string]interface{})
-		if !ok {
-			return nil, false, fmt.Errorf("invalid 'properties' attribute for node '%s' (type is not a map)", path)
-		}
-		for k, v := range kuboPropertiesMap {
-			vMap, ok := v.(map[string]interface{})
-			if !ok {
-				return nil, false, fmt.Errorf("invalid 'properties.%s' value for node '%s' (type is not a map)", path, v)
-			}
-			openApiProperty, required, err := handleNode(path+"."+k, vMap, additionalProperties)
-			if err != nil {
-				return nil, false, err
-			}
-			if required {
-				openApiRequired = append(openApiRequired, k)
-			}
-			openApiProperties[k] = openApiProperty
-		}
-		object := node // make(map[string]interface{})
-		object["type"] = "object"
-		object["additionalProperties"] = additionalProperties
-		object["required"] = openApiRequired
-		object["properties"] = openApiProperties
-		return object, required, nil
+		return handleObjectNode(path, node, additionalProperties, depth, nodes)
 	case "array":
 		required, err := handleRequired(node)
 		if err != nil {
@@ -167,7 +128,7 @@ func handleNode(path string, node2 map[string]interface{}, additionalProperties 
 		if !ok {
 			return nil, false, fmt.Errorf("node '%s'.type is 'array', but 'items' property is not a map", path)
 		}
-		n, _, err := handleNode(path+".[]", itemsMap, additionalProperties)
+		n, _, err := handleNode(path+".[]", itemsMap, additionalProperties, depth+1, nodes)
 		if err != nil {
 			return nil, false, err
 		}
@@ -178,6 +139,51 @@ func handleNode(path string, node2 map[string]interface{}, additionalProperties 
 	default:
 		return nil, false, fmt.Errorf("%s: unknown type '%s'", path, typ)
 	}
+}
+
+func handleObjectNode(
+	path string, node map[string]interface{}, additionalProperties bool, depth int, nodes *int,
+) (map[string]interface{}, bool, error) {
+	required, err := handleRequired(node)
+	if err != nil {
+		return nil, false, fmt.Errorf("node '%s': %w", path, err)
+	}
+	openApiProperties := make(map[string]interface{})
+	openApiRequired := make([]string, 0)
+	kuboProperties, ok := node["properties"]
+	if !ok {
+		return nil, false, fmt.Errorf("missing 'properties' attribute for node '%s'", path)
+	}
+	if addProps, hasAdd := node["additionalProperties"]; hasAdd {
+		addBool, isBool := addProps.(bool)
+		if !isBool {
+			return nil, false, fmt.Errorf("invalud 'additionalProperties' attribute for node '%s' (type is not a boolean)", path)
+		}
+		additionalProperties = addBool
+	}
+	kuboPropertiesMap, ok := kuboProperties.(map[string]interface{})
+	if !ok {
+		return nil, false, fmt.Errorf("invalid 'properties' attribute for node '%s' (type is not a map)", path)
+	}
+	for k, v := range kuboPropertiesMap {
+		vMap, ok := v.(map[string]interface{})
+		if !ok {
+			return nil, false, fmt.Errorf("invalid 'properties.%s' value for node '%s' (type is not a map)", k, path)
+		}
+		openApiProperty, propReq, err := handleNode(path+"."+k, vMap, additionalProperties, depth+1, nodes)
+		if err != nil {
+			return nil, false, err
+		}
+		if propReq {
+			openApiRequired = append(openApiRequired, k)
+		}
+		openApiProperties[k] = openApiProperty
+	}
+	node["type"] = "object"
+	node["additionalProperties"] = additionalProperties
+	node["required"] = openApiRequired
+	node["properties"] = openApiProperties
+	return node, required, nil
 }
 
 func handleRequired(node map[string]interface{}) (bool, error) {

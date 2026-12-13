@@ -30,7 +30,7 @@ func TestCLIArchiveDefaultLimits(t *testing.T) {
 	t.Run("metadata", func(t *testing.T) {
 		data := testarchive.Gzip(t, testarchive.Raw(t, testarchive.Entry{
 			Name: "demo/Chart.yaml", Data: strings.Repeat("x", (1<<20)+1)}))
-		got, err := ExtractDataFromTgz(testarchive.Write(t, data), "Chart.yaml")
+		got, err := ExtractChartMetadataFromTgz(testarchive.Write(t, data))
 		if err == nil || got != nil || !strings.Contains(err.Error(), "archive metadata exceeds 1048576 bytes") {
 			t.Fatalf("oversized metadata was returned: %d bytes, %v", len(got), err)
 		}
@@ -56,21 +56,28 @@ func TestCLIArchiveDefaultLimits(t *testing.T) {
 func TestMetadataSearchValidatesRemainingArchive(t *testing.T) {
 	raw := testarchive.Raw(t, testarchive.Entry{Name: "demo/Chart.yaml", Data: "first"})
 	raw[1024] = 'x'
-	data, err := ExtractDataFromTgz(testarchive.Write(t, testarchive.Gzip(t, raw)), "Chart.yaml")
+	data, err := ExtractChartMetadataFromTgz(testarchive.Write(t, testarchive.Gzip(t, raw)))
 	if err == nil || data != nil {
 		t.Fatalf("metadata search ignored corrupt tail: %q, %v", data, err)
 	}
 }
 
-func TestMetadataSearchKeepsFirstMatch(t *testing.T) {
+func TestMetadataSearchRejectsMultipleTopLevelChartsAndShadowing(t *testing.T) {
 	raw := testarchive.Raw(t, testarchive.Entry{Name: "demo/Chart.yaml", Data: "first"},
 		testarchive.Entry{Name: "nested/Chart.yaml", Data: "second"})
 	name := testarchive.Write(t, testarchive.Gzip(t, raw))
-	data, err := ExtractDataFromTgz(name, "Chart.yaml")
-	if err != nil || !bytes.Equal(data, []byte("first")) {
-		t.Fatalf("first match changed: %q, %v", data, err)
+	_, err := ExtractChartMetadataFromTgz(name)
+	if err == nil || !strings.Contains(err.Error(), "multiple top-level Chart.yaml") {
+		t.Fatalf("multiple top-level Chart.yaml files should fail, got %v", err)
 	}
-	_, err = ExtractDataFromTgz(name, "missing.yaml")
+	exact := testarchive.Write(t, testarchive.Gzip(t, testarchive.Raw(t,
+		testarchive.Entry{Name: "decoy/original.yaml", Data: "decoy"},
+		testarchive.Entry{Name: "original.yaml", Data: "real"})))
+	data, err := ExtractDataFromTgz(exact, "original.yaml")
+	if err != nil || !bytes.Equal(data, []byte("real")) {
+		t.Fatalf("exact root match failed: %q, %v", data, err)
+	}
+	_, err = ExtractDataFromTgz(exact, "missing.yaml")
 	if err == nil || err.Error() != "file 'missing.yaml' not found in archive" {
 		t.Fatalf("not found changed: %v", err)
 	}

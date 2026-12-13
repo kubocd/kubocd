@@ -47,7 +47,6 @@ rules:
   - kubocd.kubotal.io
   resources:
   - clustercontracts
-  - configs
   - contexts
   - contracts
   verbs:
@@ -82,6 +81,21 @@ rules:
   - get
   - list
   - patch
+  - watch
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: config-reader-role
+  namespace: kubocd
+rules:
+- apiGroups:
+  - kubocd.kubotal.io
+  resources:
+  - configs
+  verbs:
+  - get
+  - list
   - watch
 ---
 apiVersion: rbac.authorization.k8s.io/v1

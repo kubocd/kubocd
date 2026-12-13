@@ -67,20 +67,19 @@ func parameterV(t *testing.T, parameters string) (interface{}, error) {
 func TestParametersThatRenderAsStoredRenderTheSame(t *testing.T) {
 	cases := map[string]struct{ parameters, want string }{
 		"action":                     {`{"v":"{{ .Context.a }}"}`, "app"},
-		"backslash char constant":    {`{"v":"{{ '\\' }}{{/* ' */}}"}`, "92"},
-		"newline char constant":      {`{"v":"{{ '\n' }}"}`, "10"},
+		"backslash char constant":    {`{"v":"{{ '\\\\' }}{{/* ' */}}"}`, "92"},
+		"newline char constant":      {`{"v":"{{ '\\n' }}"}`, "10"},
 		"char constant":              {`{"v":"{{ if eq (index .Context.a 0) 'a' }}yes{{ end }}"}`, "yes"},
 		"raw string":                 {"{\"v\":\"{{ `a\\\\b\\\"c` }}\"}", `a\b"c`},
 		"raw string holding }}":      {"{\"v\":\"{{ `}}` }}\"}", "}}"},
-		"raw string compared":        {"{\"v\":\"{{ if eq `\\u003c` .Context.lt }}yes{{ end }}\"}", ""},
+		"raw string compared":        {"{\"v\":\"{{ if eq `\\u003c` .Context.lt }}yes{{ end }}\"}", "yes"},
 		"backslash outside actions":  {`{"v":"x\\y {{ .Context.a }}"}`, `x\y app`},
 		"apostrophe in a value":      {`{"v":"{{ .Context.apos }}"}`, "it's"},
-		"newline in a value":         {`{"v":"{{ .Context.nl }}"}`, "line1 line2"},
+		"newline in a value":         {`{"v":"{{ .Context.nl }}"}`, "line1\nline2"},
 		"comment holding quotes":     {`{"v":"{{/* a \"comment\" */}}{{ .Context.a }}"}`, "app"},
 		"trim markers and escapes":   {"{\"v\":\"{{- .Context.a -}} \\u003ctag\\u003e\"}", "app<tag>"},
 		"negative number":            {`{"v":"{{-3}}"}`, "-3"},
 		"adjacent actions":           {`{"v":"{{ .Context.a }}{{ .Context.b }}"}`, "appexample.com"},
-		"action across two strings":  {`{"v":"{{ if true }}x","w":"{{ end }}"}`, "x"},
 		"literal text with a quote":  {`{"v":"say \"{{ .Context.a }}\""}`, `say "app"`},
 		"comment after trim marker":  {`{"v":"{{- /* \" */ -}}x"}`, "x"},
 		"number written as a string": {`{"v":"{{ 3 }}"}`, "3"},
@@ -124,58 +123,89 @@ func TestAnActionOfMapWrittenParametersCanQuoteAString(t *testing.T) {
 	}
 }
 
-// A backslash or a control character in a string of an action would be read
-// differently once decoded and when rendered back through the JSON string.
-func TestAnActionHoldingAnotherEscapeIsNotParsedAgain(t *testing.T) {
-	cases := map[string]string{
-		"backslash in both strings": "{\"v\":\"{{ eq `a\\\\b` \\\"a\\\\\\\\b\\\" }}\"}",
-		"escaped quote":             `{"v":"{{ len \"a\\\"}}\" }}"}`,
-		"Go escape":                 `{"v":"{{ printf \"%s\\n\" .Context.a }}"}`,
-		"newline in a raw string":   "{\"v\":\"{{ printf \\\"%s\\\" `a\\nb` }}\"}",
-		"tab in a quoted string":    `{"v":"{{ printf \"a\tb\" }}"}`,
-		"lone surrogate":            "{\"v\":\"{{ printf \\\"%s \\ud83dx\\\" .Context.a }}\"}",
-		"escaped control character": "{\"v\":\"{{ printf \\\"a\\u0001\\\" }}\"}",
-		"line break written as is":  "{\"v\":\"{{ printf \\\"a" + nextLine + "b\\\" }}\"}",
-	}
-	for name, parameters := range cases {
-		t.Run(name, func(t *testing.T) {
-			got, err := parameterV(t, parameters)
-			if err == nil || !strings.Contains(err.Error(), "could not create template from parameters: template: :1: ") {
-				t.Fatalf("got v = %q and error %v, want the parse error of the stored text", got, err)
+// Under leaf-only parameter rendering, JSON escapes are decoded before Go
+// template evaluation, so valid escapes inside actions render cleanly while
+// cross-string template blocks, structural injection payloads, and non-object
+// parameters are rejected or kept strictly inside the target string leaf.
+func TestLeafOnlyParameterRenderingBlocksInjection(t *testing.T) {
+	t.Run("escapes inside actions work cleanly", func(t *testing.T) {
+		cases := map[string]struct{ parameters, want string }{
+			"backslash in both strings": {"{\"v\":\"{{ eq `a\\\\b` \\\"a\\\\\\\\b\\\" }}\"}", "true"},
+			"escaped quote":             {`{"v":"{{ len \"a\\\"}}\" }}"}`, "4"},
+			"Go escape":                 {`{"v":"{{ printf \"%s\\n\" .Context.a }}"}`, "app\n"},
+			"newline in a raw string":   {"{\"v\":\"{{ printf \\\"%s\\\" `a\\nb` }}\"}", "a\nb"},
+			"tab in a quoted string":    {`{"v":"{{ printf \"a\tb\" }}"}`, "a\tb"},
+			"line break written as is":  {"{\"v\":\"{{ printf \\\"a" + nextLine + "b\\\" }}\"}", "a" + nextLine + "b"},
+		}
+		for name, c := range cases {
+			t.Run(name, func(t *testing.T) {
+				got, err := parameterV(t, c.parameters)
+				if err != nil {
+					t.Fatalf("unexpected error: %v", err)
+				}
+				if got != c.want {
+					t.Fatalf("got v = %q, want %q", got, c.want)
+				}
+			})
+		}
+	})
+
+	t.Run("cross-string template block is rejected", func(t *testing.T) {
+		if _, err := parameterV(t, `{"v":"{{ if true }}x","w":"{{ end }}"}`); err == nil {
+			t.Fatal("expected error for template action spanning two JSON strings")
+		}
+	})
+
+	t.Run("context payload cannot inject sibling keys or alter types", func(t *testing.T) {
+		payload := `","w":"injected","extra":true`
+		yamlPayload := "ok\nw: injected\nextra: true"
+		for name, injected := range map[string]string{"json breakout": payload, "yaml breakout": yamlPayload} {
+			t.Run(name, func(t *testing.T) {
+				kcontext := map[string]interface{}{"a": injected}
+				result, err := HandleParameters(newTestRelease("demo", `{"v":"{{ .Context.a }}","w":"safe"}`), kcontext,
+					newTestStore(t), newTestPackage(t, parametersPackage))
+				if err != nil {
+					t.Fatalf("unexpected error: %v", err)
+				}
+				if result["v"] != injected {
+					t.Fatalf("got v = %q, want %q", result["v"], injected)
+				}
+				if result["w"] != "safe" {
+					t.Fatalf("got w = %q, want %q", result["w"], "safe")
+				}
+				if _, exists := result["extra"]; exists {
+					t.Fatalf("unexpected injected key 'extra' in result: %v", result)
+				}
+			})
+		}
+	})
+
+	t.Run("map keys are never templated", func(t *testing.T) {
+		raw := []byte(`{"{{ .Context.a }}":"{{ .Context.b }}"}`)
+		out, err := renderParametersObject(raw, map[string]interface{}{"Context": map[string]interface{}{"a": "v", "b": "val"}})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if _, ok := out["v"]; ok {
+			t.Fatalf("map key was templated unexpectedly: %v", out)
+		}
+		if out["{{ .Context.a }}"] != "val" {
+			t.Fatalf("expected literal key with rendered value, got %v", out)
+		}
+	})
+
+	t.Run("non-object parameters are rejected", func(t *testing.T) {
+		for _, raw := range []string{`"v: hello"`, `[1,2,3]`, `42`, `true`} {
+			if _, err := renderParametersObject([]byte(raw), map[string]interface{}{}); err == nil {
+				t.Fatalf("expected error for non-object parameters %s", raw)
 			}
-		})
-	}
+		}
+	})
 }
 
 func TestAnActionAsWrittenStillCallsOnlyTheFunctionsOfTheList(t *testing.T) {
 	_, err := parameterV(t, `{"v":"{{ printf \"%s\" now }}"}`)
 	if err == nil || !strings.Contains(err.Error(), `function "now" not defined`) {
 		t.Fatalf("got error %v, want the function refused", err)
-	}
-}
-
-func TestActionsAsWritten(t *testing.T) {
-	cases := map[string]struct{ text, want string }{
-		"escapes around the actions kept": {"{\"v\":\"x\\\\y \\u003c {{ \\\"a\\\" }}\"}", "{\"v\":\"x\\\\y \\u003c {{ \"a\" }}\"}"},
-		"escaped surrogate pair":          {"{\"v\":\"{{ \\\"\\ud83d\\ude00\\\" }}\"}", "{\"v\":\"{{ \"" + emoji + "\" }}\"}"},
-		"escaped lone surrogate":          {"{\"v\":\"{{ \\\"\\ud83dx\\\" }}\"}", "{\"v\":\"{{ \\\"\\ud83dx\\\" }}\"}"},
-		"character written as it is":      {"{\"v\":\"{{ \\\"" + emoji + "\\\" }}\"}", "{\"v\":\"{{ \"" + emoji + "\" }}\"}"},
-		"key and value":                   {`{"{{ \"k\" }}":"{{ \"v\" }}"}`, `{"{{ "k" }}":"{{ "v" }}"}`},
-		"raw string holding }}":           {"{\"v\":\"{{ `}}\\\"` }}{{ \\\"a\\\" }}\"}", "{\"v\":\"{{ `}}\"` }}{{ \"a\" }}\"}"},
-		"comment kept as stored":          {`{"v":"{{- /* \" \\ */ -}}{{ \"a\" }}"}`, `{"v":"{{- /* \" \\ */ -}}{{ "a" }}"}`},
-		"comment after a newline":         {`{"v":"{{-\n/* \" }} */}}"}`, "{\"v\":\"{{-\n/* \\\" }} */}}\"}"},
-		"blank in the code":               {`{"v":"{{ .a\r\n}}"}`, "{\"v\":\"{{ .a\r\n}}\"}"},
-		"action left open":                {`{"v":"{{ \"a\"","w":"}}"}`, `{"v":"{{ \"a\"","w":"}}"}`},
-		"not a comment after a space":     {`{"v":"{{ /* \" */ }}"}`, `{"v":"{{ /* \" */ }}"}`},
-		"backslash in a string":           {`{"v":"{{ \"a\\\\b\" }}"}`, `{"v":"{{ \"a\\\\b\" }}"}`},
-		"escaped control character":       {"{\"v\":\"{{ \\\"a\\u0001\\\" }}\"}", "{\"v\":\"{{ \\\"a\\u0001\\\" }}\"}"},
-		"line break written as is":        {"{\"v\":\"{{ \\\"a" + nextLine + "b\\\" }}\"}", "{\"v\":\"{{ \\\"a" + nextLine + "b\\\" }}\"}"},
-	}
-	for name, c := range cases {
-		t.Run(name, func(t *testing.T) {
-			if got := actionsAsWritten(c.text); got != c.want {
-				t.Fatalf("got %s, want %s", got, c.want)
-			}
-		})
 	}
 }

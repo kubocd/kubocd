@@ -43,68 +43,142 @@ import (
 
 func (r *ReleaseReconciler) handleHelmRelease(op *releaseOperation, rendered *kubopackage.Rendered, helmReleaseName string, module *kubopackage.Module) (*fluxv2.HelmRelease, ReconcileError) {
 	enabled := rendered.ModuleRenderedByName[module.Name].Enabled
+	if !enabled {
+		op.logger.V(1).Info("Disabled helmRelease", "helmReleaseName", helmReleaseName)
+		delete(op.helmReleaseStates, module.Name)
+		// Unwanted controlled HelmReleases (disabled or removed) are deleted in dependency order by deleteOrphanHelmReleases.
+		return nil, nil
+	}
 
 	helmRelease := &fluxv2.HelmRelease{}
 	err := r.Get(op.ctx, types.NamespacedName{Name: helmReleaseName, Namespace: op.release.Namespace}, helmRelease)
 	if err != nil {
-		//logger.V(1).Info("Unable to fetch helmRelease", "error", err.Error())
 		if !apierrors.IsNotFound(err) {
 			return nil, NewReconcileError(fmt.Errorf("could not get HelmRelease '%s': %s", helmReleaseName, apiError(err)), false, "HelmReleaseAccess")
 		}
-		if enabled {
-			// Must create it
-			op.logger.V(0).Info("Will create helmRelease", "name", helmReleaseName, "namespace", op.release.Namespace, "module", module.Name)
-			err := r.createHelmRelease(op, rendered, helmReleaseName, module)
-			if err != nil {
-				return nil, helmReleaseReconcileError(err, "HelmReleaseCreate")
-			}
-			r.Event(op.release, "Normal", "HelmReleaseCreated", fmt.Sprintf("Created HelmRelease %q", helmReleaseName))
-			op.logger.V(1).Info("Launched helmRelease", "helmReleaseName", helmReleaseName)
-			op.helmReleaseStates[module.Name] = kv1alpha1.HelmReleaseState{
-				Ready:  metav1.ConditionUnknown,
-				Status: "",
-			}
-			return helmRelease, nil
-		} else {
-			op.logger.V(1).Info("Disabled helmRelease", "helmReleaseName", helmReleaseName)
-			delete(op.helmReleaseStates, module.Name)
-			// Nothing to do.
-			return nil, nil
+		// Must create it
+		op.logger.V(0).Info("Will create helmRelease", "name", helmReleaseName, "namespace", op.release.Namespace, "module", module.Name)
+		err := r.createHelmRelease(op, rendered, helmReleaseName, module)
+		if err != nil {
+			return nil, helmReleaseReconcileError(err, "HelmReleaseCreate")
 		}
+		r.Event(op.release, "Normal", "HelmReleaseCreated", fmt.Sprintf("Created HelmRelease %q", helmReleaseName))
+		op.logger.V(1).Info("Launched helmRelease", "helmReleaseName", helmReleaseName)
+		op.helmReleaseStates[module.Name] = kv1alpha1.HelmReleaseState{
+			Ready:  metav1.ConditionUnknown,
+			Status: "",
+		}
+		return helmRelease, nil
+	}
+	if !metav1.IsControlledBy(helmRelease, op.release) {
+		return nil, NewReconcileError(fmt.Errorf("HelmRelease '%s' exists and is not controlled by this Release", helmReleaseName),
+			false, "HelmReleaseOwner")
+	}
+	changed, err := patchHelmRelease(r, op, helmRelease, rendered, module)
+	if err != nil {
+		return nil, helmReleaseReconcileError(err, "HelmReleasePatch")
+	}
+	if changed {
+		op.logger.V(0).Info("HelmRelease updated", "name", helmReleaseName, "namespace", op.release.Namespace, "module", module.Name)
 	} else {
-		if !metav1.IsControlledBy(helmRelease, op.release) {
-			if enabled {
-				return nil, NewReconcileError(fmt.Errorf("HelmRelease '%s' exists and is not controlled by this Release", helmReleaseName),
-					false, "HelmReleaseOwner")
-			}
-			op.logger.V(0).Info("HelmRelease of a disabled module left in place, as the Release does not control it", "name",
-				helmReleaseName, "module", module.Name)
-			delete(op.helmReleaseStates, module.Name)
+		op.logger.V(1).Info("HelmRelease unchanged", "name", helmReleaseName, "namespace", op.release.Namespace, "module", module.Name)
+	}
+	op.helmReleaseStates[module.Name] = computeHelmReleaseState(helmRelease)
+	return helmRelease, nil
+}
+
+// deleteOrphanHelmReleases uninstalls controlled HelmReleases that are no longer
+// enabled (either removed from the package or disabled) in reverse dependency order,
+// respecting DependsOn edges among unwanted controlled HelmReleases. It inspects
+// the cached client first and confirms via the uncached APIReader only when orphans
+// are present or the Release is waiting on HelmReleases, avoiding namespace-wide
+// uncached LIST calls during steady-state reconciles. Deletions always carry a UID
+// precondition. Returns the sorted names of unwanted HelmReleases still present.
+func (r *ReleaseReconciler) deleteOrphanHelmReleases(op *releaseOperation, enabledNames map[string]struct{}) ([]string, ReconcileError) {
+	list := &fluxv2.HelmReleaseList{}
+	if err := r.List(op.ctx, list, client.InNamespace(op.release.Namespace)); absentKind(err) {
+		return nil, nil
+	} else if err != nil {
+		return nil, NewReconcileError(fmt.Errorf("could not list the HelmReleases of the Release: %s", apiError(err)), false, "HelmReleaseAccess")
+	}
+	unwanted, present := collectControlledHelmReleases(list.Items, op.release, enabledNames)
+	if len(unwanted) == 0 && op.release.Status.Phase != kv1alpha1.ReleasePhaseWaitHelmReleases {
+		return nil, nil
+	}
+	if r.APIReader != nil {
+		liveList := &fluxv2.HelmReleaseList{}
+		if err := r.APIReader.List(op.ctx, liveList, client.InNamespace(op.release.Namespace)); absentKind(err) {
 			return nil, nil
+		} else if err != nil {
+			return nil, NewReconcileError(fmt.Errorf("could not list the HelmReleases of the Release: %s", apiError(err)), false, "HelmReleaseAccess")
 		}
-		if enabled {
-			changed, err := patchHelmRelease(r, op, helmRelease, rendered, module)
-			if err != nil {
-				return nil, helmReleaseReconcileError(err, "HelmReleasePatch")
+		unwanted, present = collectControlledHelmReleases(liveList.Items, op.release, enabledNames)
+	}
+	if len(unwanted) == 0 {
+		return nil, nil
+	}
+	unwantedPresent := make(map[string]bool, len(unwanted))
+	for _, child := range unwanted {
+		unwantedPresent[child.Name] = true
+	}
+	dependencies := make(map[string][]string)
+	waitAll := false
+	for _, child := range unwanted {
+		for _, dependency := range child.Spec.DependsOn {
+			namespace := misc.Ternary(dependency.Namespace == "", child.Namespace, dependency.Namespace)
+			if namespace != op.release.Namespace || dependency.Name == child.Name {
+				continue
 			}
-			if changed {
-				op.logger.V(0).Info("HelmRelease updated", "name", helmReleaseName, "namespace", op.release.Namespace, "module", module.Name)
-			} else {
-				op.logger.V(1).Info("HelmRelease unchanged", "name", helmReleaseName, "namespace", op.release.Namespace, "module", module.Name)
+			if unwantedPresent[dependency.Name] {
+				dependencies[child.Name] = append(dependencies[child.Name], dependency.Name)
+			} else if !present[dependency.Name] && !child.DeletionTimestamp.IsZero() {
+				waitAll = true
 			}
-			op.helmReleaseStates[module.Name] = computeHelmReleaseState(helmRelease)
-			return helmRelease, nil
-		} else {
-			// Must delete
-			err := r.Delete(op.ctx, helmRelease, client.Preconditions{UID: &helmRelease.UID})
-			if err != nil {
-				return nil, NewReconcileError(fmt.Errorf("error while deleting HelmRelease '%s': %s", helmReleaseName, apiError(err)), false, "HelmReleaseDelete")
-			}
-			op.logger.V(1).Info("Delete helmRelease", "helmReleaseName", helmReleaseName)
-			delete(op.helmReleaseStates, module.Name)
-			return nil, nil
 		}
 	}
+	blocked := blockedHelmReleases(dependencies)
+	remaining := make([]string, 0, len(unwanted))
+	var failed ReconcileError
+	for _, child := range unwanted {
+		if !child.DeletionTimestamp.IsZero() || blocked[child.Name] || waitAll {
+			remaining = append(remaining, child.Name)
+			continue
+		}
+		op.logger.V(0).Info("Deleting orphan HelmRelease", "name", child.Name)
+		err := r.Delete(op.ctx, child, client.Preconditions{UID: &child.UID})
+		if apierrors.IsNotFound(err) {
+			continue
+		}
+		remaining = append(remaining, child.Name)
+		if err != nil {
+			op.logger.Error(errors.New(apiError(err)), "Failed to delete orphan HelmRelease", "helmRelease", child.Name)
+			if failed == nil {
+				failed = NewReconcileError(fmt.Errorf("error while deleting HelmRelease '%s': %s", child.Name, apiError(err)), false, "HelmReleaseDelete")
+			}
+		}
+	}
+	slices.Sort(remaining)
+	return remaining, failed
+}
+
+func collectControlledHelmReleases(
+	items []fluxv2.HelmRelease,
+	release *kv1alpha1.Release,
+	enabledNames map[string]struct{},
+) ([]*fluxv2.HelmRelease, map[string]bool) {
+	unwanted := make([]*fluxv2.HelmRelease, 0)
+	present := make(map[string]bool)
+	for i := range items {
+		if !metav1.IsControlledBy(&items[i], release) {
+			continue
+		}
+		hr := &items[i]
+		present[hr.Name] = true
+		if _, wanted := enabledNames[hr.Name]; !wanted {
+			unwanted = append(unwanted, hr)
+		}
+	}
+	return unwanted, present
 }
 
 func helmReleaseReconcileError(err error, defaultReason string) ReconcileError {
@@ -151,27 +225,33 @@ func validateHelmReleaseBoundary(spec *fluxv2.HelmReleaseSpec, release *kv1alpha
 }
 
 // computeHelmReleaseState returns the readiness of the HelmRelease and the
-// message of its last Helm action. A Ready condition of an older generation of
-// the HelmRelease gives Unknown and no message: it is about an older spec. A
-// Ready Unknown gives no message either: helm-controller sets it before a
-// release action, while Released still holds the message of the previous one,
-// and while it waits for the tests of an action.
+// sanitized reason code of its last Helm action. Free-form Flux condition
+// messages are never copied into Release status or Events because they may
+// contain rendered Helm manifest snippets or values. A Ready condition of an
+// older generation gives Unknown and no status. A Ready Unknown gives no
+// status either while helm-controller runs an action or awaits tests.
 func computeHelmReleaseState(helmRelease *fluxv2.HelmRelease) kv1alpha1.HelmReleaseState {
 	if staleReady(helmRelease.Status.Conditions, helmRelease.Status.ObservedGeneration, helmRelease.Generation) {
 		return kv1alpha1.HelmReleaseState{Ready: metav1.ConditionUnknown}
 	}
 	result := kv1alpha1.HelmReleaseState{}
-	message := ""
+	readyReason := ""
+	releasedReason := ""
 	for _, condition := range helmRelease.Status.Conditions {
 		if condition.Type == "Ready" {
 			result.Ready = condition.Status
+			readyReason = sanitizeConditionReason(condition.Reason)
 		}
 		if condition.Type == "Released" {
-			message = condition.Message
+			releasedReason = sanitizeConditionReason(condition.Reason)
 		}
 	}
 	if result.Ready == metav1.ConditionTrue || result.Ready == metav1.ConditionFalse {
-		result.Status = message
+		if releasedReason != "" {
+			result.Status = releasedReason
+		} else {
+			result.Status = readyReason
+		}
 	}
 	return result
 }
@@ -200,12 +280,15 @@ func PopulateHelmRelease(
 		return fmt.Errorf("rendered module not found for module '%s'", module.Name)
 	}
 
-	// Build dependencies list
+	// Build dependencies list (omit disabled modules, which have no HelmRelease)
 	dependsOn := make([]map[string]string, 0, len(moduleRendered.DependsOn))
 	for idx, dep := range moduleRendered.DependsOn {
 		rn, ok := helmReleaseNameByModuleName[dep]
 		if !ok {
 			return fmt.Errorf("dependsOn[%d] not found for module '%s'", idx, module.Name)
+		}
+		if depRendered, ok := rendered.ModuleRenderedByName[dep]; ok && !depRendered.Enabled {
+			continue
 		}
 		dependsOn = append(dependsOn, map[string]string{
 			"name":      rn,

@@ -17,10 +17,13 @@ limitations under the License.
 package cmn
 
 import (
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"kubocd/internal/kubopackage"
 	"net/http"
 	"net/netip"
 	"net/url"
@@ -30,6 +33,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/go-git/go-git/v5"
 	gitclient "github.com/go-git/go-git/v5/plumbing/transport/client"
@@ -42,7 +46,69 @@ const (
 	gitCredentialsTLS    = "Git credentials require HTTPS"
 	gitCredentialsOrigin = "Git credentials cannot be sent to a different origin"
 	gitDowngrade         = "Git HTTPS-to-HTTP redirect is not allowed"
+	gitCloneTimeout      = 5 * time.Minute
+	maxGitResponseBytes  = 256 << 20 // 256 MiB
 )
+
+// StripURLCredentials removes embedded credentials from rawURL. For ssh:// URLs,
+// a non-secret login username (such as git@) is preserved while any password is removed.
+func StripURLCredentials(rawURL string) string {
+	if rawURL == "" {
+		return rawURL
+	}
+	u, err := url.Parse(rawURL)
+	if err == nil && u.Scheme != "" {
+		if u.User != nil {
+			if strings.EqualFold(u.Scheme, "ssh") {
+				if username := u.User.Username(); username != "" {
+					u.User = url.User(username)
+				} else {
+					u.User = nil
+				}
+			} else {
+				u.User = nil
+			}
+			return u.String()
+		}
+		// Detect malformed userinfo containing unencoded '?' or '#' before '@' (e.g. https://token#sec@host/path).
+		if u.Path == "" && (strings.Contains(u.RawQuery, "@") || strings.Contains(u.Fragment, "@")) {
+			if schemeIdx := strings.Index(rawURL, "://"); schemeIdx >= 0 {
+				rest := rawURL[schemeIdx+3:]
+				if atIdx := strings.LastIndex(rest, "@"); atIdx >= 0 {
+					return rawURL[:schemeIdx+3] + rest[atIdx+1:]
+				}
+			}
+		}
+		return rawURL
+	}
+	// Fallback for malformed URLs carrying scheme://userinfo@host (including unencoded '?', '#', or '/' in userinfo).
+	if schemeIdx := strings.Index(rawURL, "://"); schemeIdx >= 0 {
+		rest := rawURL[schemeIdx+3:]
+		if atIdx := strings.LastIndex(rest, "@"); atIdx >= 0 {
+			return rawURL[:schemeIdx+3] + rest[atIdx+1:]
+		}
+	}
+	return rawURL
+}
+
+// SanitizePackageURLCredentials removes embedded URL userinfo from all Git and HelmRepository
+// module sources before persisting package manifests into OCI artifacts.
+func SanitizePackageURLCredentials(pck *kubopackage.Package) {
+	if pck == nil {
+		return
+	}
+	for _, module := range pck.Modules {
+		if module == nil {
+			continue
+		}
+		if module.Source.Git != nil {
+			module.Source.Git.Url = StripURLCredentials(module.Source.Git.Url)
+		}
+		if module.Source.HelmRepository != nil {
+			module.Source.HelmRepository.Url = StripURLCredentials(module.Source.HelmRepository.Url)
+		}
+	}
+}
 
 // InstallProtocol mutates an unlocked process-global map. Every CLI go-git clone,
 // including native SSH/file clones, must share this lock while reading that map.
@@ -243,7 +309,41 @@ func (t *gitCredentialTransport) RoundTrip(req *http.Request) (*http.Response, e
 			return refuseGitRequest(req, gitCredentialsOrigin)
 		}
 	}
-	return t.base.RoundTrip(req)
+	resp, err := t.base.RoundTrip(req)
+	if err != nil || resp == nil || resp.Body == nil {
+		return resp, err
+	}
+	resp.Body = &limitedReadCloser{
+		body: resp.Body,
+		left: maxGitResponseBytes,
+	}
+	return resp, nil
+}
+
+type limitedReadCloser struct {
+	body io.ReadCloser
+	left int64
+}
+
+func (l *limitedReadCloser) Read(p []byte) (int, error) {
+	if l.left <= 0 {
+		var probe [1]byte
+		n, err := l.body.Read(probe[:])
+		if n > 0 {
+			return 0, fmt.Errorf("git response exceeds %d bytes", maxGitResponseBytes)
+		}
+		return 0, err
+	}
+	if int64(len(p)) > l.left {
+		p = p[:l.left]
+	}
+	n, err := l.body.Read(p)
+	l.left -= int64(n)
+	return n, err
+}
+
+func (l *limitedReadCloser) Close() error {
+	return l.body.Close()
 }
 
 func (p *gitCredentialPolicy) checkRedirect(req *http.Request, via []*http.Request) error {
@@ -284,6 +384,7 @@ func cloneGitWithCredentials(
 		client := &http.Client{
 			Transport:     &gitCredentialTransport{policy: policy, base: base},
 			CheckRedirect: policy.checkRedirect,
+			Timeout:       gitCloneTimeout,
 		}
 		previousHTTP, previousHTTPS := gitclient.Protocols[gitHTTP], gitclient.Protocols[gitHTTPS]
 		defer func() {
@@ -294,7 +395,9 @@ func cloneGitWithCredentials(
 		gitclient.InstallProtocol(gitHTTP, transport)
 		gitclient.InstallProtocol(gitHTTPS, transport)
 	}
-	_, err := git.PlainClone(location, false, options)
+	ctx, cancel := context.WithTimeout(context.Background(), gitCloneTimeout)
+	defer cancel()
+	_, err := git.PlainCloneContext(ctx, location, false, options)
 	if err != nil {
 		// Do not retain an unsafe library error through Unwrap, including net/url errors.
 		return errors.New(policy.redact(err.Error()))

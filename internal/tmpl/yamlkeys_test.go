@@ -33,7 +33,7 @@ var collidingDocuments = map[string]string{
 }
 
 func TestFromYamlFailsTheSameWayEveryTime(t *testing.T) {
-	tt, err := New("", `{{ (fromYaml .src).k | toJson }}`, "", ReleaseFunctions())
+	tt, err := New("", `{{ (fromYaml .src).k | toJson }}`, "", PackageFunctions(false))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -104,7 +104,7 @@ func TestCollidingKeysAreRejectedBeforeDecoding(t *testing.T) {
 	for docName, doc := range docs {
 		for renderName, r := range renders {
 			t.Run(docName+", "+renderName, func(t *testing.T) {
-				tt, err := New("", r.text, "", ReleaseFunctions())
+				tt, err := New("", r.text, "", PackageFunctions(false))
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -133,7 +133,7 @@ func TestFromYamlErrorIsTheSameEveryTime(t *testing.T) {
 		"not a map": {"- a\n- b\n",
 			"error unmarshaling JSON: while decoding JSON: json: cannot unmarshal array into Go value of type map[string]interface {}"},
 	}
-	tt, err := New("", `{{ (fromYaml .doc).Error }}`, "", ReleaseFunctions())
+	tt, err := New("", `{{ (fromYaml .doc).Error }}`, "", PackageFunctions(false))
 	if err != nil {
 		t.Fatal(err)
 	}

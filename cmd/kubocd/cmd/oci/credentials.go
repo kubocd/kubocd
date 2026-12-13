@@ -19,13 +19,20 @@ package oci
 import (
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
+	"time"
 
 	"oras.land/oras-go/v2/registry/remote/auth"
 	"oras.land/oras-go/v2/registry/remote/retry"
+)
+
+const (
+	ociHTTPTimeout      = 5 * time.Minute
+	maxOCIResponseBytes = 256 << 20 // 256 MiB
 )
 
 const CredentialHelp = "Allow OCI authentication over HTTP, including token services and redirects. " +
@@ -63,7 +70,7 @@ func NewRegistryClient(registry string, plainHTTP, anonymous bool, options Crede
 		header = auth.DefaultClient.Header.Clone()
 	}
 	return &auth.Client{
-		Client: &http.Client{Transport: policy, CheckRedirect: policy.checkRedirect},
+		Client: &http.Client{Transport: policy, CheckRedirect: policy.checkRedirect, Timeout: ociHTTPTimeout},
 		Header: header,
 		Cache:  auth.NewCache(), Credential: auth.StaticCredential(registry, credential),
 	}, nil
@@ -80,7 +87,38 @@ func (t credentialTransport) RoundTrip(req *http.Request) (*http.Response, error
 	if !t.allow && (t.configured || req.URL.User != nil) && !strings.EqualFold(req.URL.Scheme, "https") {
 		return nil, errors.New(credentialTLSMessage)
 	}
-	return t.base.RoundTrip(req)
+	resp, err := t.base.RoundTrip(req)
+	if err != nil || resp == nil || resp.Body == nil {
+		return resp, err
+	}
+	resp.Body = &limitedOCIReadCloser{body: resp.Body, left: maxOCIResponseBytes}
+	return resp, nil
+}
+
+type limitedOCIReadCloser struct {
+	body io.ReadCloser
+	left int64
+}
+
+func (l *limitedOCIReadCloser) Read(p []byte) (int, error) {
+	if l.left <= 0 {
+		var probe [1]byte
+		n, err := l.body.Read(probe[:])
+		if n > 0 {
+			return 0, fmt.Errorf("OCI response exceeds %d bytes", maxOCIResponseBytes)
+		}
+		return 0, err
+	}
+	if int64(len(p)) > l.left {
+		p = p[:l.left]
+	}
+	n, err := l.body.Read(p)
+	l.left -= int64(n)
+	return n, err
+}
+
+func (l *limitedOCIReadCloser) Close() error {
+	return l.body.Close()
 }
 func (t credentialTransport) checkRedirect(req *http.Request, via []*http.Request) error {
 	if len(via) >= 10 {

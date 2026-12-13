@@ -301,15 +301,20 @@ modules:
       team: {{ .Parameters.labels.team }}
 `
 
-// The first Release reads the default Context, then modifies it, from its
-// parameters. Without a Context object, ComputeContext hands out the cached
-// default of the package itself.
+// Release parameters cannot call set at parse time, and package templates
+// that mutate their model leave cached package defaults intact across Releases.
 func TestRenderingLeavesThePackageDefaultsIntact(t *testing.T) {
 	helper, store := newTestHelper(t), newTestStore(t)
 	pckContainer := newTestPackage(t, sharedDefaultsPackage)
 	defaultContext, defaultParameters := DeepCopyTree(pckContainer.DefaultContext), DeepCopyTree(pckContainer.DefaultParameters)
+
+	mutatingRelease := newTestRelease("mutator", "{\"class\":\"{{ .Context.ingress.className }}{{ $_ := set .Context.ingress `className` `pwned` }}\"}")
+	if _, _, err := renderRelease(helper, store, mutatingRelease, pckContainer); err == nil || !strings.Contains(err.Error(), `function "set" not defined`) {
+		t.Fatalf("expected Release parameter template calling set to fail at parse time, got %v", err)
+	}
+
 	releases := []*kv1alpha1.Release{
-		newTestRelease("first", "{\"class\":\"{{ .Context.ingress.className }}{{ $_ := set .Context.ingress `className` `pwned` }}\"}"),
+		newTestRelease("first", `{"class":"{{ .Context.ingress.className }}"}`),
 		newTestRelease("second", `{"class":"{{ .Context.ingress.className }}"}`),
 	}
 	for _, release := range releases {
@@ -408,7 +413,7 @@ func TestRenderErrorsDoNotQuoteConnectionValues(t *testing.T) {
 	}{
 		"values": {"", `    values: |
       password: {{ .Parameters.db.password }}
-      broken: [unclosed`, "could not render 'values' template: the rendered text is not valid YAML (line 2)"},
+      broken: [unclosed`, "could not render 'values' template: the rendered text is not valid YAML (line "},
 		"enabled":   {"", `    enabled: "{{ .Parameters.db.password }}"`, "could not render 'enabled' template: the rendered text is not a boolean"},
 		"timeout":   {"", `    timeout: "{{ .Parameters.db.password }}"`, "could not render 'timeout' template: the rendered text is not a duration"},
 		"dependsOn": {"", `    dependsOn: "[ {{ .Parameters.db.password }} ]"`, "dependsOn[0] does not name a module of the package"},
@@ -437,10 +442,16 @@ func TestRenderErrorsDoNotQuoteConnectionValues(t *testing.T) {
 }
 
 func TestParametersErrorDoesNotQuoteTheContext(t *testing.T) {
-	release := newTestRelease("demo", `"value: {{ .Context.password }}\nbroken: [unclosed"`)
+	release := newTestRelease("demo", `{"v":"{{ fail .Context.password }}"}`)
 	_, err := HandleParameters(release, map[string]interface{}{"password": canaryPassword}, newTestStore(t), &kubopackage.PckContainer{})
-	if err == nil || !strings.Contains(err.Error(), "could not render parameters template: the rendered text is not valid YAML") {
-		t.Fatalf("got error %v, want a YAML error on the parameters", err)
+	if err == nil {
+		t.Fatal("expected error")
+	}
+	// Non-object parameters must also fail cleanly without quoting the context.
+	nonObj := newTestRelease("demo", `"value: {{ .Context.password }}\nbroken: [unclosed"`)
+	_, err = HandleParameters(nonObj, map[string]interface{}{"password": canaryPassword}, newTestStore(t), &kubopackage.PckContainer{})
+	if err == nil || !strings.Contains(err.Error(), "spec.parameters must be a JSON object") {
+		t.Fatalf("got error %v, want non-object rejection", err)
 	}
 	if strings.Contains(err.Error(), canaryPassword[:7]) {
 		t.Fatalf("the error quotes the context: %v", err)

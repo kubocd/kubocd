@@ -124,8 +124,8 @@ func TestPopulateOciRepositoryVerifyPrecedence(t *testing.T) {
 						if variant == "configured addons" {
 							redirect.OciAddOn = verificationAddons("redirect")
 							redirect.Provider = "gcp"
-							redirect.Interval = metav1.Duration{Duration: 11 * time.Minute}
-							redirect.Timeout = &metav1.Duration{Duration: 2 * time.Minute}
+							redirect.Interval = kv1alpha1.NewDuration(11 * time.Minute)
+							redirect.Timeout = new(kv1alpha1.NewDuration(2 * time.Minute))
 						}
 						redirect.Verify = nil
 						if redirectVerify {
@@ -151,7 +151,7 @@ func TestPopulateOciRepositoryVerifyPrecedence(t *testing.T) {
 						original := expectedVerificationSpec(pkg.Repository, pkg.Tag, pkg.OciAddOn, pkg.Interval.MetaV1(), pkg.Timeout.MetaV1Ptr())
 						want := original
 						if matched {
-							want = expectedVerificationSpec(repository, tag, redirect.OciAddOn, redirect.Interval, redirect.Timeout)
+							want = expectedVerificationSpec(repository, tag, redirect.OciAddOn, redirect.Interval.MetaV1(), redirect.Timeout.MetaV1Ptr())
 							if want.Verify == nil && !rollback {
 								want.Verify = pkg.Verify
 							}
@@ -717,7 +717,7 @@ func TestReleaseInsecureSourceRollback(t *testing.T) {
 						want := expectedVerificationSpec(pkg.Repository, pkg.Tag, pkg.OciAddOn, pkg.Interval.MetaV1(), pkg.Timeout.MetaV1Ptr())
 						if route != verifyNoRedirect {
 							redirect := spec.PackageRedirects[0]
-							want = expectedVerificationSpec(verifyMirrorRepository, verifyMirrorTag, redirect.OciAddOn, redirect.Interval, redirect.Timeout)
+							want = expectedVerificationSpec(verifyMirrorRepository, verifyMirrorTag, redirect.OciAddOn, redirect.Interval.MetaV1(), redirect.Timeout.MetaV1Ptr())
 							if !verifyDrop {
 								want.Verify = pkg.Verify
 							}

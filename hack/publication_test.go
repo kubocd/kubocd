@@ -21,6 +21,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -287,6 +288,7 @@ type workflowStep struct {
 
 // workflowJob is the part of a job of a GitHub workflow that the test reads.
 type workflowJob struct {
+	Environment     string         `json:"environment"`
 	If              string         `json:"if"`
 	ContinueOnError interface{}    `json:"continue-on-error"`
 	Steps           []workflowStep `json:"steps"`
@@ -344,6 +346,9 @@ func TestTheBuildArtifactWorkflowRunsOnceTheCIOfAPushToMainPassed(t *testing.T) 
 		"github.event.workflow_run.head_repository.full_name == github.repository)"
 	if got := strings.Join(strings.Fields(job.If), " "); got != wantIf {
 		t.Errorf("got the condition of the job %q, want %q", got, wantIf)
+	}
+	if job.Environment != "release" {
+		t.Errorf("got environment %q on build-artifact job, want %q", job.Environment, "release")
 	}
 	if job.ContinueOnError != nil {
 		t.Errorf("got continue-on-error %v on the job, want none", job.ContinueOnError)
@@ -406,5 +411,129 @@ func TestGoreleaserReplacesTheAssetsOfAReleaseThatExists(t *testing.T) {
 	if err := yaml.Unmarshal(data, &config); err != nil || !config.Release.ReplaceExistingArtifacts {
 		t.Fatalf("got the error %v and replace_existing_artifacts %t, want it set", err,
 			config.Release.ReplaceExistingArtifacts)
+	}
+}
+
+func TestTheBuildArtifactWorkflowPinsQEMUBinfmtImage(t *testing.T) {
+	_, job := buildArtifactWorkflow(t)
+	idx := slices.IndexFunc(job.Steps, func(step workflowStep) bool {
+		return strings.HasPrefix(step.Uses, "docker/setup-qemu-action@")
+	})
+	if idx < 0 {
+		t.Fatal("missing docker/setup-qemu-action step")
+	}
+	pinnedImage := regexp.MustCompile(`^[A-Za-z0-9./_:-]+:[A-Za-z0-9_][A-Za-z0-9_.-]*@sha256:[0-9a-f]{64}$`)
+	got := job.Steps[idx].With["image"]
+	if !pinnedImage.MatchString(got) {
+		t.Fatalf("QEMU binfmt image %q must be pinned with @sha256:<64 hex>", got)
+	}
+}
+
+func TestGoreleaserDoesNotRunGoModTidy(t *testing.T) {
+	data, err := os.ReadFile(filepath.Join("..", ".goreleaser.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var config struct {
+		Before struct {
+			Hooks []string `json:"hooks"`
+		} `json:"before"`
+	}
+	if err := yaml.Unmarshal(data, &config); err != nil {
+		t.Fatal(err)
+	}
+	for _, hook := range config.Before.Hooks {
+		if strings.Contains(hook, "go mod tidy") {
+			t.Fatalf(".goreleaser.yaml must not run go mod tidy at publication time: %q", hook)
+		}
+	}
+}
+
+func TestDependabotCoversGoModulesActionsAndDocker(t *testing.T) {
+	data, err := os.ReadFile(filepath.Join("..", ".github", "dependabot.yml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var config struct {
+		Updates []struct {
+			PackageEcosystem string `json:"package-ecosystem"`
+			Directory        string `json:"directory"`
+		} `json:"updates"`
+	}
+	if err := yaml.Unmarshal(data, &config); err != nil {
+		t.Fatal(err)
+	}
+	ecosystems := make(map[string]string, len(config.Updates))
+	for _, update := range config.Updates {
+		ecosystems[update.PackageEcosystem] = update.Directory
+	}
+	for _, want := range []string{"gomod", "github-actions", "docker"} {
+		if dir, ok := ecosystems[want]; !ok || dir != "/" {
+			t.Errorf("dependabot.yml missing ecosystem %q at directory / (got %q, present=%t)", want, dir, ok)
+		}
+	}
+}
+
+func TestMakefileReleaseTargetsAndPins(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("..", "Makefile"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(string(raw), "\n")
+	var cliReleaseLine, chartCtrlLine, chartWhLine, buildxCreateLine, envtestLine, govulncheckLine, buildkitLine string
+	for i, line := range lines {
+		switch {
+		case strings.HasPrefix(line, "cli-release:") && i+1 < len(lines):
+			cliReleaseLine = lines[i+1]
+		case strings.HasPrefix(line, "chart-ctrl:"):
+			chartCtrlLine = line
+		case strings.HasPrefix(line, "chart-wh:"):
+			chartWhLine = line
+		case strings.Contains(line, "buildx create"):
+			buildxCreateLine = line
+		case strings.HasPrefix(line, "ENVTEST_VERSION"):
+			envtestLine = line
+		case strings.HasPrefix(line, "GOVULNCHECK_VERSION"):
+			govulncheckLine = line
+		case strings.HasPrefix(line, "BUILDKIT_IMAGE"):
+			buildkitLine = line
+		}
+	}
+	if !strings.Contains(cliReleaseLine, "goreleaser release --clean") ||
+		strings.Contains(cliReleaseLine, "--skip validate") {
+		t.Errorf("cli-release recipe must run goreleaser release --clean without --skip validate, got %q",
+			cliReleaseLine)
+	}
+	for name, depLine := range map[string]string{"chart-ctrl": chartCtrlLine, "chart-wh": chartWhLine} {
+		prereqs, _, _ := strings.Cut(depLine, "##")
+		if strings.Contains(prereqs, "crds") {
+			t.Errorf("%s must not depend on crds at publication time, got %q", name, depLine)
+		}
+	}
+	semverPin := regexp.MustCompile(`^[A-Z0-9_]+\s*\?=\s*v[0-9]+\.[0-9]+\.[0-9]+\s*$`)
+	if !semverPin.MatchString(envtestLine) {
+		t.Errorf("ENVTEST_VERSION must be pinned to an exact vX.Y.Z tag, got %q", envtestLine)
+	}
+	if !semverPin.MatchString(govulncheckLine) {
+		t.Errorf("GOVULNCHECK_VERSION must be pinned to an exact vX.Y.Z tag, got %q", govulncheckLine)
+	}
+	buildkitPin := regexp.MustCompile(
+		`^BUILDKIT_IMAGE\s*\?=\s*[A-Za-z0-9./_:-]+:[A-Za-z0-9_][A-Za-z0-9_.-]*@sha256:[0-9a-f]{64}\s*$`)
+	if !buildkitPin.MatchString(buildkitLine) {
+		t.Errorf("BUILDKIT_IMAGE must be pinned with @sha256:<64 hex>, got %q", buildkitLine)
+	}
+	if !strings.Contains(buildxCreateLine, "--driver-opt image=$(BUILDKIT_IMAGE)") {
+		t.Errorf("docker-buildx must pin BuildKit via --driver-opt image=$(BUILDKIT_IMAGE), got %q", buildxCreateLine)
+	}
+	if !strings.Contains(string(raw), `kubeVersion: ">= 1.30.0-0"`) {
+		t.Errorf("Makefile CHART_CTRL_YAML must require Kubernetes >= 1.30.0-0 for CRD CEL optionalOldSelf")
+	}
+}
+
+func TestBuildPinsScriptPasses(t *testing.T) {
+	needs(t, "bash")
+	stdout, stderr, err := run(t, ".", os.Environ(), "check-build-pins.sh")
+	if err != nil {
+		t.Fatalf("check-build-pins.sh failed: %v\nstdout: %s\nstderr: %s", err, stdout, stderr)
 	}
 }

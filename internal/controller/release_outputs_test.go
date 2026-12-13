@@ -25,6 +25,7 @@ import (
 	kv1alpha1 "kubocd/api/v1alpha1"
 	"testing"
 
+	fluxv2 "github.com/fluxcd/helm-controller/api/v2"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -55,7 +56,7 @@ func outputOfDemo(t *testing.T, testbed *releaseTestbed) kv1alpha1.ReleaseOutput
 func TestTheStatusOfAReleaseNamesItsOutputConnectionFromItsCreation(t *testing.T) {
 	want := kv1alpha1.ReleaseOutputConnection{Kind: kv1alpha1.KindConnection, Name: "kcd-demo-db", Namespace: "apps"}
 	manifest := fmt.Sprintf(afterRenderPackage, fmt.Sprintf(outputPackage, databaseContract, kv1alpha1.KindConnection, ""), "")
-	testbed := newReleaseTestbed(t, manifest, "", afterRenderContext, withObjects(t, readyHelmRelease()))
+	testbed := newReleaseTestbed(t, manifest, "", afterRenderContext, withConnectionsGate, withObjects(t, readyHelmRelease()))
 	for _, pass := range []string{"creation", "update"} {
 		if got := testbed.reconcile(t); got.err != nil {
 			t.Fatalf("%s: got error %v", pass, got.err)
@@ -109,7 +110,7 @@ func TestAConnectionNotControlledByTheReleaseIsLeftAlone(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			manifest := fmt.Sprintf(afterRenderPackage, fmt.Sprintf(outputPackage, databaseContract, kv1alpha1.KindConnection, ""), "")
 			testbed := newReleaseTestbed(t, manifest, "", afterRenderContext,
-				withObjects(t, readyHelmRelease(), outputConnectionDb(c.owner, theirs)))
+				withConnectionsGate, withObjects(t, readyHelmRelease(), outputConnectionDb(c.owner, theirs)))
 			got := testbed.reconcile(t)
 			if got.status != c.wantStatus {
 				t.Fatalf("got the status %q, want %q", got.status, c.wantStatus)
@@ -146,6 +147,21 @@ func changingAfterRead(t *testing.T, key client.ObjectKey, change func(ctx conte
 				}
 				changed = true
 				change(ctx, c, obj.DeepCopyObject().(client.Object))
+				return nil
+			},
+			List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+				if err := c.List(ctx, list, opts...); err != nil || changed {
+					return err
+				}
+				if hrList, ok := list.(*fluxv2.HelmReleaseList); ok {
+					for i := range hrList.Items {
+						if client.ObjectKeyFromObject(&hrList.Items[i]) == key {
+							changed = true
+							change(ctx, c, hrList.Items[i].DeepCopy())
+							break
+						}
+					}
+				}
 				return nil
 			},
 			Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
@@ -226,7 +242,7 @@ func TestAConnectionReplacedOnceReadIsLeftAlone(t *testing.T) {
 	replacement.UID = "theirs"
 	manifest := fmt.Sprintf(afterRenderPackage, fmt.Sprintf(outputPackage, databaseContract, kv1alpha1.KindConnection, ""), "")
 	key := client.ObjectKeyFromObject(mine)
-	testbed := newReleaseTestbed(t, manifest, "", afterRenderContext, withObjects(t, readyHelmRelease(), mine),
+	testbed := newReleaseTestbed(t, manifest, "", afterRenderContext, withConnectionsGate, withObjects(t, readyHelmRelease(), mine),
 		changingAfterRead(t, key, replacedBy(t, replacement)))
 	if got := testbed.reconcile(t); got.err == nil {
 		t.Fatalf("got no error and the status %q, want the patch refused", got.status)
@@ -245,7 +261,7 @@ func TestARewriteOfTheConnectionOnceReadDoesNotFailThePatch(t *testing.T) {
 	mine := outputConnectionDb(demoOwner, `{"host":"old"}`)
 	mine.UID = "mine"
 	manifest := fmt.Sprintf(afterRenderPackage, fmt.Sprintf(outputPackage, databaseContract, kv1alpha1.KindConnection, ""), "")
-	testbed := newReleaseTestbed(t, manifest, "", afterRenderContext, withObjects(t, readyHelmRelease(), mine),
+	testbed := newReleaseTestbed(t, manifest, "", afterRenderContext, withConnectionsGate, withObjects(t, readyHelmRelease(), mine),
 		changingAfterRead(t, client.ObjectKeyFromObject(mine), rewritten(t)))
 	if got := testbed.reconcile(t); got.err != nil {
 		t.Fatalf("got the error %v, want the Connection patched", got.err)

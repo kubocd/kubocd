@@ -21,7 +21,6 @@ import (
 	kv1alpha1 "kubocd/api/v1alpha1"
 	"kubocd/internal/kubopackage"
 	"kubocd/internal/kuboschema"
-	"kubocd/internal/tmpl"
 	"strconv"
 	"strings"
 )
@@ -200,18 +199,26 @@ func formatAlias(concrete []string, inContext bool) string {
 // Release is a connection name, never parsed as a template. An empty
 // rendering means "not set".
 func RenderRefDefaults(decls []kuboschema.ConnectionDecl, parameters, releaseParameters, model map[string]interface{}) error {
+	return renderRefDefaultsWithState(decls, parameters, releaseParameters, model, newParamRenderState(true))
+}
+
+func renderRefDefaultsWithState(
+	decls []kuboschema.ConnectionDecl,
+	parameters, releaseParameters, model map[string]interface{},
+	state *paramRenderState,
+) error {
 	for _, decl := range decls {
 		if decl.Default == "" || isSetAt(releaseParameters, decl.Path) {
 			continue
 		}
-		if err := renderRefDefaultAt(decl.Path, nil, parameters, model); err != nil {
+		if err := renderRefDefaultAt(decl.Path, nil, parameters, model, state); err != nil {
 			return fmt.Errorf("default of connection parameter '%s': %w", strings.Join(decl.Path, "."), err)
 		}
 	}
 	return nil
 }
 
-func renderRefDefaultAt(remaining, concrete []string, node interface{}, model map[string]interface{}) error {
+func renderRefDefaultAt(remaining, concrete []string, node interface{}, model map[string]interface{}, state *paramRenderState) error {
 	if len(remaining) == 0 {
 		return nil
 	}
@@ -222,7 +229,7 @@ func renderRefDefaultAt(remaining, concrete []string, node interface{}, model ma
 			return nil
 		}
 		for i := range list {
-			if err := renderRefDefaultAt(remaining[1:], append(append([]string{}, concrete...), strconv.Itoa(i)), list[i], model); err != nil {
+			if err := renderRefDefaultAt(remaining[1:], append(append([]string{}, concrete...), strconv.Itoa(i)), list[i], model, state); err != nil {
 				return err
 			}
 		}
@@ -237,20 +244,16 @@ func renderRefDefaultAt(remaining, concrete []string, node interface{}, model ma
 		if !ok || !strings.Contains(value, "{{") {
 			return nil
 		}
-		// The value is the schema default. It gets the Release functions,
-		// like the parameters it completes.
-		t, err := tmpl.New("", value, "", tmpl.ReleaseFunctions())
+		// The value is the schema default. It shares the Release Tier 1
+		// render state and function profile with Release.spec.parameters.
+		rendered, err := renderParamLeaf(value, model, state)
 		if err != nil {
 			return err
 		}
-		rendered, err := t.RenderToSingleLine(model)
-		if err != nil {
-			return err
-		}
-		nodeMap[seg] = rendered
+		nodeMap[seg] = strings.TrimSpace(rendered)
 		return nil
 	}
-	return renderRefDefaultAt(remaining[1:], append(concrete, seg), nodeMap[seg], model)
+	return renderRefDefaultAt(remaining[1:], append(concrete, seg), nodeMap[seg], model, state)
 }
 
 // isSetAt tells whether tree sets the value at path, or a value other than a

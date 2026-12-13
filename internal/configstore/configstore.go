@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"kubocd/api/v1alpha1"
 	"kubocd/internal/misc"
+	"reflect"
 	"slices"
 	"sort"
 	"strings"
@@ -37,6 +38,8 @@ import (
 type Configuration interface {
 	IsClusterRole(role string) bool
 	IsTrustedRoleNamespace(namespace string) bool
+	GetTrustedRoleNamespaces() []string
+	IsPackageSourceAllowed(repository string) bool
 	GetPackageRedirect(oldUrl string) (packageRedirectSpec *v1alpha1.PackageRedirectSpec, newUrl string)
 	GetImageRedirects() []*v1alpha1.ImageRedirectSpec
 	GetDefaultContexts() []v1alpha1.NamespacedName
@@ -70,6 +73,8 @@ type configuration struct {
 	version                  uint64
 	clusterRoles             map[string]bool
 	trustedRoleNamespaces    map[string]bool
+	trustedRoleNamespaceList []string
+	allowedPackageSources    []string
 	packageRedirects         []*v1alpha1.PackageRedirectSpec
 	imageRedirects           []*v1alpha1.ImageRedirectSpec
 	defaultContexts          []v1alpha1.NamespacedName
@@ -106,6 +111,14 @@ func (c *configStore) IsClusterRole(role string) bool {
 
 func (c *configStore) IsTrustedRoleNamespace(namespace string) bool {
 	return c.current.Load().IsTrustedRoleNamespace(namespace)
+}
+
+func (c *configStore) GetTrustedRoleNamespaces() []string {
+	return c.current.Load().GetTrustedRoleNamespaces()
+}
+
+func (c *configStore) IsPackageSourceAllowed(repository string) bool {
+	return c.current.Load().IsPackageSourceAllowed(repository)
 }
 
 func (c *configStore) GetPackageRedirect(oldUrl string) (packageRedirectSpec *v1alpha1.PackageRedirectSpec, newUrl string) {
@@ -164,6 +177,14 @@ func (cfg *configuration) IsTrustedRoleNamespace(namespace string) bool {
 	return cfg.trustedRoleNamespaces[namespace]
 }
 
+func (cfg *configuration) GetTrustedRoleNamespaces() []string {
+	return slices.Clone(cfg.trustedRoleNamespaceList)
+}
+
+func (cfg *configuration) IsPackageSourceAllowed(repository string) bool {
+	return v1alpha1.MatchAllowedPackageSource(repository, cfg.allowedPackageSources)
+}
+
 // GetPackageRedirect return a redirected url
 // oldUrl and NewUrl must be without scheme (oci:// or other)
 func (cfg *configuration) GetPackageRedirect(oldUrl string) (packageRedirectSpec *v1alpha1.PackageRedirectSpec, newUrl string) {
@@ -200,7 +221,8 @@ func (cfg *configuration) GetDefaultNamespaceContexts() []string {
 
 // AddConfigs replaces the configuration with the one that the Configs of
 // configList set, applied in name order. On error, the previous configuration
-// stays.
+// stays. When the normalized configuration equals the currently published one,
+// the version is not incremented so callers avoid spurious cache invalidations.
 func (c *configStore) AddConfigs(configList *v1alpha1.ConfigList, defaultNamespace string) error {
 	c.addMutex.Lock()
 	defer c.addMutex.Unlock()
@@ -208,9 +230,39 @@ func (c *configStore) AddConfigs(configList *v1alpha1.ConfigList, defaultNamespa
 	if err != nil {
 		return err
 	}
-	cfg.version = c.current.Load().version + 1
+	prev := c.current.Load()
+	if prev.version > 0 && configurationsEqual(prev, cfg) {
+		return nil
+	}
+	cfg.version = prev.version + 1
 	c.current.Store(cfg)
 	return nil
+}
+
+func configurationsEqual(a, b *configuration) bool {
+	if a.defaultOnFailureStrategy != b.defaultOnFailureStrategy ||
+		a.defaultHelmTimeout != b.defaultHelmTimeout ||
+		a.defaultHelmInterval != b.defaultHelmInterval ||
+		a.defaultPackageInterval != b.defaultPackageInterval {
+		return false
+	}
+	if !reflect.DeepEqual(a.clusterRoles, b.clusterRoles) ||
+		!reflect.DeepEqual(a.trustedRoleNamespaces, b.trustedRoleNamespaces) ||
+		!reflect.DeepEqual(a.allowedPackageSources, b.allowedPackageSources) ||
+		!reflect.DeepEqual(a.packageRedirects, b.packageRedirects) ||
+		!reflect.DeepEqual(a.imageRedirects, b.imageRedirects) ||
+		!reflect.DeepEqual(a.defaultContexts, b.defaultContexts) ||
+		!reflect.DeepEqual(a.defaultNamespaceContexts, b.defaultNamespaceContexts) ||
+		!reflect.DeepEqual(a.onFailureStrategyByName, b.onFailureStrategyByName) {
+		return false
+	}
+	if (a.specPatch == nil) != (b.specPatch == nil) {
+		return false
+	}
+	if a.specPatch != nil && string(a.specPatch.Raw) != string(b.specPatch.Raw) {
+		return false
+	}
+	return true
 }
 
 func newConfiguration(configList *v1alpha1.ConfigList, defaultNamespace string) (*configuration, error) {
@@ -221,6 +273,7 @@ func newConfiguration(configList *v1alpha1.ConfigList, defaultNamespace string) 
 	cfg := &configuration{
 		clusterRoles:             make(map[string]bool),
 		trustedRoleNamespaces:    make(map[string]bool),
+		allowedPackageSources:    make([]string, 0),
 		packageRedirects:         make([]*v1alpha1.PackageRedirectSpec, 0, 10),
 		imageRedirects:           make([]*v1alpha1.ImageRedirectSpec, 0, 10),
 		defaultContexts:          make([]v1alpha1.NamespacedName, 0, 10),
@@ -231,6 +284,9 @@ func newConfiguration(configList *v1alpha1.ConfigList, defaultNamespace string) 
 		defaultPackageInterval:   time.Minute * 30,
 	}
 	for _, config := range configs.Items {
+		if err := config.Spec.ValidateDurations(); err != nil {
+			return nil, fmt.Errorf("config '%s': %w", config.Name, err)
+		}
 		for _, role := range config.Spec.ClusterRoles {
 			cfg.clusterRoles[role] = true
 		}
@@ -240,12 +296,35 @@ func newConfiguration(configList *v1alpha1.ConfigList, defaultNamespace string) 
 		for _, ns := range config.Spec.TrustedRoleNamespaces {
 			cfg.trustedRoleNamespaces[ns] = true
 		}
-		cfg.packageRedirects = append(cfg.packageRedirects, config.Spec.PackageRedirects...)
-		cfg.imageRedirects = append(cfg.imageRedirects, config.Spec.ImageRedirects...)
+		if err := v1alpha1.ValidateAllowedPackageSources(config.Spec.AllowedPackageSources); err != nil {
+			return nil, fmt.Errorf("config '%s': %w", config.Name, err)
+		}
+		for _, src := range config.Spec.AllowedPackageSources {
+			norm, err := v1alpha1.NormalizePackageSource(src)
+			if err != nil {
+				return nil, fmt.Errorf("config '%s': %w", config.Name, err)
+			}
+			cfg.allowedPackageSources = append(cfg.allowedPackageSources, norm)
+		}
+		for idx, redirect := range config.Spec.PackageRedirects {
+			if redirect == nil {
+				return nil, fmt.Errorf("config '%s': packageRedirects[%d] cannot be null", config.Name, idx)
+			}
+			cfg.packageRedirects = append(cfg.packageRedirects, redirect)
+		}
+		for idx, redirect := range config.Spec.ImageRedirects {
+			if redirect == nil {
+				return nil, fmt.Errorf("config '%s': imageRedirects[%d] cannot be null", config.Name, idx)
+			}
+			cfg.imageRedirects = append(cfg.imageRedirects, redirect)
+		}
 		cfg.defaultContexts = append(cfg.defaultContexts, config.Spec.DefaultContexts...)
 		cfg.defaultNamespaceContexts = append(cfg.defaultNamespaceContexts, config.Spec.DefaultNamespaceContexts...)
 		if config.Spec.OnFailureStrategies != nil {
-			for _, strategy := range config.Spec.OnFailureStrategies {
+			for idx, strategy := range config.Spec.OnFailureStrategies {
+				if strategy == nil {
+					return nil, fmt.Errorf("config '%s': onFailureStrategies[%d] cannot be null", config.Name, idx)
+				}
 				if strategy.Strategy != nil {
 					v := make(map[string]interface{})
 					err := yaml.Unmarshal(strategy.Strategy.Raw, &v)
@@ -279,6 +358,13 @@ func newConfiguration(configList *v1alpha1.ConfigList, defaultNamespace string) 
 		if cfg.defaultContexts[idx].Namespace == "" {
 			cfg.defaultContexts[idx].Namespace = defaultNamespace
 		}
+	}
+	if len(cfg.trustedRoleNamespaces) > 0 {
+		cfg.trustedRoleNamespaceList = make([]string, 0, len(cfg.trustedRoleNamespaces))
+		for ns := range cfg.trustedRoleNamespaces {
+			cfg.trustedRoleNamespaceList = append(cfg.trustedRoleNamespaceList, ns)
+		}
+		slices.Sort(cfg.trustedRoleNamespaceList)
 	}
 	if cfg.defaultOnFailureStrategy != "" && cfg.onFailureStrategyByName[cfg.defaultOnFailureStrategy] == nil {
 		return nil, fmt.Errorf("OnFailureStrategy '%s' is not defined while defined as defaut", cfg.defaultOnFailureStrategy)
@@ -319,6 +405,7 @@ func (cfg *configuration) ObjectMap() map[string]interface{} {
 	}
 	slices.Sort(trustedRoleNamespaces)
 	m["trustedRoleNamespaces"] = trustedRoleNamespaces
+	m["allowedPackageSources"] = slices.Clone(cfg.allowedPackageSources)
 	return m
 }
 

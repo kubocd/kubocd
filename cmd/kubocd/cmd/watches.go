@@ -40,30 +40,30 @@ import (
 )
 
 // releaseController builds the controller of the Releases, with the objects
-// it owns and the events of the objects that a Release reads. A change of the
-// Configs enqueues every Release at its event, and again once the Config
-// controller has published the configuration, which configPublished signals.
-// Connections are watched twice: as outputs of a Release, which owns them,
-// and as inputs.
+// it owns and the events of the objects that a Release reads. Releases wake on
+// configuration changes solely through configPublished once the Config
+// controller has published an actual normalized diff from myPodNamespace.
+// Connection and Claim watches are registered only when connectionsGate is enabled.
 func releaseController(mgr ctrl.Manager, reconciler reconcile.Reconciler, configStore configstore.ConfigStore,
-	configPublished <-chan event.GenericEvent, logger logr.Logger) error {
-	return ctrl.NewControllerManagedBy(mgr).
+	configPublished <-chan event.GenericEvent, myPodNamespace string, connectionsGate bool, logger logr.Logger) error {
+	builder := ctrl.NewControllerManagedBy(mgr).
 		For(&kubocdv1alpha1.Release{}).
 		Named("kubocd-release").
 		Owns(&sourcev1.OCIRepository{}).
 		Owns(&sourcev1.HelmRepository{}).
 		Owns(&fluxv2.HelmRelease{}).
-		Owns(&kubocdv1alpha1.Connection{}).
-		Owns(&kubocdv1alpha1.Claim{}).
 		Watches(&kubocdv1alpha1.Context{}, handler.EnqueueRequestsFromMapFunc(
 			findReleaseFromContext(mgr.GetClient(), configStore, logger))).
-		Watches(&kubocdv1alpha1.Config{}, handler.EnqueueRequestsFromMapFunc(
-			findReleaseFromConfig(mgr.GetClient(), logger))).
 		WatchesRawSource(source.Channel(configPublished, handler.EnqueueRequestsFromMapFunc(
-			findReleaseFromConfig(mgr.GetClient(), logger)))).
-		Watches(&kubocdv1alpha1.Connection{}, handler.EnqueueRequestsFromMapFunc(
-			findReleaseFromWatchedInputConnection(mgr.GetClient(), logger))).
-		Complete(reconciler)
+			findReleaseFromConfig(mgr.GetClient(), myPodNamespace, logger))))
+	if connectionsGate {
+		builder = builder.
+			Owns(&kubocdv1alpha1.Connection{}).
+			Owns(&kubocdv1alpha1.Claim{}).
+			Watches(&kubocdv1alpha1.Connection{}, handler.EnqueueRequestsFromMapFunc(
+				findReleaseFromWatchedInputConnection(mgr.GetClient(), logger)))
+	}
+	return builder.Complete(reconciler)
 }
 
 // The indexes of the cache, on Releases and Contexts, that the map functions
@@ -77,14 +77,17 @@ const (
 // indexReleases creates the indexes of the Releases that the map functions
 // below read, and returns the first error. An index reads the Release only:
 // the cache removes the keys of an object with the keys that the function
-// gives at that time.
-func indexReleases(indexer client.FieldIndexer) error {
-	indexes := []struct {
+// gives at that time. The watchedInputConnection index is created only when
+// connectionsGate is enabled.
+func indexReleases(indexer client.FieldIndexer, connectionsGate bool) error {
+	type releaseIndex struct {
 		name    string
 		extract client.IndexerFunc
-	}{
+	}
+	indexes := make([]releaseIndex, 0, 2)
+	if connectionsGate {
 		// Releases by input Connections
-		{watchedInputConnectionIndexOnRelease, func(rawObj client.Object) []string {
+		indexes = append(indexes, releaseIndex{watchedInputConnectionIndexOnRelease, func(rawObj client.Object) []string {
 			release := rawObj.(*kubocdv1alpha1.Release)
 			connections := make([]string, 0, len(release.Status.WatchedInputConnections))
 			for _, connection := range release.Status.WatchedInputConnections {
@@ -93,21 +96,21 @@ func indexReleases(indexer client.FieldIndexer) error {
 				}
 			}
 			return connections
-		}},
-		// Releases by the Contexts of their spec
-		{contextIndexOnRelease, func(rawObj client.Object) []string {
-			release := rawObj.(*kubocdv1alpha1.Release)
-			contexts := make([]string, 0, len(release.Spec.Contexts))
-			for _, context := range release.Spec.Contexts {
-				ns := context.Namespace
-				if ns == "" {
-					ns = release.Namespace
-				}
-				contexts = append(contexts, fmt.Sprintf("%s:%s", ns, context.Name))
-			}
-			return contexts
-		}},
+		}})
 	}
+	// Releases by the Contexts of their spec
+	indexes = append(indexes, releaseIndex{contextIndexOnRelease, func(rawObj client.Object) []string {
+		release := rawObj.(*kubocdv1alpha1.Release)
+		contexts := make([]string, 0, len(release.Spec.Contexts))
+		for _, context := range release.Spec.Contexts {
+			ns := context.Namespace
+			if ns == "" {
+				ns = release.Namespace
+			}
+			contexts = append(contexts, fmt.Sprintf("%s:%s", ns, context.Name))
+		}
+		return contexts
+	}})
 	for _, index := range indexes {
 		if err := indexer.IndexField(context.Background(), &kubocdv1alpha1.Release{}, index.name, index.extract); err != nil {
 			return fmt.Errorf("could not create the index %s of the Releases: %w", index.name, err)
@@ -258,9 +261,13 @@ func uniqueRequests(requests []reconcile.Request) []reconcile.Request {
 	return unique
 }
 
-// findReleaseFromConfig maps a Config to every Release.
-func findReleaseFromConfig(reader client.Reader, logger logr.Logger) handler.MapFunc {
-	return func(ctx context.Context, _ client.Object) []reconcile.Request {
+// findReleaseFromConfig maps a Config in myPodNamespace to every Release.
+// Config objects from foreign namespaces are ignored.
+func findReleaseFromConfig(reader client.Reader, myPodNamespace string, logger logr.Logger) handler.MapFunc {
+	return func(ctx context.Context, obj client.Object) []reconcile.Request {
+		if obj != nil && obj.GetNamespace() != myPodNamespace {
+			return nil
+		}
 		return requestsFromList(ctx, reader, logger, &kubocdv1alpha1.ReleaseList{},
 			"findReleaseFromConfig(): Unable to find releases")
 	}

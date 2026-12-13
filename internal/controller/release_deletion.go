@@ -59,29 +59,34 @@ func (r *ReleaseReconciler) reader() client.Reader {
 // A pass that waits for a child to go writes the DELETING status once and requeues the Release. A failing pass writes
 // the error in the DELETING status, emits a Warning event, and returns the error for retry. Once no child remains, the
 // finalizer is removed directly without an extra status write.
-func (r *ReleaseReconciler) reconcileDelete(op *releaseOperation, helmRepositoryFolder string) (ctrl.Result, error) {
+func (r *ReleaseReconciler) reconcileDelete(op *releaseOperation, helmRepositoryFolder string, metaFolder string, forceUpdate bool) (ctrl.Result, error) {
 	op.logger.V(0).Info("Deleting release")
 
 	// ------------------------------------------------------------ Step 1: the HelmReleases
 	helmReleases, err := r.deleteChildHelmReleases(op, r.reader(), nil)
 	if err != nil {
-		return r.failDeletion(op, err)
+		return r.failDeletion(op, err, forceUpdate)
 	}
 	if len(helmReleases) > 0 {
-		return r.waitDeletion(op, fmt.Sprintf("Waiting for the deletion of the HelmReleases %s", strings.Join(helmReleases, ", ")))
+		return r.waitDeletion(op, fmt.Sprintf("Waiting for the deletion of the HelmReleases %s", strings.Join(helmReleases, ", ")), forceUpdate)
 	}
 
 	// ------------------------------------------------------------ Step 2: the other children
 	children, err := r.deleteOtherChildren(op)
 	if err != nil {
-		return r.failDeletion(op, err)
+		return r.failDeletion(op, err, forceUpdate)
 	}
 	if len(children) > 0 {
-		return r.waitDeletion(op, fmt.Sprintf("Waiting for the deletion of %s", strings.Join(children, ", ")))
+		return r.waitDeletion(op, fmt.Sprintf("Waiting for the deletion of %s", strings.Join(children, ", ")), forceUpdate)
 	}
 
 	if err := misc.SafeRemove(helmRepositoryFolder); err != nil {
 		op.logger.Error(err, "Failed to remove helm repository folder", "folder", helmRepositoryFolder)
+	}
+	if metaFolder != "" {
+		if err := misc.SafeRemove(metaFolder); err != nil {
+			op.logger.Error(err, "Failed to remove package metadata folder", "folder", metaFolder)
+		}
 	}
 	controllerutil.RemoveFinalizer(op.release, global.FinalizerName)
 	op.logger.V(1).Info(">-> Update resource (Remove finalizer)")
@@ -93,24 +98,25 @@ func (r *ReleaseReconciler) reconcileDelete(op *releaseOperation, helmRepository
 }
 
 // failDeletion writes the error in the DELETING status, emits a Warning event, and returns err for retry.
-func (r *ReleaseReconciler) failDeletion(op *releaseOperation, err error) (ctrl.Result, error) {
-	r.publishDeleting(op, err.Error())
+func (r *ReleaseReconciler) failDeletion(op *releaseOperation, err error, forceUpdate bool) (ctrl.Result, error) {
+	msg := truncateStatusMessage(err.Error())
+	r.publishDeleting(op, msg, forceUpdate)
 	if r.EventRecorder != nil {
-		r.Event(op.release, "Warning", "DeletionError", err.Error())
+		r.Event(op.release, "Warning", "DeletionError", msg)
 	}
 	return ctrl.Result{}, err
 }
 
 // waitDeletion writes the message in the status of the Release, and requeues it.
-func (r *ReleaseReconciler) waitDeletion(op *releaseOperation, message string) (ctrl.Result, error) {
-	r.publishDeleting(op, message)
+func (r *ReleaseReconciler) waitDeletion(op *releaseOperation, message string, forceUpdate bool) (ctrl.Result, error) {
+	r.publishDeleting(op, message, forceUpdate)
 	return ctrl.Result{RequeueAfter: DeletionRequeueDelay}, nil
 }
 
 // publishDeleting writes the phase DELETING and the message in the status of the Release. A status that cannot be
 // written does not stop the deletion.
-func (r *ReleaseReconciler) publishDeleting(op *releaseOperation, message string) {
-	if _, err := r.updateStatus(op, kv1alpha1.ReleasePhaseDeleting, message, false); err != nil {
+func (r *ReleaseReconciler) publishDeleting(op *releaseOperation, message string, forceUpdate bool) {
+	if _, err := r.updateStatus(op, kv1alpha1.ReleasePhaseDeleting, message, forceUpdate); err != nil {
 		op.logger.Error(err, "Deleting the Release without its status")
 	}
 }
@@ -219,23 +225,25 @@ func blockedHelmReleases(dependencies map[string][]string) map[string]bool {
 	return blocked
 }
 
-// deleteOtherChildren deletes the Claims, output Connections, HelmRepository and
-// OCIRepository of the Release, and returns those still present, as '<Kind> <name>'.
+// deleteOtherChildren deletes the Claims, output Connections (when ConnectionsGate is enabled),
+// HelmRepository and OCIRepository of the Release, and returns those still present, as '<Kind> <name>'.
 func (r *ReleaseReconciler) deleteOtherChildren(op *releaseOperation) ([]string, error) {
-	claims := &kv1alpha1.ClaimList{}
-	if err := r.reader().List(op.ctx, claims, client.InNamespace(op.release.Namespace)); err != nil {
-		return nil, fmt.Errorf("could not list the Claims of the Release: %s", apiError(err))
-	}
-	connections := &kv1alpha1.ConnectionList{}
-	if err := r.reader().List(op.ctx, connections, client.InNamespace(op.release.Namespace)); err != nil {
-		return nil, fmt.Errorf("could not list the Connections of the Release: %s", apiError(err))
-	}
-	children := make([]client.Object, 0, len(claims.Items)+len(connections.Items)+2)
-	for i := range claims.Items {
-		children = append(children, &claims.Items[i])
-	}
-	for i := range connections.Items {
-		children = append(children, &connections.Items[i])
+	children := make([]client.Object, 0, 2)
+	if r.ConnectionsGate {
+		claims := &kv1alpha1.ClaimList{}
+		if err := r.reader().List(op.ctx, claims, client.InNamespace(op.release.Namespace)); err != nil && !absentKind(err) {
+			return nil, fmt.Errorf("could not list the Claims of the Release: %s", apiError(err))
+		}
+		connections := &kv1alpha1.ConnectionList{}
+		if err := r.reader().List(op.ctx, connections, client.InNamespace(op.release.Namespace)); err != nil && !absentKind(err) {
+			return nil, fmt.Errorf("could not list the Connections of the Release: %s", apiError(err))
+		}
+		for i := range claims.Items {
+			children = append(children, &claims.Items[i])
+		}
+		for i := range connections.Items {
+			children = append(children, &connections.Items[i])
+		}
 	}
 	for _, source := range []client.Object{&sourcev1.HelmRepository{}, &sourcev1.OCIRepository{}} {
 		name := op.helmRepositoryName

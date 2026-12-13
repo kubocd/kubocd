@@ -121,4 +121,142 @@ Create the name of the helm repository services
 {{- default (printf "%s-helm-repository" (include "kubocd.controller.baseName" .)) .Values.controller.helmRepository.serviceName }}
 {{- end }}
 
+{{/*
+Strictly resolve a boolean value to normalized "true" or "false".
+Input: dict "value" <value> "name" <values path used in error messages>.
+Accepts nil (defaults to "false"), booleans, or Go strconv.ParseBool literals ("true", "false", "t", "f", "1", "0").
+Fails chart rendering on any other value so RBAC and controller flags cannot diverge.
+*/}}
+{{- define "kubocd.strictBool" -}}
+{{- $val := .value -}}
+{{- if kindIs "invalid" $val -}}
+false
+{{- else -}}
+  {{- $norm := lower (toString $val) -}}
+  {{- if or (eq $norm "true") (eq $norm "t") (eq $norm "1") -}}
+true
+  {{- else if or (eq $norm "false") (eq $norm "f") (eq $norm "0") -}}
+false
+  {{- else -}}
+    {{- fail (printf "invalid value %q for %s: expected true or false" (toString $val) .name) -}}
+  {{- end -}}
+{{- end -}}
+{{- end -}}
+
+{{/*
+Resolve controller.featureGates.connections (omitted means "false").
+*/}}
+{{- define "kubocd.controller.featureGate.connections" -}}
+{{- $featureGates := .Values.controller.featureGates | default dict -}}
+{{- include "kubocd.strictBool" (dict "value" (index $featureGates "connections") "name" "controller.featureGates.connections") -}}
+{{- end -}}
+
+{{/*
+Resolve controller.security.restrictPackageSources (omitted means "false").
+*/}}
+{{- define "kubocd.controller.restrictPackageSources" -}}
+{{- $security := .Values.controller.security | default dict -}}
+{{- include "kubocd.strictBool" (dict "value" (index $security "restrictPackageSources") "name" "controller.security.restrictPackageSources") -}}
+{{- end -}}
+
+{{/*
+Parse a Kubernetes byte quantity (plain integer bytes, binary Ki/Mi/Gi/Ti/Pi, or decimal k/M/G/T/P) into exact integer bytes.
+Input: dict "value" <quantity> "name" <values path used in error messages>.
+*/}}
+{{- define "kubocd.parseQuantityBytes" -}}
+{{- $val := .value -}}
+{{- $name := .name -}}
+{{- if or (kindIs "invalid" $val) (kindIs "bool" $val) (eq (toString $val) "") -}}
+  {{- fail (printf "invalid value %q for %s: expected a Kubernetes byte quantity (for example 200Mi or 1Gi)" (toString $val) $name) -}}
+{{- end -}}
+{{- $raw := "" -}}
+{{- if or (kindIs "float64" $val) (kindIs "int" $val) (kindIs "int64" $val) -}}
+  {{- if ne (float64 $val) (float64 (int64 $val)) -}}
+    {{- fail (printf "invalid value %v for %s: plain byte quantities must be integers" $val $name) -}}
+  {{- end -}}
+  {{- $raw = printf "%d" (int64 $val) -}}
+{{- else if kindIs "string" $val -}}
+  {{- $raw = $val -}}
+{{- else -}}
+  {{- fail (printf "invalid value %q for %s: expected a Kubernetes byte quantity" (toString $val) $name) -}}
+{{- end -}}
+{{- if not (regexMatch "^([0-9]+(\\.[0-9]+)?)(Ki|Mi|Gi|Ti|Pi|k|M|G|T|P)?$" $raw) -}}
+  {{- fail (printf "invalid value %q for %s: expected a positive Kubernetes byte quantity (Ki, Mi, Gi, Ti, Pi, k, M, G, T, P, or plain integer bytes)" $raw $name) -}}
+{{- end -}}
+{{- $unit := regexFind "(Ki|Mi|Gi|Ti|Pi|k|M|G|T|P)$" $raw -}}
+{{- $numStr := trimSuffix $unit $raw -}}
+{{- $mult := int64 1 -}}
+{{- if eq $unit "Ki" -}}{{- $mult = int64 1024 -}}
+{{- else if eq $unit "Mi" -}}{{- $mult = int64 1048576 -}}
+{{- else if eq $unit "Gi" -}}{{- $mult = int64 1073741824 -}}
+{{- else if eq $unit "Ti" -}}{{- $mult = int64 1099511627776 -}}
+{{- else if eq $unit "Pi" -}}{{- $mult = int64 1125899906842624 -}}
+{{- else if eq $unit "k" -}}{{- $mult = int64 1000 -}}
+{{- else if eq $unit "M" -}}{{- $mult = int64 1000000 -}}
+{{- else if eq $unit "G" -}}{{- $mult = int64 1000000000 -}}
+{{- else if eq $unit "T" -}}{{- $mult = int64 1000000000000 -}}
+{{- else if eq $unit "P" -}}{{- $mult = int64 1000000000000000 -}}
+{{- end -}}
+{{- $maxSafe := int64 4503599627370496 -}}
+{{- $bytes := int64 0 -}}
+{{- if contains "." $numStr -}}
+  {{- if eq $unit "" -}}
+    {{- fail (printf "invalid value %q for %s: plain byte quantities without a unit suffix must be integers" $raw $name) -}}
+  {{- end -}}
+  {{- $f := mulf (float64 $numStr) (float64 $mult) -}}
+  {{- if or (le $f 0.0) (gt $f (float64 $maxSafe)) -}}
+    {{- fail (printf "invalid value %q for %s: byte quantity out of supported range" $raw $name) -}}
+  {{- end -}}
+  {{- $bytes = int64 $f -}}
+{{- else -}}
+  {{- if not (regexMatch "^[1-9][0-9]{0,16}$" $numStr) -}}
+    {{- fail (printf "invalid value %q for %s: quantity must be positive without leading zeros" $raw $name) -}}
+  {{- end -}}
+  {{- $n := int64 $numStr -}}
+  {{- if gt $n (div $maxSafe $mult) -}}
+    {{- fail (printf "invalid value %q for %s: byte quantity out of supported range" $raw $name) -}}
+  {{- end -}}
+  {{- $bytes = mul $n $mult -}}
+{{- end -}}
+{{- printf "%d" $bytes -}}
+{{- end -}}
+
+{{/*
+Resolve controller.maxServerPublishedBytes, bounded by controller.volumeSize.works minus 80 MiB (83886080 bytes:
+40 MiB transient staging + 40 MiB filesystem/headroom slack).
+When controller.maxServerPublishedBytes is unset or empty, derives worksBytes - 80 MiB automatically.
+Fails chart rendering if worksBytes <= 80 MiB or if an explicit maxServerPublishedBytes exceeds worksBytes - 80 MiB.
+*/}}
+{{- define "kubocd.controller.maxServerPublishedBytes" -}}
+{{- $vol := .Values.controller.volumeSize | default dict -}}
+{{- $worksBytes := int64 (include "kubocd.parseQuantityBytes" (dict "value" (index $vol "works") "name" "controller.volumeSize.works")) -}}
+{{- $reserveBytes := int64 83886080 -}}
+{{- if le $worksBytes $reserveBytes -}}
+  {{- fail (printf "invalid controller.volumeSize.works %q (%d bytes): must exceed 80Mi (83886080 bytes) to reserve 40 MiB for staging and 40 MiB headroom" (toString (index $vol "works")) $worksBytes) -}}
+{{- end -}}
+{{- $maxAllowed := sub $worksBytes $reserveBytes -}}
+{{- $val := .Values.controller.maxServerPublishedBytes -}}
+{{- if and (not (kindIs "invalid" $val)) (ne (toString $val) "") -}}
+  {{- $str := "" -}}
+  {{- if or (kindIs "float64" $val) (kindIs "int" $val) (kindIs "int64" $val) -}}
+    {{- if ne (float64 $val) (float64 (int64 $val)) -}}
+      {{- fail (printf "invalid value %v for controller.maxServerPublishedBytes: expected a positive integer number of bytes" $val) -}}
+    {{- end -}}
+    {{- $str = printf "%d" (int64 $val) -}}
+  {{- else if kindIs "string" $val -}}
+    {{- $str = $val -}}
+  {{- end -}}
+  {{- if not (regexMatch "^[1-9][0-9]{0,16}$" $str) -}}
+    {{- fail (printf "invalid value %q for controller.maxServerPublishedBytes: expected a positive integer number of bytes" (toString $val)) -}}
+  {{- end -}}
+  {{- $explicit := int64 $str -}}
+  {{- if gt $explicit $maxAllowed -}}
+    {{- fail (printf "invalid controller.maxServerPublishedBytes %d: must not exceed controller.volumeSize.works minus 80Mi (%d bytes)" $explicit $maxAllowed) -}}
+  {{- end -}}
+  {{- printf "%d" $explicit -}}
+{{- else -}}
+  {{- printf "%d" $maxAllowed -}}
+{{- end -}}
+{{- end -}}
+
 

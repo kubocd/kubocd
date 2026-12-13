@@ -39,6 +39,7 @@ type PackageSourceSpec struct {
 	// in kubocd render to an interval that the Release file does not set.
 	// +kubebuilder:validation:Type=string
 	// +kubebuilder:validation:Pattern="^([0-9]+(\\.[0-9]+)?(ms|s|m|h))+$"
+	// +kubebuilder:validation:XValidation:rule="(oldSelf.hasValue() && self == oldSelf.value()) || duration(self) >= duration('0s')",message="must be a valid non-negative Go duration",optionalOldSelf=true
 	// +kubebuilder:default="5m"
 	// +optional
 	Interval Duration `json:"interval"`
@@ -47,6 +48,7 @@ type PackageSourceSpec struct {
 	// +kubebuilder:default="60s"
 	// +kubebuilder:validation:Type=string
 	// +kubebuilder:validation:Pattern="^([0-9]+(\\.[0-9]+)?(ms|s|m))+$"
+	// +kubebuilder:validation:XValidation:rule="(oldSelf.hasValue() && self == oldSelf.value()) || duration(self) >= duration('0s')",message="must be a valid non-negative Go duration",optionalOldSelf=true
 	// +optional
 	Timeout *Duration `json:"timeout,omitempty"`
 }
@@ -63,8 +65,13 @@ type ModuleOverrideSpec struct {
 	OnFailureStrategy string `json:"onFailureStrategy,omitempty"`
 	// Will be set as spec.timeout of the generated HelmRelease, thus providing timeout on Helm deployment.
 	// If provided, override package provided value
+	// +kubebuilder:validation:Type=string
+	// +kubebuilder:validation:MaxLength=64
+	// +kubebuilder:validation:Optional
 	Timeout *Duration `json:"timeout,omitempty"`
 	// Will be set as spec.interval of the generated HelmRelease, thus providing interval to which reconcile the helmRelease
+	// +kubebuilder:validation:Type=string
+	// +kubebuilder:validation:MaxLength=64
 	// +kubebuilder:validation:Optional
 	Interval *Duration `json:"interval,omitempty"`
 }
@@ -120,6 +127,8 @@ type ReleaseSpec struct {
 	Parameters *apiextensionsv1.JSON `json:"parameters,omitempty"`
 
 	// +kubebuilder:validation:Optional
+	// +kubebuilder:validation:MaxItems=128
+	// +kubebuilder:validation:XValidation:rule="(oldSelf.hasValue() && self == oldSelf.value()) || self.all(m, (!has(m.interval) || (m.interval.matches('^([0-9]+(\\\\.[0-9]+)?(ms|s|m|h))+$') && duration(m.interval) >= duration('0s'))) && (!has(m.timeout) || (m.timeout.matches('^([0-9]+(\\\\.[0-9]+)?(ms|s|m|h))+$') && duration(m.timeout) >= duration('0s'))))",message="moduleOverrides interval and timeout must be valid non-negative Go durations using ms, s, m, or h units",optionalOldSelf=true
 	ModuleOverrides []ModuleOverrideSpec `json:"moduleOverrides,omitempty"`
 
 	// If true, add  { install: { createNamespace: true } } to config map.

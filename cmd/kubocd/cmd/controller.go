@@ -19,8 +19,8 @@ package cmd
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"fmt"
-	"io/fs"
 	kubocdv1alpha1 "kubocd/api/v1alpha1"
 	"kubocd/internal/cache"
 	"kubocd/internal/configstore"
@@ -30,17 +30,22 @@ import (
 	"kubocd/internal/misc"
 	"kubocd/internal/rolestore"
 	"math"
+	"net"
 	"net/http"
 	"os"
 	"path"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/go-logr/logr"
 	"github.com/spf13/cobra"
 	ctrl "sigs.k8s.io/controller-runtime"
+	ctrlcache "sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/certwatcher"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/event"
@@ -72,11 +77,14 @@ var controllerParams struct {
 	helmRepoReadHeaderTimeout time.Duration
 	helmRepoIdleTimeout       time.Duration
 
-	allowDNSLookups bool
+	allowDNSLookups                 bool
+	allowDebugDumps                 bool
+	allowLeaderElectWithChartServer bool
 
-	packageLimits         controller.PackageLimits
-	maxCachedPackages     int
-	maxCachedPackagesSize int64
+	packageLimits           controller.PackageLimits
+	maxCachedPackages       int
+	maxCachedPackagesSize   int64
+	maxServerPublishedBytes int64
 
 	featureGates []string
 	// Resolved from featureGates by PersistentPreRun. Always hold an entry for each known gate.
@@ -98,11 +106,13 @@ func newReleaseReconciler(mgr ctrl.Manager, packageFetcher *controller.PackageFe
 		HelmRepoAdvAddr: controllerParams.helmRepoAdvAddr,
 		PackageCache: cache.NewCache(time.Second*60, controllerParams.maxCachedPackages,
 			controllerParams.maxCachedPackagesSize, controllerRootLog.WithName("PackageCache")),
-		ConfigStore:          theConfigStore,
-		RoleStore:            roleStore,
-		AllowDNSLookups:      controllerParams.allowDNSLookups,
-		ConnectionsGate:      controllerParams.gates[featureGateConnections],
-		OCIRepositoryOptions: controllerParams.ociRepositoryOptions,
+		ConfigStore:             theConfigStore,
+		RoleStore:               roleStore,
+		AllowDNSLookups:         controllerParams.allowDNSLookups,
+		AllowDebugDumps:         controllerParams.allowDebugDumps,
+		ConnectionsGate:         controllerParams.gates[featureGateConnections],
+		OCIRepositoryOptions:    controllerParams.ociRepositoryOptions,
+		MaxServerPublishedBytes: controllerParams.maxServerPublishedBytes,
 	}
 }
 
@@ -145,6 +155,10 @@ func init() {
 		"allowReleaseInsecureSource", false,
 		"Allow Release package sources to use insecure HTTP without a matching packageRedirect.")
 
+	controllerCmd.PersistentFlags().BoolVar(&controllerParams.ociRepositoryOptions.RestrictPackageSources,
+		"restrictPackageSources", false,
+		"Restrict Release OCI package repositories to Config.spec.allowedPackageSources (fail-closed when empty).")
+
 	controllerCmd.PersistentFlags().StringVar(&controllerParams.logConfig.Level, "logLevel", "INFO", "Log level")
 	controllerCmd.PersistentFlags().StringVar(&controllerParams.logConfig.Mode, "logMode", "dev", "Log mode: 'dev' or 'json'")
 
@@ -171,6 +185,11 @@ func init() {
 
 	controllerCmd.PersistentFlags().BoolVar(&controllerParams.allowDNSLookups, "allowDNSLookups", false,
 		"Let the templates of all packages resolve host names with resolveDNS. Release parameters never can.")
+	controllerCmd.PersistentFlags().BoolVar(&controllerParams.allowDebugDumps, "allowDebugDumps", false,
+		"Allow Release.spec.debug.dumpContext and dumpParameters to write resolved data into Release.status.")
+	controllerCmd.PersistentFlags().BoolVar(
+		&controllerParams.allowLeaderElectWithChartServer, "allowLeaderElectWithChartServer", false,
+		"Allow --leaderElect=true while the internal HTTP chart server is active.")
 
 	controllerCmd.PersistentFlags().Int64Var(&controllerParams.packageLimits.ArtifactSize, "maxPackageArtifactSize",
 		controller.DefaultPackageLimits.ArtifactSize,
@@ -188,6 +207,9 @@ func init() {
 		"The most packages kept loaded in memory. Beyond, the oldest one is loaded again from its files when needed.")
 	controllerCmd.PersistentFlags().Int64Var(&controllerParams.maxCachedPackagesSize, "maxCachedPackagesSize", 4<<20,
 		"The most bytes of original.yaml and status.yaml that the packages kept loaded in memory come from.")
+	controllerCmd.PersistentFlags().Int64Var(&controllerParams.maxServerPublishedBytes, "maxServerPublishedBytes",
+		controller.DefaultMaxServerPublishedBytes,
+		"Maximum cumulative bytes of published chart archives and package metadata under the internal chart server.")
 
 	controllerCmd.PersistentFlags().StringSliceVar(&controllerParams.featureGates, "featureGates", nil,
 		fmt.Sprintf("Comma separated list of EXPERIMENTAL features to activate, as '<name>=true|false'. Valid names: %s", strings.Join(knownFeatureGates, ", ")))
@@ -222,6 +244,10 @@ var controllerCmd = &cobra.Command{
 			_, _ = fmt.Fprintln(os.Stderr, "Invalid package cache: both of its limits must be positive, and not too large")
 			os.Exit(2)
 		}
+		if controllerParams.maxServerPublishedBytes <= 0 || controllerParams.maxServerPublishedBytes > math.MaxInt64/2 {
+			_, _ = fmt.Fprintln(os.Stderr, "Invalid maxServerPublishedBytes: must be positive and not too large")
+			os.Exit(2)
+		}
 	},
 	Run: func(cmd *cobra.Command, args []string) {
 		var tlsOpts []func(*tls.Config)
@@ -233,6 +259,14 @@ var controllerCmd = &cobra.Command{
 
 		if controllerParams.helmRepoAdvAddr == "" {
 			setupLog.Error(nil, "'helmRepoAdvAddr' is required")
+			os.Exit(2)
+		}
+		if err := validateLeaderElectChartServer(
+			controllerParams.enableLeaderElection,
+			controllerParams.helmRepoBindAddr,
+			controllerParams.allowLeaderElectWithChartServer,
+		); err != nil {
+			setupLog.Error(err, "invalid controller startup flags")
 			os.Exit(2)
 		}
 
@@ -304,17 +338,15 @@ var controllerCmd = &cobra.Command{
 			HealthProbeBindAddress: controllerParams.probeAddr,
 			LeaderElection:         controllerParams.enableLeaderElection,
 			LeaderElectionID:       "26cd80d1.kubocd.kubotal.io",
-			// LeaderElectionReleaseOnCancel defines if the leader should step down voluntarily
-			// when the Manager ends. This requires the binary to immediately end when the
-			// Manager is stopped, otherwise, this setting is unsafe. Setting this significantly
-			// speeds up voluntary leader transitions as the new leader don't have to wait
-			// LeaseDuration time first.
-			//
-			// In the default scaffold provided, the program ends immediately after
-			// the manager stops, so would be fine to enable this option. However,
-			// if you are doing or is intended to do any operation such as perform cleanups
-			// after the manager stops then its usage might be unsafe.
-			// LeaderElectionReleaseOnCancel: true,
+			Cache: ctrlcache.Options{
+				ByObject: map[client.Object]ctrlcache.ByObject{
+					&kubocdv1alpha1.Config{}: {
+						Namespaces: map[string]ctrlcache.Config{
+							myPodNamespace: {},
+						},
+					},
+				},
+			},
 		})
 		if err != nil {
 			setupLog.Error(err, "unable to start manager")
@@ -326,6 +358,10 @@ var controllerCmd = &cobra.Command{
 			controllerParams.sourceControllerOverride)
 
 		serverRoot := path.Join(controllerParams.rootDataFolder, "server")
+		if err := cleanStaleServerTempDirs(serverRoot); err != nil {
+			setupLog.Error(err, "unable to clean stale chart server staging directories")
+			os.Exit(1)
+		}
 
 		// We need to set up our own kubeClient, as mgr.GetClient() will not be usable until manager is started
 		kubeClient, err := k8sapi.GetKubeClientFromConfig(ctrl.GetConfigOrDie(), scheme)
@@ -342,28 +378,34 @@ var controllerCmd = &cobra.Command{
 		}
 		roleStore := rolestore.New(theConfigStore, controllerRootLog.WithName("roleStore"))
 
-		// ------------------------------------------------------------------------------- Connection subsystem indexes
-		// These indexes are also used by the Release controller, to lookup its input connections. So, they are
-		// registered even when the 'connections' feature gate is off, for the lookup to return an empty list
-		// instead of failing.
-
-		// Create an index to retrieve a Connection from a Contract in an efficient way
-		// index connection by contract
-		err = mgr.GetFieldIndexer().IndexField(context.Background(), &kubocdv1alpha1.Connection{}, controller.ContractIndexOnConnection, func(rawObj client.Object) []string {
-			connection := rawObj.(*kubocdv1alpha1.Connection)
-			return []string{connection.Spec.Contract}
-		})
-		if err != nil {
-			setupLog.Error(err, "Unable to index Connection by Contract")
-			os.Exit(1)
-		}
-
 		// ---------------------------------------------------------------- EXPERIMENTAL 'connections' feature gate
-		// The Contract/Connection reconcilers are only started when the gate is on. Without them, no Connection
-		// is ever validated, so none reaches the READY state and no Release consumes one.
-
-		if controllerParams.gates[featureGateConnections] {
+		// All Connection/Claim/Contract/ClusterContract indexes, informers, watches, and reconcilers are
+		// registered strictly when the connections feature gate is enabled, keeping default RBAC free of
+		// those API groups.
+		connectionsEnabled := controllerParams.gates[featureGateConnections]
+		if connectionsEnabled {
 			controllerRootLog.Info("EXPERIMENTAL feature gate is activated", "gate", featureGateConnections)
+
+			err = mgr.GetFieldIndexer().IndexField(
+				context.Background(), &kubocdv1alpha1.Connection{}, controller.ContractIndexOnConnection,
+				func(rawObj client.Object) []string {
+					connection := rawObj.(*kubocdv1alpha1.Connection)
+					return []string{connection.Spec.Contract}
+				})
+			if err != nil {
+				setupLog.Error(err, "Unable to index Connection by Contract")
+				os.Exit(1)
+			}
+
+			err = mgr.GetFieldIndexer().IndexField(
+				context.Background(), &kubocdv1alpha1.Connection{}, controller.ReleaseIndexOnOutputConnection,
+				func(rawObj client.Object) []string {
+					return controller.OutputConnectionReleaseKeys(rawObj.(*kubocdv1alpha1.Connection))
+				})
+			if err != nil {
+				setupLog.Error(err, "Unable to index Connection by Release")
+				os.Exit(1)
+			}
 
 			// ------------------------------------------------------------------------------ Contract controller setup
 
@@ -471,7 +513,7 @@ var controllerCmd = &cobra.Command{
 		}
 
 		// ---------------------------------------------------------------------------------------------------- Release controller setup
-		if err := indexReleases(mgr.GetFieldIndexer()); err != nil {
+		if err := indexReleases(mgr.GetFieldIndexer(), connectionsEnabled); err != nil {
 			setupLog.Error(err, "Unable to index the Releases")
 			os.Exit(1)
 		}
@@ -481,7 +523,8 @@ var controllerCmd = &cobra.Command{
 		}
 		releaseReconciler := newReleaseReconciler(mgr, packageFetcher, serverRoot, theConfigStore, roleStore)
 
-		err = releaseController(mgr, releaseReconciler, theConfigStore, configPublished, controllerRootLog)
+		err = releaseController(
+			mgr, releaseReconciler, theConfigStore, configPublished, myPodNamespace, connectionsEnabled, controllerRootLog)
 		if err != nil {
 			setupLog.Error(err, "unable to create controller", "controller", "Release")
 			os.Exit(1)
@@ -524,20 +567,6 @@ var controllerCmd = &cobra.Command{
 			os.Exit(1)
 		}
 
-		// ---------------------------------------------------------------------------- Misc index creation
-		// Create an index to retrieve Connections from a release in an efficient way
-		// index connection by owner release (output connection)
-		//
-		// Used by func (r *ReleaseReconciler) FindOutputConnectionFromRelease(ctx context.Context, release client.Object, logger logr.Logger) []string
-		//
-		err = mgr.GetFieldIndexer().IndexField(context.Background(), &kubocdv1alpha1.Connection{}, controller.ReleaseIndexOnOutputConnection, func(rawObj client.Object) []string {
-			return controller.OutputConnectionReleaseKeys(rawObj.(*kubocdv1alpha1.Connection))
-		})
-		if err != nil {
-			setupLog.Error(err, "Unable to index Connection by Release")
-			os.Exit(1)
-		}
-
 		// ----------------------------------------------------------------------------------------------------
 		if metricsCertWatcher != nil {
 			setupLog.Info("Adding metrics certificate watcher to manager")
@@ -547,23 +576,55 @@ var controllerCmd = &cobra.Command{
 			}
 		}
 
+		var cacheSynced atomic.Bool
+		if err := mgr.Add(&cacheSyncRunnable{cache: mgr.GetCache(), synced: &cacheSynced}); err != nil {
+			setupLog.Error(err, "unable to add cache sync runnable")
+			os.Exit(1)
+		}
+
+		var chartServerReady atomic.Bool
+		if controllerParams.helmRepoBindAddr != "0" {
+			chartServer := &helmRepoServerRunnable{
+				serverRoot:         serverRoot,
+				bindAddr:           controllerParams.helmRepoBindAddr,
+				readHeaderTimeout:  controllerParams.helmRepoReadHeaderTimeout,
+				idleTimeout:        controllerParams.helmRepoIdleTimeout,
+				needLeaderElection: controllerParams.enableLeaderElection,
+				ready:              &chartServerReady,
+				logger:             controllerRootLog.WithName("helmRepositoryServer"),
+			}
+			if err := mgr.Add(chartServer); err != nil {
+				setupLog.Error(err, "unable to add helm repository server runnable")
+				os.Exit(1)
+			}
+		} else {
+			chartServerReady.Store(true)
+		}
+
 		if err := mgr.AddHealthzCheck("healthz", healthz.Ping); err != nil {
 			setupLog.Error(err, "unable to set up health check")
 			os.Exit(1)
 		}
-		if err := mgr.AddReadyzCheck("readyz", healthz.Ping); err != nil {
-			setupLog.Error(err, "unable to set up ready check")
+		if err := mgr.AddReadyzCheck("cache-sync", func(_ *http.Request) error {
+			if !cacheSynced.Load() {
+				return errors.New("informer cache not synced")
+			}
+			return nil
+		}); err != nil {
+			setupLog.Error(err, "unable to set up cache-sync ready check")
 			os.Exit(1)
 		}
-
-		go func() {
-			// Block until our controller manager is elected leader. We presume our
-			// entire process will terminate if we lose leadership, so we don't need
-			// to handle that.
-			<-mgr.Elected()
-
-			startFileServer(serverRoot, controllerParams.helmRepoBindAddr, controllerRootLog.WithName("helmRepositoryServer"))
-		}()
+		if controllerParams.helmRepoBindAddr != "0" && !controllerParams.enableLeaderElection {
+			if err := mgr.AddReadyzCheck("chart-server", func(_ *http.Request) error {
+				if !chartServerReady.Load() {
+					return errors.New("helm repository server not ready")
+				}
+				return nil
+			}); err != nil {
+				setupLog.Error(err, "unable to set up chart-server ready check")
+				os.Exit(1)
+			}
+		}
 
 		setupLog.Info("starting manager")
 		if err := mgr.Start(ctrl.SetupSignalHandler()); err != nil {
@@ -574,51 +635,264 @@ var controllerCmd = &cobra.Command{
 	},
 }
 
-func startFileServer(path string, address string, logger logr.Logger) {
-	logger.Info("starting helm repository file server", "bindAddress", address, "path", path)
-	server := &http.Server{Addr: address, Handler: helmRepositoryHandler(path, logger)}
-	if controllerParams.helmRepoReadHeaderTimeout > 0 {
-		server.ReadHeaderTimeout = controllerParams.helmRepoReadHeaderTimeout
+type cacheSyncRunnable struct {
+	cache  ctrlcache.Cache
+	synced *atomic.Bool
+}
+
+func (c *cacheSyncRunnable) NeedLeaderElection() bool { return false }
+
+func (c *cacheSyncRunnable) Start(ctx context.Context) error {
+	if c.cache.WaitForCacheSync(ctx) {
+		c.synced.Store(true)
 	}
-	if controllerParams.helmRepoIdleTimeout > 0 {
-		server.IdleTimeout = controllerParams.helmRepoIdleTimeout
+	<-ctx.Done()
+	return nil
+}
+
+const (
+	defaultChartServerWriteTimeout = 30 * time.Second
+	maxChartServerConns            = 128
+)
+
+type helmRepoServerRunnable struct {
+	serverRoot         string
+	bindAddr           string
+	readHeaderTimeout  time.Duration
+	idleTimeout        time.Duration
+	writeTimeout       time.Duration
+	maxConns           int
+	needLeaderElection bool
+	ready              *atomic.Bool
+	logger             logr.Logger
+}
+
+func (h *helmRepoServerRunnable) NeedLeaderElection() bool { return h.needLeaderElection }
+
+func cleanStaleServerTempDirs(serverRoot string) error {
+	if err := os.RemoveAll(filepath.Join(serverRoot, "staging")); err != nil {
+		return fmt.Errorf("clean stale staging directory: %w", err)
 	}
-	// Both zero-valued timeouts fall back to ReadTimeout. Leave it and
-	// WriteTimeout unset, so disabling a limit works and downloads can finish.
-	err := server.ListenAndServe()
+	hrRoot := filepath.Join(serverRoot, "hr")
+	nsEntries, err := os.ReadDir(hrRoot)
 	if err != nil {
-		logger.Error(err, "file server error")
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return fmt.Errorf("read helm repository root: %w", err)
+	}
+	for _, nsEntry := range nsEntries {
+		if !nsEntry.IsDir() {
+			continue
+		}
+		relEntries, err := os.ReadDir(filepath.Join(hrRoot, nsEntry.Name()))
+		if err != nil {
+			continue
+		}
+		for _, relEntry := range relEntries {
+			if !relEntry.IsDir() {
+				continue
+			}
+			relDir := filepath.Join(hrRoot, nsEntry.Name(), relEntry.Name())
+			digestEntries, err := os.ReadDir(relDir)
+			if err != nil {
+				continue
+			}
+			for _, d := range digestEntries {
+				if strings.HasPrefix(d.Name(), ".pub-") {
+					_ = os.RemoveAll(filepath.Join(relDir, d.Name()))
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func (h *helmRepoServerRunnable) Start(ctx context.Context) error {
+	hrRoot := filepath.Join(h.serverRoot, "hr")
+	if err := os.MkdirAll(hrRoot, 0o700); err != nil {
+		return fmt.Errorf("create helm repository root: %w", err)
+	}
+	ln, err := net.Listen("tcp", h.bindAddr)
+	if err != nil {
+		return fmt.Errorf("bind helm repository server on %s: %w", h.bindAddr, err)
+	}
+	maxConns := h.maxConns
+	if maxConns <= 0 {
+		maxConns = maxChartServerConns
+	}
+	boundedLn := newLimitListener(ln, maxConns)
+	h.logger.Info("starting helm repository file server", "bindAddress", ln.Addr().String(), "path", hrRoot)
+	writeTimeout := h.writeTimeout
+	if writeTimeout == 0 {
+		writeTimeout = defaultChartServerWriteTimeout
+	}
+	server := &http.Server{
+		Handler:      helmRepositoryHandler(h.serverRoot, h.logger),
+		WriteTimeout: writeTimeout,
+	}
+	if h.readHeaderTimeout > 0 {
+		server.ReadHeaderTimeout = h.readHeaderTimeout
+	}
+	if h.idleTimeout > 0 {
+		server.IdleTimeout = h.idleTimeout
+	}
+	// ReadTimeout stays unset because zero ReadHeaderTimeout/IdleTimeout fall back to it,
+	// while WriteTimeout bounds hung response writers without truncating legitimate downloads.
+	serveErr := make(chan error, 1)
+	go func() {
+		err := server.Serve(boundedLn)
+		if err != nil && !errors.Is(err, http.ErrServerClosed) {
+			serveErr <- err
+			return
+		}
+		serveErr <- nil
+	}()
+	h.ready.Store(true)
+	defer h.ready.Store(false)
+
+	select {
+	case err := <-serveErr:
+		return err
+	case <-ctx.Done():
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := server.Shutdown(shutdownCtx); err != nil {
+			_ = server.Close()
+		}
+		return <-serveErr
 	}
 }
 
-// helmRepositoryHandler serves the files under root, and answers 404 for a
-// folder, as for a missing file.
-func helmRepositoryHandler(root string, logger logr.Logger) http.Handler {
+// limitListener caps the number of concurrent active TCP connections accepted by a net.Listener.
+type limitListener struct {
+	net.Listener
+	sem       chan struct{}
+	closeOnce sync.Once
+	done      chan struct{}
+}
+
+func newLimitListener(l net.Listener, n int) net.Listener {
+	return &limitListener{
+		Listener: l,
+		sem:      make(chan struct{}, n),
+		done:     make(chan struct{}),
+	}
+}
+
+func (l *limitListener) acquire() bool {
+	select {
+	case <-l.done:
+		return false
+	case l.sem <- struct{}{}:
+		return true
+	}
+}
+
+func (l *limitListener) release() { <-l.sem }
+
+func (l *limitListener) Accept() (net.Conn, error) {
+	if !l.acquire() {
+		return nil, net.ErrClosed
+	}
+	c, err := l.Listener.Accept()
+	if err != nil {
+		l.release()
+		return nil, err
+	}
+	return &limitListenerConn{Conn: c, release: l.release}, nil
+}
+
+func (l *limitListener) Close() error {
+	err := l.Listener.Close()
+	l.closeOnce.Do(func() { close(l.done) })
+	return err
+}
+
+type limitListenerConn struct {
+	net.Conn
+	releaseOnce sync.Once
+	release     func()
+}
+
+func (c *limitListenerConn) Close() error {
+	err := c.Conn.Close()
+	c.releaseOnce.Do(c.release)
+	return err
+}
+
+var chartDigestSegmentPattern = regexp.MustCompile(`^[0-9a-f]{12,64}$`)
+
+// helmRepositoryHandler serves ONLY verified Helm chart files (<ns>/<rel>/<digest>/index.yaml and *.tgz)
+// mounted strictly under /hr/ from <serverRoot>/hr. Metadata directories (<serverRoot>/meta, staging),
+// dotfiles, non-chart files, and directory listings always return 404.
+func helmRepositoryHandler(serverRoot string, logger logr.Logger) http.Handler {
+	hrRoot := filepath.Join(serverRoot, "hr")
 	mux := http.NewServeMux()
-	mux.Handle("/", RequestDumpMiddleware(http.FileServer(filesOnly{http.Dir(root)}), logger.WithName("repoServer")))
+	handler := RequestDumpMiddleware(http.StripPrefix("/hr/", chartFilesHandler(hrRoot)), logger.WithName("repoServer"))
+	mux.Handle("/hr/", handler)
 	return mux
 }
 
-// filesOnly opens the files of a file system, and none of its folders.
-type filesOnly struct {
-	fileSystem http.FileSystem
+func chartFilesHandler(hrRoot string) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		relPath, ok := allowedChartRequestPath(r.URL.Path)
+		if !ok {
+			http.NotFound(w, r)
+			return
+		}
+		root, err := os.OpenRoot(hrRoot)
+		if err != nil {
+			http.NotFound(w, r)
+			return
+		}
+		defer func() { _ = root.Close() }()
+		info, err := root.Lstat(relPath)
+		if err != nil || !info.Mode().IsRegular() {
+			http.NotFound(w, r)
+			return
+		}
+		f, err := root.Open(relPath)
+		if err != nil {
+			http.NotFound(w, r)
+			return
+		}
+		defer func() { _ = f.Close() }()
+		http.ServeContent(w, r, info.Name(), info.ModTime(), f)
+	})
 }
 
-func (f filesOnly) Open(name string) (http.File, error) {
-	file, err := f.fileSystem.Open(name)
-	if err != nil {
-		return nil, err
+const chartIndexFileName = "index.yaml"
+
+func allowedChartRequestPath(raw string) (string, bool) {
+	if raw == "" || strings.Contains(raw, `\`) || strings.Contains(raw, "\x00") {
+		return "", false
 	}
-	info, err := file.Stat()
-	if err != nil {
-		_ = file.Close()
-		return nil, err
+	parts := strings.Split(raw, "/")
+	if len(parts) != 4 {
+		return "", false
 	}
-	if info.IsDir() {
-		_ = file.Close()
-		return nil, fs.ErrNotExist
+	ns, rel, digest, file := parts[0], parts[1], parts[2], parts[3]
+	for _, seg := range []string{ns, rel, digest, file} {
+		if seg == "" || seg == "." || seg == ".." || strings.HasPrefix(seg, ".") {
+			return "", false
+		}
 	}
-	return file, nil
+	if !chartDigestSegmentPattern.MatchString(digest) {
+		return "", false
+	}
+	if file != chartIndexFileName && !strings.HasSuffix(file, ".tgz") {
+		return "", false
+	}
+	cleaned := filepath.FromSlash(path.Join(ns, rel, digest, file))
+	if !filepath.IsLocal(cleaned) {
+		return "", false
+	}
+	return cleaned, true
 }
 
 // RequestDumpMiddleware logs the incoming request
@@ -628,4 +902,14 @@ func RequestDumpMiddleware(next http.Handler, logger logr.Logger) http.Handler {
 		// Pass to next handler
 		next.ServeHTTP(w, r)
 	})
+}
+
+func validateLeaderElectChartServer(
+	enableLeaderElection bool, helmRepoBindAddr string, allowLeaderElectWithChartServer bool,
+) error {
+	if enableLeaderElection && helmRepoBindAddr != "0" && !allowLeaderElectWithChartServer {
+		return errors.New("refusing --leaderElect=true while the internal HTTP chart server is active: " +
+			"run single-replica with --leaderElect=false or pass --allowLeaderElectWithChartServer")
+	}
+	return nil
 }

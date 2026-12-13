@@ -29,9 +29,11 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	corev1 "k8s.io/api/core/v1"
+	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/tools/record"
@@ -61,7 +63,7 @@ var _ = Describe("Release with a duration out of range", func() {
 		} {
 			Expect(apierrors.IsInvalid(k8sClient.Create(sctx, release(name, pck)))).To(BeTrue(), name)
 		}
-		// They do not bound the number, and the overrides have no pattern: the API server accepts these
+		// Under v0.6.0 CRD CEL validation, all invalid and out-of-range duration creates are rejected at admission.
 		invalid := map[string]struct {
 			object *unstructured.Unstructured
 			field  []string
@@ -77,15 +79,92 @@ var _ = Describe("Release with a duration out of range", func() {
 			"override-interval": {release("override-interval", map[string]interface{}{},
 				map[string]interface{}{"module": "main", "interval": "garbage"}), nil,
 				`spec.moduleOverrides[0].interval: "garbage" is not a duration`},
+			"override-mixed": {release("override-mixed", map[string]interface{}{},
+				map[string]interface{}{"module": "main", "timeout": "abc", "interval": "300s"}), nil,
+				`spec.moduleOverrides[0].timeout: "abc" is not a duration`},
 		}
+		for name, c := range invalid {
+			Expect(apierrors.IsInvalid(k8sClient.Create(sctx, c.object.DeepCopy()))).To(BeTrue(), name)
+		}
+		// moduleOverrides must also reject sub-millisecond Go duration units (ns/us) at admission.
+		for _, unit := range []string{"500ns", "10us"} {
+			Expect(apierrors.IsInvalid(k8sClient.Create(sctx, release("override-unit-"+unit, map[string]interface{}{},
+				map[string]interface{}{"module": "main", "timeout": unit})))).To(BeTrue(), unit)
+		}
+		// Config.spec.allowedPackageSources admission validation.
+		validCfg := &kv1alpha1.Config{
+			ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "valid-sources"},
+			Spec: kv1alpha1.ConfigSpec{
+				AllowedPackageSources: []string{"ghcr.io/org", "registry.local:5000/catalog/", "[::1]:5000/org/"},
+			},
+		}
+		Expect(k8sClient.Create(sctx, validCfg)).To(Succeed())
+		for i, badSrc := range []string{
+			"oci://ghcr.io/org",
+			"ghcr.io/org/../evil",
+			"ghcr.io/org//pkg",
+			"ghcr.io/org@sha256:abc",
+			"ghcr.io/org pkg",
+			"ghcr.io/org\\evil",
+			"ghcr.io/org?q=1",
+			"ghcr.io/org#frag",
+			"ghcr.io/org/café",
+			"ghcr.io/org/pkg:1.0",
+		} {
+			badCfg := &kv1alpha1.Config{
+				ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "bad-src-" + string(rune('a'+i))},
+				Spec:       kv1alpha1.ConfigSpec{AllowedPackageSources: []string{badSrc}},
+			}
+			Expect(apierrors.IsInvalid(k8sClient.Create(sctx, badCfg))).To(BeTrue(), badSrc)
+		}
+
+		// Simulate pre-v0.6.0 Releases already stored in etcd before upgrading to the v0.6.0 CRD.
+		crdScheme := runtime.NewScheme()
+		Expect(apiextensionsv1.AddToScheme(crdScheme)).To(Succeed())
+		crdClient, err := client.New(cfg, client.Options{Scheme: crdScheme})
+		Expect(err).NotTo(HaveOccurred())
+		crdKey := types.NamespacedName{Name: "releases.kubocd.kubotal.io"}
+		originalCRD := &apiextensionsv1.CustomResourceDefinition{}
+		Expect(crdClient.Get(sctx, crdKey, originalCRD)).To(Succeed())
+		savedVersions := make([]apiextensionsv1.CustomResourceDefinitionVersion, len(originalCRD.Spec.Versions))
+		for i := range originalCRD.Spec.Versions {
+			originalCRD.Spec.Versions[i].DeepCopyInto(&savedVersions[i])
+		}
+		restoreCRD := func() {
+			current := &apiextensionsv1.CustomResourceDefinition{}
+			Expect(crdClient.Get(sctx, crdKey, current)).To(Succeed())
+			current.Spec.Versions = savedVersions
+			Expect(crdClient.Update(sctx, current)).To(Succeed())
+			Eventually(func() bool {
+				return apierrors.IsInvalid(k8sClient.Create(sctx, release("cel-probe", map[string]interface{}{"interval": "9999999h"})))
+			}).Should(BeTrue())
+		}
+		defer restoreCRD()
+
+		relaxed := originalCRD.DeepCopy()
+		specProps := relaxed.Spec.Versions[0].Schema.OpenAPIV3Schema.Properties["spec"].Properties
+		pkgProps := specProps["package"].Properties
+		for _, field := range []string{"interval", "timeout"} {
+			prop := pkgProps[field]
+			prop.XValidations = nil
+			pkgProps[field] = prop
+		}
+		overridesProp := specProps["moduleOverrides"]
+		overridesProp.XValidations = nil
+		specProps["moduleOverrides"] = overridesProp
+		Expect(crdClient.Update(sctx, relaxed)).To(Succeed())
+
 		for _, c := range invalid {
-			Expect(k8sClient.Create(sctx, c.object)).To(Succeed())
+			Eventually(func() error {
+				return k8sClient.Create(sctx, c.object.DeepCopy())
+			}).Should(Succeed())
 		}
+		restoreCRD()
 		Expect(k8sClient.Create(sctx, release("sane", map[string]interface{}{"interval": "5m"}))).To(Succeed())
 
 		releases := &kv1alpha1.ReleaseList{}
 		Expect(k8sClient.List(sctx, releases, client.InNamespace(ns))).To(Succeed())
-		Expect(releases.Items).To(HaveLen(5))
+		Expect(releases.Items).To(HaveLen(6))
 
 		informers, err := cache.New(cfg, cache.Options{Scheme: scheme.Scheme})
 		Expect(err).NotTo(HaveOccurred())
@@ -102,7 +181,7 @@ var _ = Describe("Release with a duration out of range", func() {
 			defer cancelList()
 			return informers.List(listCtx, cached, client.InNamespace(ns))
 		}).WithTimeout(20 * time.Second).Should(Succeed())
-		Expect(cached.Items).To(HaveLen(5))
+		Expect(cached.Items).To(HaveLen(6))
 
 		store := configstore.New()
 		Expect(store.AddConfigs(&kv1alpha1.ConfigList{}, "kubocd")).To(Succeed())
@@ -144,14 +223,16 @@ var _ = Describe("Release with a duration out of range", func() {
 		Expect(k8sClient.Get(sctx, sane, saneRelease)).To(Succeed())
 		Expect(saneRelease.Finalizers).To(ContainElement(global.FinalizerName))
 
-		// An invalid Release can be deleted, by a reconciler that reads from the informers
+		// Every pre-existing invalid Release (including list-item overrides) can be deleted after CRD upgrade
 		reconciler.Client, err = client.New(cfg, client.Options{Scheme: scheme.Scheme, Cache: &client.CacheOptions{Reader: informers}})
 		Expect(err).NotTo(HaveOccurred())
-		key := types.NamespacedName{Namespace: ns, Name: "interval"}
-		Expect(k8sClient.Delete(sctx, invalid["interval"].object)).To(Succeed())
-		Eventually(func() bool {
-			_, _ = reconciler.Reconcile(sctx, ctrl.Request{NamespacedName: key})
-			return apierrors.IsNotFound(k8sClient.Get(sctx, key, &kv1alpha1.Release{}))
-		}).WithTimeout(20 * time.Second).Should(BeTrue())
+		for _, name := range []string{"interval", "timeout", "override-timeout", "override-interval", "override-mixed"} {
+			key := types.NamespacedName{Namespace: ns, Name: name}
+			Expect(k8sClient.Delete(sctx, invalid[name].object)).To(Succeed(), name)
+			Eventually(func() bool {
+				_, _ = reconciler.Reconcile(sctx, ctrl.Request{NamespacedName: key})
+				return apierrors.IsNotFound(k8sClient.Get(sctx, key, &kv1alpha1.Release{}))
+			}).WithTimeout(20*time.Second).Should(BeTrue(), name)
+		}
 	})
 })

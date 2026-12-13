@@ -1,4 +1,5 @@
 {{ if .Values.controller.enabled }}
+{{- $connectionsEnabled := eq (include "kubocd.controller.featureGate.connections" .) "true" }}
 ---
 apiVersion: v1
 kind: ServiceAccount
@@ -37,9 +38,29 @@ rules:
       - kubocd.kubotal.io
     resources:
       - contexts
+    verbs:
+      - get
+      - list
+      - watch
+  - apiGroups:
+      - kubocd.kubotal.io
+    resources:
+      - releases/finalizers
+    verbs:
+      - update
+  - apiGroups:
+      - kubocd.kubotal.io
+    resources:
+      - releases/status
+      - contexts/status
+    verbs:
+      - update
+  {{- if $connectionsEnabled }}
+  - apiGroups:
+      - kubocd.kubotal.io
+    resources:
       - contracts
       - clustercontracts
-      - configs
     verbs:
       - get
       - list
@@ -59,25 +80,13 @@ rules:
   - apiGroups:
       - kubocd.kubotal.io
     resources:
-      - releases/finalizers
-    verbs:
-      - update
-  - apiGroups:
-      - kubocd.kubotal.io
-    resources:
-      - releases/status
-      - contexts/status
-    verbs:
-      - update
-  - apiGroups:
-      - kubocd.kubotal.io
-    resources:
       - connections/status
       - contracts/status
       - clustercontracts/status
       - claims/status
     verbs:
       - patch
+  {{- end }}
   - apiGroups:
       - source.toolkit.fluxcd.io
     resources:
@@ -157,6 +166,49 @@ roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: Role
   name: {{ include "kubocd.controller.clusterRoleName" . }}-leader-election
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "kubocd.controller.serviceAccountName" . }}
+    namespace: {{ .Release.Namespace }}
+
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ include "kubocd.controller.clusterRoleName" . }}-config
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "kubocd.controller.labels" . | nindent 4 }}
+  {{- with .Values.controller.commonAnnotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+rules:
+  - apiGroups:
+      - kubocd.kubotal.io
+    resources:
+      - configs
+    verbs:
+      - get
+      - list
+      - watch
+
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ include "kubocd.controller.clusterRoleName" . }}-config
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "kubocd.controller.labels" . | nindent 4 }}
+  {{- with .Values.controller.commonAnnotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ include "kubocd.controller.clusterRoleName" . }}-config
 subjects:
   - kind: ServiceAccount
     name: {{ include "kubocd.controller.serviceAccountName" . }}

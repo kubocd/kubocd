@@ -24,7 +24,7 @@ func TestRootedAppendPermissions(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got, want := info.Mode().Perm(), os.FileMode(0644); got != want {
+	if got, want := info.Mode().Perm(), os.FileMode(0600); got != want {
 		t.Fatalf("created mode = %04o; want %04o", got, want)
 	}
 }

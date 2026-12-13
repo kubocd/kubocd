@@ -43,7 +43,9 @@ func TestGeneratedControllerRBACMatchesChart(t *testing.T) {
 		}
 		generated[key] = doc
 	}
-	assertRBACObjects(t, generated, []string{"ClusterRole/manager-role", "Role/leader-election-role"})
+	assertRBACObjects(t, generated, []string{
+		"ClusterRole/manager-role", "Role/config-reader-role", "Role/leader-election-role",
+	})
 	chart := renderChart(t, "kubocd-ctrl", func(v map[string]interface{}) {
 		gates := v["controller"].(map[string]interface{})["featureGates"].(map[string]interface{})
 		gates["connections"] = true
@@ -52,12 +54,17 @@ func TestGeneratedControllerRBACMatchesChart(t *testing.T) {
 	decodeStrict(t, generated, "ClusterRole", "manager-role", generatedMain)
 	decodeStrict(t, chart, "ClusterRole", "kubocd-ctrl-controller", chartMain)
 	assertRules(t, generatedMain.Rules, chartMain.Rules)
-	assertRules(t, generatedMain.Rules, controllerRules())
+	assertRules(t, generatedMain.Rules, controllerRules(true))
+	generatedConfig, chartConfig := &rbacv1.Role{}, &rbacv1.Role{}
+	decodeStrict(t, generated, "Role", "config-reader-role", generatedConfig)
+	decodeStrict(t, chart, "Role", "kubocd-ctrl-controller-config", chartConfig)
+	assertRules(t, generatedConfig.Rules, chartConfig.Rules)
+	assertRules(t, generatedConfig.Rules, configRules())
 	generatedLease, chartLease := &rbacv1.Role{}, &rbacv1.Role{}
 	decodeStrict(t, generated, "Role", "leader-election-role", generatedLease)
 	decodeStrict(t, chart, "Role", "kubocd-ctrl-controller-leader-election", chartLease)
 	assertRules(t, generatedLease.Rules, chartLease.Rules)
-	if generatedMain.Namespace != "" || generatedLease.Namespace != "kubocd" {
+	if generatedMain.Namespace != "" || generatedConfig.Namespace != "kubocd" || generatedLease.Namespace != "kubocd" {
 		t.Error("incorrect generated RBAC scopes")
 	}
 }
@@ -67,12 +74,13 @@ type authorizationExpectation struct {
 	allowed    bool
 }
 
-func controllerAuthorizationExpectations() []authorizationExpectation {
+func controllerAuthorizationExpectations(connections bool) []authorizationExpectation {
 	allVerbs := strings.Split("get,list,watch,create,update,patch,delete,deletecollection,bind,escalate,impersonate", ",")
-	expected := controllerRules()
-	// Include every removed resource/subresource and core resource so SAR proves Allowed=false on all of them.
-	inventory := append(slices.Clone(expected),
-		rbacRule("", "secrets,configmaps,pods,namespaces", "get,list,watch,create,update,patch,delete"),
+	expected := controllerRules(connections)
+	// Include every gated/removed resource/subresource and core resource so SAR proves Allowed=false on all of them.
+	inventory := append(slices.Clone(controllerRules(true)),
+		rbacRule("", "secrets,configmaps,pods,namespaces,endpoints", "get,list,watch,create,update,patch,delete"),
+		rbacRule("discovery.k8s.io", "endpointslices", "get,list,watch,create,update,patch,delete"),
 		rbacRule("kubocd.kubotal.io",
 			"replications,replications/status,clusterconnections,clusterconnections/status,"+
 				"configs/status,configs/finalizers,contexts/finalizers,contracts/finalizers,clustercontracts/finalizers,"+
@@ -104,6 +112,9 @@ func controllerAuthorizationExpectations() []authorizationExpectation {
 			result = append(result, authorizationExpectation{attributes: authorizationv1.ResourceAttributes{
 				Group: "coordination.k8s.io", Resource: "leases", Verb: verb, Namespace: ns,
 			}, allowed: ns == "rbac-install" && slices.Contains([]string{"get", "create", "update"}, verb)})
+			result = append(result, authorizationExpectation{attributes: authorizationv1.ResourceAttributes{
+				Group: "kubocd.kubotal.io", Resource: "configs", Verb: verb, Namespace: ns,
+			}, allowed: ns == "rbac-install" && slices.Contains([]string{"get", "list", "watch"}, verb)})
 		}
 	}
 	return result
@@ -177,7 +188,7 @@ func TestControllerChartAuthorization(t *testing.T) {
 				}
 				return nil
 			}
-			expectations := controllerAuthorizationExpectations()
+			expectations := controllerAuthorizationExpectations(connections)
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 			defer cancel()
 			var last error

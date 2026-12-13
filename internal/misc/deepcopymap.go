@@ -16,62 +16,85 @@ limitations under the License.
 
 package misc
 
-/*
-	From ChatGPT
-	Below are the correct and idiomatic approaches, from most explicit (and safe) to most convenient.
+import "reflect"
 
-	Handles
-	- Nested map[string]interface{}
-	- []interface{}
+const maxTreeDepth = 64
 
-	Important: If your map contains:
-	- pointers
-	- custom structs
-	- time.Time
-	- channels / funcs (rare)
+type treeVisitKey struct {
+	kind reflect.Kind
+	ptr  uintptr
+	len  int
+}
 
-	You must define how they should be copied.
-*/
-
+// DeepCopyMap returns a deep copy of m, bounded against cyclic graphs and excessive depth.
 func DeepCopyMap(m map[string]interface{}) map[string]interface{} {
 	if m == nil {
 		return nil
 	}
+	ancestors := make(map[treeVisitKey]bool)
+	return deepCopyMap(m, 0, ancestors)
+}
+
+func deepCopyMap(m map[string]interface{}, depth int, ancestors map[treeVisitKey]bool) map[string]interface{} {
+	if m == nil || depth > maxTreeDepth {
+		return nil
+	}
+	key := treeVisitKey{kind: reflect.Map, ptr: reflect.ValueOf(m).Pointer()}
+	if ancestors[key] {
+		return nil
+	}
+	ancestors[key] = true
+	defer delete(ancestors, key)
 
 	cp := make(map[string]interface{}, len(m))
 	for k, v := range m {
-		cp[k] = deepCopy(v)
+		cp[k] = deepCopy(v, depth+1, ancestors)
 	}
 	return cp
 }
 
-func deepCopy(v interface{}) interface{} {
+func deepCopy(v interface{}, depth int, ancestors map[treeVisitKey]bool) interface{} {
+	if depth > maxTreeDepth {
+		return nil
+	}
 	switch val := v.(type) {
-
 	case map[string]interface{}:
-		return DeepCopyMap(val)
-
+		return deepCopyMap(val, depth, ancestors)
 	case []interface{}:
+		if val == nil {
+			return val
+		}
+		if len(val) > 0 {
+			key := treeVisitKey{kind: reflect.Slice, ptr: reflect.ValueOf(val).Pointer(), len: len(val)}
+			if ancestors[key] {
+				return nil
+			}
+			ancestors[key] = true
+			defer delete(ancestors, key)
+		}
 		out := make([]interface{}, len(val))
 		for i, item := range val {
-			out[i] = deepCopy(item)
+			out[i] = deepCopy(item, depth+1, ancestors)
 		}
 		return out
-
 	case map[interface{}]interface{}:
+		if val == nil {
+			return val
+		}
+		key := treeVisitKey{kind: reflect.Map, ptr: reflect.ValueOf(val).Pointer()}
+		if ancestors[key] {
+			return nil
+		}
+		ancestors[key] = true
+		defer delete(ancestors, key)
 		out := make(map[interface{}]interface{}, len(val))
-		for k, v := range val {
-			out[k] = deepCopy(v)
+		for k, item := range val {
+			out[k] = deepCopy(item, depth+1, ancestors)
 		}
 		return out
-
-	// immutable / value types → safe to reuse
 	case string, int, int64, float64, bool, nil:
 		return val
-
 	default:
-		// structs, pointers, time.Time, etc.
-		// You must decide what to do here
 		return val
 	}
 }

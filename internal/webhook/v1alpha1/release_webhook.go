@@ -27,12 +27,15 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 )
 
+// NewReleaseCustomValidator returns a Release deletion validator configured with logger.
+func NewReleaseCustomValidator(logger logr.Logger) *ReleaseCustomValidator {
+	return &ReleaseCustomValidator{logger: logger}
+}
+
 // SetupReleaseWebhookWithManager registers the webhook for Release in the manager.
 func SetupReleaseWebhookWithManager(mgr ctrl.Manager) error {
 	return ctrl.NewWebhookManagedBy(mgr, &kubocdv1alpha1.Release{}).
-		WithValidator(&ReleaseCustomValidator{
-			logger: mgr.GetLogger().WithName("release-webhook-validator"),
-		}).
+		WithValidator(NewReleaseCustomValidator(mgr.GetLogger().WithName("release-webhook-validator"))).
 		Complete()
 }
 

@@ -21,10 +21,12 @@ import (
 	"fmt"
 	kv1alpha1 "kubocd/api/v1alpha1"
 	"kubocd/internal/misc"
+	"maps"
 	"reflect"
 	"regexp"
 	"slices"
 	"strings"
+	"unicode/utf8"
 
 	fluxv2 "github.com/fluxcd/helm-controller/api/v2"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
@@ -186,6 +188,56 @@ func addJSONNames(t reflect.Type, names map[string]bool) {
 func jsonName(field reflect.StructField) string {
 	name, _, _ := strings.Cut(field.Tag.Get("json"), ",")
 	return name
+}
+
+const (
+	// maxStatusMessageBytes bounds controller status.message, condition messages,
+	// and Kubernetes Event messages so oversized diagnostics cannot break status updates.
+	maxStatusMessageBytes = 1024
+	// maxStatusDescriptionBytes bounds Release.status.printDescription.
+	maxStatusDescriptionBytes = 64 << 10
+	// maxStatusUsageTotalBytes bounds the combined byte size of Release.status.usage.
+	maxStatusUsageTotalBytes = 64 << 10
+)
+
+func truncateUTF8(msg string, maxBytes int) string {
+	if maxBytes <= 0 {
+		return ""
+	}
+	if len(msg) <= maxBytes {
+		return msg
+	}
+	const ellipsis = "..."
+	if maxBytes <= len(ellipsis) {
+		return ellipsis[:maxBytes]
+	}
+	cut := maxBytes - len(ellipsis)
+	for cut > 0 && !utf8.RuneStart(msg[cut]) {
+		cut--
+	}
+	return strings.ToValidUTF8(msg[:cut], "") + ellipsis
+}
+
+func truncateStatusMessage(msg string) string {
+	return truncateUTF8(msg, maxStatusMessageBytes)
+}
+
+func capUsageMap(usage map[string]string, maxTotalBytes int) map[string]string {
+	if len(usage) == 0 {
+		return usage
+	}
+	out := make(map[string]string, len(usage))
+	remaining := maxTotalBytes
+	for _, k := range slices.Sorted(maps.Keys(usage)) {
+		if len(k) >= remaining {
+			break
+		}
+		remaining -= len(k)
+		v := truncateUTF8(usage[k], remaining)
+		out[k] = v
+		remaining -= len(v)
+	}
+	return out
 }
 
 func Merge(base map[string]interface{}, addon *apiextensionsv1.JSON) (map[string]interface{}, error) {

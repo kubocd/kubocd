@@ -23,6 +23,7 @@ import (
 	"kubocd/internal/configstore"
 	"kubocd/internal/global"
 	"kubocd/internal/misc"
+	"strings"
 
 	sourcev1 "github.com/fluxcd/source-controller/api/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -47,6 +48,17 @@ func (*releaseInsecureSourceError) Error() string {
 // errReleaseInsecureSource is the sentinel for Release-controlled HTTP transport without a redirect.
 var errReleaseInsecureSource = &releaseInsecureSourceError{}
 
+// packageSourceNotAllowedError identifies an OCI package source rejected by allowedPackageSources.
+type packageSourceNotAllowedError struct{}
+
+// Error returns the fixed policy diagnostic without leaking repository data.
+func (*packageSourceNotAllowedError) Error() string {
+	return "OCI package repository is not allowed by platform allowedPackageSources policy"
+}
+
+// errPackageSourceNotAllowed is the sentinel for disallowed package repositories under --restrictPackageSources.
+var errPackageSourceNotAllowed = &packageSourceNotAllowedError{}
+
 // +kubebuilder:rbac:groups=source.toolkit.fluxcd.io,resources=ocirepositories,verbs=get;list;watch;create;patch;delete
 
 // handleOciRepository returns the OCIRepository of the Release once ready, or
@@ -58,7 +70,7 @@ func (r *ReleaseReconciler) handleOciRepository(op *releaseOperation) (*sourcev1
 	if err != nil {
 		//logger.V(1).Info("Unable to fetch OCI Repository", "error", err.Error())
 		if !apierrors.IsNotFound(err) {
-			return nil, "", NewReconcileError(fmt.Errorf("on '%s': %w", op.ociRepositoryName, err), false, "OCIRepositoryAccess")
+			return nil, "", NewReconcileError(fmt.Errorf("could not get OCIRepository '%s': %s", op.ociRepositoryName, apiError(err)), false, "OCIRepositoryAccess")
 		}
 		// Must create it
 		op.logger.V(0).Info("Will create associated OCIRepository", "name", op.ociRepositoryName, "namespace", op.release.Namespace)
@@ -66,6 +78,9 @@ func (r *ReleaseReconciler) handleOciRepository(op *releaseOperation) (*sourcev1
 		if err != nil {
 			if errors.Is(err, errReleaseInsecureSource) {
 				return nil, "", NewReconcileError(errReleaseInsecureSource, true, "ReleaseInsecureSource")
+			}
+			if errors.Is(err, errPackageSourceNotAllowed) {
+				return nil, "", NewReconcileError(errPackageSourceNotAllowed, true, "PackageSourceNotAllowed")
 			}
 			return nil, "", NewReconcileError(err, false, "OCIRepositoryCreateFailed")
 		}
@@ -81,6 +96,9 @@ func (r *ReleaseReconciler) handleOciRepository(op *releaseOperation) (*sourcev1
 		if err != nil {
 			if errors.Is(err, errReleaseInsecureSource) {
 				return nil, "", NewReconcileError(errReleaseInsecureSource, true, "ReleaseInsecureSource")
+			}
+			if errors.Is(err, errPackageSourceNotAllowed) {
+				return nil, "", NewReconcileError(errPackageSourceNotAllowed, true, "PackageSourceNotAllowed")
 			}
 			return nil, "", NewReconcileError(err, false, "OCIRepositoryPatchFailed")
 		}
@@ -116,12 +134,34 @@ func (r *ReleaseReconciler) handleOciRepository(op *releaseOperation) (*sourcev1
 	return ociRepository, "", nil
 }
 
+// maxConditionReasonLen bounds condition reason strings copied into Release status and events.
+const maxConditionReasonLen = 64
+
+// sanitizeConditionReason returns reason when it is a short ASCII identifier
+// suitable for Kubernetes status conditions and events, and empty otherwise.
+func sanitizeConditionReason(reason string) string {
+	if len(reason) == 0 || len(reason) > maxConditionReasonLen {
+		return ""
+	}
+	for i := 0; i < len(reason); i++ {
+		c := reason[i]
+		isLetter := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+		isDigit := c >= '0' && c <= '9'
+		if !isLetter && !isDigit && c != '_' && c != '-' && c != '.' {
+			return ""
+		}
+	}
+	return reason
+}
+
 // notReadySource is the message of a Release whose Flux source, of the kind
-// and the name given, is not ready, with the message of its Ready condition.
+// and the name given, is not ready, with its sanitized Ready condition reason.
 func notReadySource(kind string, name string, conditions []metav1.Condition) string {
 	message := fmt.Sprintf("%s '%s' is not ready", kind, name)
-	if ready := apimeta.FindStatusCondition(conditions, "Ready"); ready != nil && ready.Message != "" {
-		message += ": " + ready.Message
+	if ready := apimeta.FindStatusCondition(conditions, "Ready"); ready != nil {
+		if reason := sanitizeConditionReason(ready.Reason); reason != "" {
+			message += ": " + reason
+		}
 	}
 	return message
 }
@@ -133,6 +173,8 @@ type OCIRepositoryOptions struct {
 	AllowRedirectVerifyDrop bool
 	// AllowReleaseInsecureSource permits Release-controlled HTTP transport without a matching redirect.
 	AllowReleaseInsecureSource bool
+	// RestrictPackageSources enforces Config.spec.allowedPackageSources on the final OCI repository URL.
+	RestrictPackageSources bool
 }
 
 // PopulateOciRepository fills the source specification using a matching redirect or the Release package.
@@ -162,8 +204,8 @@ func PopulateOciRepository(
 		ociRepository.Spec.ServiceAccountName = packageRedirectSpec.ServiceAccountName
 		ociRepository.Spec.CertSecretRef = packageRedirectSpec.CertSecretRef
 		ociRepository.Spec.ProxySecretRef = packageRedirectSpec.ProxySecretRef
-		ociRepository.Spec.Interval = packageRedirectSpec.Interval
-		ociRepository.Spec.Timeout = packageRedirectSpec.Timeout
+		ociRepository.Spec.Interval = packageRedirectSpec.Interval.MetaV1()
+		ociRepository.Spec.Timeout = packageRedirectSpec.Timeout.MetaV1Ptr()
 		ociRepository.Spec.Ignore = packageRedirectSpec.Ignore
 		ociRepository.Spec.Insecure = packageRedirectSpec.Insecure
 		ociRepository.Spec.Suspend = packageRedirectSpec.Suspend
@@ -187,6 +229,12 @@ func PopulateOciRepository(
 		ociRepository.Spec.Insecure = release.Spec.Package.Insecure
 		ociRepository.Spec.Suspend = release.Spec.Package.Suspend
 	}
+	if options.RestrictPackageSources {
+		finalRepo := strings.TrimPrefix(ociRepository.Spec.URL, "oci://")
+		if configStore == nil || !configStore.IsPackageSourceAllowed(finalRepo) {
+			return errPackageSourceNotAllowed
+		}
+	}
 	//ociRepository.Spec.LayerSelector = nil // Wll take the first one
 	ociRepository.Spec.LayerSelector = &sourcev1.OCILayerSelector{
 		MediaType: mediaType,
@@ -208,30 +256,40 @@ func (r *ReleaseReconciler) createOciRepository(op *releaseOperation, mediaType 
 		return fmt.Errorf("unable to set owner reference on OCIRepository '%s': %w", op.ociRepositoryName, err)
 	}
 	if err = r.Create(op.ctx, ociRepository); err != nil {
-		return fmt.Errorf("error while creating associated OCIRepository '%s': %w", op.ociRepositoryName, err)
+		return fmt.Errorf("error while creating associated OCIRepository '%s': %s", op.ociRepositoryName, apiError(err))
 	}
 	return nil
 }
 
 func (r *ReleaseReconciler) patchOciRepository(op *releaseOperation, ociRepository *sourcev1.OCIRepository, mediaType string, ociOperation string) (bool, error) {
 	originalGeneration := ociRepository.Generation
+	existing := ociRepository.DeepCopy()
 	patch := mergeFromWithUID(ociRepository)
 	err := PopulateOciRepository(ociRepository, op.release, mediaType, ociOperation, r.ConfigStore, r.OCIRepositoryOptions)
 	if err != nil {
-		if errors.Is(err, errReleaseInsecureSource) && ociRepository.Spec.Insecure && metav1.IsControlledBy(ociRepository, op.release) {
-			base := ociRepository.DeepCopy()
+		if errors.Is(err, errReleaseInsecureSource) && existing.Spec.Insecure && metav1.IsControlledBy(existing, op.release) {
+			base := existing.DeepCopy()
 			base.UID = ""
-			secured := ociRepository.DeepCopy()
+			secured := existing.DeepCopy()
 			secured.Spec.Insecure = false
 			if patchErr := r.Patch(op.ctx, secured, client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{})); patchErr != nil {
 				return false, errors.New("could not disable insecure transport on associated OCIRepository")
+			}
+		}
+		if errors.Is(err, errPackageSourceNotAllowed) && !existing.Spec.Suspend && metav1.IsControlledBy(existing, op.release) {
+			base := existing.DeepCopy()
+			base.UID = ""
+			secured := existing.DeepCopy()
+			secured.Spec.Suspend = true
+			if patchErr := r.Patch(op.ctx, secured, client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{})); patchErr != nil {
+				return false, errors.New("could not suspend disallowed associated OCIRepository")
 			}
 		}
 		return false, fmt.Errorf("error while patching OCIRepository '%s': %w", ociRepository.Name, err)
 	}
 	err = r.Patch(op.ctx, ociRepository, patch)
 	if err != nil {
-		return false, fmt.Errorf("error while patching OCIRepository '%s': %w", ociRepository.Name, err)
+		return false, fmt.Errorf("error while patching OCIRepository '%s': %s", ociRepository.Name, apiError(err))
 	}
 	return originalGeneration != ociRepository.Generation, nil
 }

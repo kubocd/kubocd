@@ -121,14 +121,22 @@ func CollectConnectionDecls(schema map[string]interface{}, isContext bool) ([]Co
 		return nil, nil
 	}
 	decls := make([]ConnectionDecl, 0)
-	err := collectConnectionDecls(schema, nil, false, false, isContext, &decls)
+	nodes := 0
+	err := collectConnectionDecls(schema, nil, false, false, isContext, &decls, 0, &nodes)
 	if err != nil {
 		return nil, err
 	}
 	return decls, nil
 }
 
-func collectConnectionDecls(node map[string]interface{}, path []string, required bool, inArray bool, isContext bool, decls *[]ConnectionDecl) error {
+func collectConnectionDecls(node map[string]interface{}, path []string, required bool, inArray bool, isContext bool, decls *[]ConnectionDecl, depth int, nodes *int) error {
+	if depth > MaxSchemaDepth {
+		return fmt.Errorf("schema exceeds maximum nesting depth of %d", MaxSchemaDepth)
+	}
+	*nodes++
+	if *nodes > MaxSchemaNodes {
+		return fmt.Errorf("schema exceeds maximum node limit of %d", MaxSchemaNodes)
+	}
 	pathStr := strings.Join(path, ".")
 	if marker, ok := node[MarkerConnectionRef]; ok {
 		markerMap, _ := marker.(map[string]interface{})
@@ -162,13 +170,13 @@ func collectConnectionDecls(node map[string]interface{}, path []string, required
 			if !ok {
 				continue
 			}
-			if err := collectConnectionDecls(child, append(path, k), requiredSet[k], inArray, isContext, decls); err != nil {
+			if err := collectConnectionDecls(child, append(path, k), requiredSet[k], inArray, isContext, decls, depth+1, nodes); err != nil {
 				return err
 			}
 		}
 	}
 	if items, ok := node["items"].(map[string]interface{}); ok {
-		if err := collectConnectionDecls(items, append(path, "[]"), false, true, isContext, decls); err != nil {
+		if err := collectConnectionDecls(items, append(path, "[]"), false, true, isContext, decls, depth+1, nodes); err != nil {
 			return err
 		}
 	}

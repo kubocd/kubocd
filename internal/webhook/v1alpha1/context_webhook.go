@@ -27,12 +27,15 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 )
 
+// NewContextCustomValidator returns a Context deletion validator configured with logger.
+func NewContextCustomValidator(logger logr.Logger) *ContextCustomValidator {
+	return &ContextCustomValidator{logger: logger}
+}
+
 // SetupContextWebhookWithManager registers the webhook for Context in the manager.
 func SetupContextWebhookWithManager(mgr ctrl.Manager) error {
 	return ctrl.NewWebhookManagedBy(mgr, &kubocdv1alpha1.Context{}).
-		WithValidator(&ContextCustomValidator{
-			logger: mgr.GetLogger().WithName("context-webhook-validator"),
-		}).
+		WithValidator(NewContextCustomValidator(mgr.GetLogger().WithName("context-webhook-validator"))).
 		Complete()
 }
 

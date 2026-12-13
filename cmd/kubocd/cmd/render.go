@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"errors"
 	"fmt"
 	"io"
 	kapi "kubocd/api/v1alpha1"
@@ -39,13 +40,21 @@ import (
 	"path"
 	"path/filepath"
 	"strings"
+	"time"
 
 	fluxv2 "github.com/fluxcd/helm-controller/api/v2"
 	sourcev1 "github.com/fluxcd/source-controller/api/v1"
 	"github.com/go-logr/logr"
 	"github.com/spf13/cobra"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/validation"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+)
+
+const (
+	renderHelmTimeout  = 2 * time.Minute
+	maxHelmStdoutBytes = 64 << 20
+	maxHelmStderrBytes = 4 << 20
 )
 
 var renderParams struct {
@@ -57,6 +66,7 @@ var renderParams struct {
 	debug           bool
 	trace           bool
 	allowDNSLookups bool
+	skipVerify      bool
 
 	ociRepositoryOptions controller.OCIRepositoryOptions
 }
@@ -79,6 +89,10 @@ func init() {
 		"allowReleaseInsecureSource", false,
 		"Allow Release package sources to use insecure HTTP without a matching packageRedirect.")
 
+	renderCmd.PersistentFlags().BoolVar(&renderParams.ociRepositoryOptions.RestrictPackageSources,
+		"restrictPackageSources", false,
+		"Require Release package sources (after packageRedirects) to match Config.spec.allowedPackageSources.")
+
 	renderCmd.PersistentFlags().StringVarP(&renderParams.output, "output", "o", "./.render",
 		"Output directory; an empty value prints top-level dumps to stdout and leaves charts/, modules/ "+
 			"and connection append files in the current directory")
@@ -89,6 +103,8 @@ func init() {
 	renderCmd.PersistentFlags().BoolVar(&renderParams.trace, "trace", false, "Enable trace logging")
 	renderCmd.PersistentFlags().BoolVar(&renderParams.allowDNSLookups, "allowDNSLookups", false,
 		"Let the package templates resolve host names with resolveDNS, as the controller option of the same name")
+	renderCmd.PersistentFlags().BoolVar(&renderParams.skipVerify, "skipVerify", false,
+		"Skip OCI package signature verification when spec.package.verify is set (insecure, prints a warning)")
 }
 
 // renderPackageFunctions returns the functions of the package templates,
@@ -224,6 +240,9 @@ var renderCmd = &cobra.Command{
 				}
 
 			} else {
+				if err := checkRenderVerification(ociRepository, renderParams.skipVerify, os.Stderr); err != nil {
+					return err
+				}
 				op := &oci.Operation{
 					AllowInsecureCredentials: renderParams.sourceOptions.AllowInsecureCredentials,
 					WorkDir:                  renderParams.workDir,
@@ -418,13 +437,71 @@ var renderCmd = &cobra.Command{
 // standard error.
 type helmCommand func(args ...string) (stdout []byte, stderr []byte, err error)
 
-// runHelm runs the helm found on the PATH.
+// checkRenderVerification fails closed when ociRepository requires signature verification
+// unless skipVerify is explicitly enabled, in which case a warning is printed to warnOut.
+func checkRenderVerification(ociRepository *sourcev1.OCIRepository, skipVerify bool, warnOut io.Writer) error {
+	if ociRepository == nil || ociRepository.Spec.Verify == nil {
+		return nil
+	}
+	if !skipVerify {
+		return fmt.Errorf("release requires OCI signature verification (spec.package.verify is set), " +
+			"which 'kubocd render' does not perform: re-run with --skipVerify to preview without signature verification")
+	}
+	tag := ""
+	if ociRepository.Spec.Reference != nil {
+		tag = ociRepository.Spec.Reference.Tag
+	}
+	_, _ = fmt.Fprintf(warnOut,
+		"WARNING: skipping OCI signature verification for %s:%s (--skipVerify)\n", ociRepository.Spec.URL, tag)
+	return nil
+}
+
+var errSubprocessOutputLimit = errors.New("subprocess output exceeded limit")
+
+type limitedSubprocessBuffer struct {
+	buf      bytes.Buffer
+	limit    int
+	exceeded bool
+	cancel   context.CancelFunc
+}
+
+func (b *limitedSubprocessBuffer) Write(p []byte) (int, error) {
+	rem := b.limit - b.buf.Len()
+	if len(p) > rem {
+		if rem > 0 {
+			_, _ = b.buf.Write(p[:rem])
+		}
+		b.exceeded = true
+		if b.cancel != nil {
+			b.cancel()
+		}
+		return 0, errSubprocessOutputLimit
+	}
+	return b.buf.Write(p)
+}
+
+// runHelm runs the helm found on the PATH with an explicit execution timeout
+// and bounded stdout (64 MiB) and stderr (4 MiB) buffers.
 func runHelm(args ...string) ([]byte, []byte, error) {
-	var stdout, stderr bytes.Buffer
-	command := exec.Command("helm", args...)
-	command.Stdout, command.Stderr = &stdout, &stderr
+	return runHelmWithLimits(renderHelmTimeout, maxHelmStdoutBytes, maxHelmStderrBytes, args...)
+}
+
+func runHelmWithLimits(timeout time.Duration, maxStdout, maxStderr int, args ...string) ([]byte, []byte, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	stdout := &limitedSubprocessBuffer{limit: maxStdout, cancel: cancel}
+	stderr := &limitedSubprocessBuffer{limit: maxStderr, cancel: cancel}
+	command := exec.CommandContext(ctx, "helm", args...)
+	command.Stdout = stdout
+	command.Stderr = stderr
 	err := command.Run()
-	return stdout.Bytes(), stderr.Bytes(), err
+	if stdout.exceeded {
+		return nil, stderr.buf.Bytes(), fmt.Errorf("helm stdout exceeded limit of %d bytes", maxStdout)
+	}
+	if stderr.exceeded {
+		return nil, stderr.buf.Bytes(), fmt.Errorf("helm stderr exceeded limit of %d bytes", maxStderr)
+	}
+	return stdout.buf.Bytes(), stderr.buf.Bytes(), err
 }
 
 // fluxReleaseName returns the name under which helm-controller installs
@@ -519,16 +596,47 @@ func previewModulesAt(output, chartsDir misc.RootedDir, release *kapi.Release, p
 		if err != nil {
 			return fmt.Errorf("could not determine chart folder: %w", err)
 		}
-		args := []string{"template", "--debug", "-n", helmRelease.GetReleaseNamespace(), fluxReleaseName(helmRelease),
-			chartFolder, "--values", path.Join(out, "values.yaml")}
+		releaseNS := helmRelease.GetReleaseNamespace()
+		if err := validateHelmNamespace(releaseNS); err != nil {
+			return fmt.Errorf("module %s: %w", module.Name, err)
+		}
+		releaseName := fluxReleaseName(helmRelease)
+		if err := validateHelmReleaseName(releaseName); err != nil {
+			return fmt.Errorf("module %s: %w", module.Name, err)
+		}
+		if chartFolder == "" || strings.HasPrefix(chartFolder, "-") {
+			return fmt.Errorf("module %s: invalid chart folder path %q", module.Name, chartFolder)
+		}
+		valuesFile := path.Join(out, "values.yaml")
+		args := []string{"template", "-n", releaseNS, "--values", valuesFile, "--", releaseName, chartFolder}
 		manifests, messages, err := helm(args...)
+		if len(messages) > 0 {
+			if writeErr := destination.WriteFile("helm-error.log", messages, 0o600); writeErr != nil {
+				return fmt.Errorf("could not write helm diagnostics log for module %s: %w", module.Name, writeErr)
+			}
+		}
 		if err != nil {
-			fmt.Printf("\nexec: helm %s\n", strings.Join(args, " "))
-			fmt.Printf("%s\n%s\n", string(manifests), string(messages))
+			if len(messages) > 0 {
+				_, _ = fmt.Fprintf(diagnostics, "helm template failed for module %s, details written to %s\n",
+					module.Name, filepath.Join(out, "helm-error.log"))
+			}
 			return fmt.Errorf("failed to generate manifest: %w", err)
 		}
-		_, _ = diagnostics.Write(messages)
 		cmn.DumpTxt(out, "manifests.yaml", string(manifests))
+	}
+	return nil
+}
+
+func validateHelmNamespace(ns string) error {
+	if ns == "" || strings.HasPrefix(ns, "-") || len(validation.IsDNS1123Label(ns)) > 0 {
+		return fmt.Errorf("invalid Helm target namespace %q", ns)
+	}
+	return nil
+}
+
+func validateHelmReleaseName(name string) error {
+	if name == "" || len(name) > 53 || strings.HasPrefix(name, "-") || len(validation.IsDNS1123Subdomain(name)) > 0 {
+		return fmt.Errorf("invalid Helm release name %q", name)
 	}
 	return nil
 }

@@ -32,7 +32,7 @@ func Dump(output string, fileName string, ap interface{}) {
 	}
 	if output != "" {
 		target := path.Join(output, fileName)
-		err := os.WriteFile(target, []byte(out), 0644)
+		err := os.WriteFile(target, []byte(out), 0o600)
 		if err != nil {
 			_, _ = fmt.Fprintf(os.Stderr, "ERROR: %s\n", err.Error())
 			os.Exit(1)
@@ -57,7 +57,7 @@ func DumpTxt(output string, fileName string, txt string) {
 	}
 	if output != "" {
 		target := path.Join(output, fileName)
-		err := os.WriteFile(target, []byte(out), 0644)
+		err := os.WriteFile(target, []byte(out), 0o600)
 		if err != nil {
 			_, _ = fmt.Fprintf(os.Stderr, "ERROR: %s\n", err.Error())
 			os.Exit(1)

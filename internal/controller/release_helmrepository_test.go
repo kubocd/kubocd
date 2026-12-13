@@ -25,6 +25,7 @@ import (
 	"crypto/sha256"
 	"fmt"
 	kv1alpha1 "kubocd/api/v1alpha1"
+	"kubocd/internal/kubopackage"
 	"maps"
 	"net/http"
 	"net/http/httptest"
@@ -79,10 +80,22 @@ func packageArchive(t *testing.T, files map[string]string) []byte {
 // and an option that points the OCIRepository of the Release to the server,
 // with the digest of the archive, and gives the reconciler a fetcher that
 // extracts it, as in production.
+func testChartTgz(t *testing.T, name, version string) []byte {
+	t.Helper()
+	chartYAML := fmt.Sprintf("apiVersion: v2\nname: %s\nversion: %s\n", name, version)
+	return packageArchive(t, map[string]string{
+		name + "/Chart.yaml": chartYAML,
+	})
+}
+
 func servedPackage(t *testing.T, manifest string) (map[string]string, func(*ReleaseReconciler)) {
 	t.Helper()
-	files := map[string]string{"original.yaml": manifest,
-		"status.yaml": "apiVersion: v1alpha1\nchartByModule:\n  main: {name: demo, version: 1.0.0}\n"}
+	chartBytes := testChartTgz(t, "demo", "1.0.0")
+	files := map[string]string{
+		"original.yaml":  manifest,
+		"status.yaml":    "apiVersion: v1alpha1\nchartByModule:\n  main: {name: demo, version: 1.0.0}\n",
+		"demo-1.0.0.tgz": string(chartBytes),
+	}
 	return files, servedArchive(t, packageArchive(t, files))
 }
 
@@ -114,6 +127,9 @@ func servedArchive(t *testing.T, archive []byte) func(*ReleaseReconciler) {
 func coldFolder(t *testing.T) func(*ReleaseReconciler) {
 	return func(r *ReleaseReconciler) {
 		if err := os.RemoveAll(filepath.Join(r.ServerRoot, "hr")); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.RemoveAll(filepath.Join(r.ServerRoot, "meta")); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -237,12 +253,29 @@ func TestAColdStartKeepsTheHelmRepositoryOfAnUnchangedPackage(t *testing.T) {
 	cold := newReleaseTestbed(t, manifest, "", afterRenderContext, coldFolder(t), served, countingHelmRepositoryWrites(writes))
 	got := cold.reconcile(t)
 
-	folder := filepath.Join(cold.reconciler.ServerRoot, "hr", "apps", "demo")
-	files["revision.txt"] = reconcileRevision
-	for name, content := range files {
-		if read, err := os.ReadFile(filepath.Join(folder, name)); err != nil || string(read) != content {
-			t.Errorf("got %s %q (%v), want the content served %q", name, read, err, content)
+	_, revDigest, err := kubopackage.ExtractRevisionDigest(reconcileRevision)
+	if err != nil {
+		t.Fatal(err)
+	}
+	metaFolder := filepath.Join(cold.reconciler.ServerRoot, "meta", "apps", "demo")
+	hrFolder := filepath.Join(cold.reconciler.ServerRoot, "hr", "apps", "demo", revDigest)
+	for name, content := range map[string]string{
+		"original.yaml": files["original.yaml"],
+		"status.yaml":   files["status.yaml"],
+		"revision.txt":  reconcileRevision,
+	} {
+		if read, err := os.ReadFile(filepath.Join(metaFolder, name)); err != nil || string(read) != content {
+			t.Errorf("got meta %s %q (%v), want %q", name, read, err, content)
 		}
+		if _, err := os.Stat(filepath.Join(hrFolder, name)); !os.IsNotExist(err) {
+			t.Errorf("served hr folder must not expose %s (err=%v)", name, err)
+		}
+	}
+	if read, err := os.ReadFile(filepath.Join(hrFolder, "demo-1.0.0.tgz")); err != nil || string(read) != files["demo-1.0.0.tgz"] {
+		t.Errorf("got published chart archive err=%v len=%d", err, len(read))
+	}
+	if idx, err := os.ReadFile(filepath.Join(hrFolder, "index.yaml")); err != nil || !strings.Contains(string(idx), "demo-1.0.0.tgz") {
+		t.Errorf("got published index.yaml %q (%v), want local chart entry", idx, err)
 	}
 	if deletes, _ := writes.counts(); deletes != 0 || hasEvent(got.events, "HelmRepositoryDeleted") {
 		t.Errorf("got %d deletions of the HelmRepository and the events %q, want none", deletes, got.events)

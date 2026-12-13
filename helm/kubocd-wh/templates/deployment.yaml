@@ -124,6 +124,7 @@ spec:
               mountPath: {{ .mountPath }}
           {{- end }}
           {{- end }}
+      automountServiceAccountToken: {{ if and .Values.webhook.metrics.enabled .Values.webhook.metrics.secured }}true{{ else }}false{{ end }}
       securityContext:
         {{- toYaml .Values.webhook.podSecurityContext | nindent 8 }}
       serviceAccountName: {{ include "kubocd.webhook.serviceAccountName" . }}

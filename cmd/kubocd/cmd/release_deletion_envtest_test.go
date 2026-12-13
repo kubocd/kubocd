@@ -141,7 +141,7 @@ func newDeletionFixture(t *testing.T) *deletionFixture {
 	}
 	reconciler := &controller.ReleaseReconciler{Client: cached, APIReader: server.client,
 		EventRecorder: record.NewFakeRecorder(100), Logger: logr.Discard(), ServerRoot: root, ConfigStore: store,
-		RoleStore: rolestore.New(store, logr.Discard())}
+		RoleStore: rolestore.New(store, logr.Discard()), ConnectionsGate: true}
 	return &deletionFixture{server: server, reconciler: reconciler, release: release, folder: folder}
 }
 

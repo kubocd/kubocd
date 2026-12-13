@@ -76,7 +76,9 @@ func mapFunctions() map[string]mapFunction {
 			return findReleaseFromContext(r, configstore.New(), l)
 		}, &kubocdv1alpha1.Context{ObjectMeta: named},
 			"findReleaseFromContext(): Unable to find Context bindings", contextIndexOnRelease + "=apps:" + watchCanary},
-		"findReleaseFromConfig": {findReleaseFromConfig, &kubocdv1alpha1.Config{ObjectMeta: named},
+		"findReleaseFromConfig": {func(r client.Reader, l logr.Logger) handler.MapFunc {
+			return findReleaseFromConfig(r, "apps", l)
+		}, &kubocdv1alpha1.Config{ObjectMeta: named},
 			"findReleaseFromConfig(): Unable to find releases", ""},
 		"findChildFromParent": {findChildFromParent, &kubocdv1alpha1.Context{ObjectMeta: named},
 			"findChildFromParent(): Unable to find Context bindings", parentIndexOnChild + "=apps:" + watchCanary},
@@ -218,15 +220,39 @@ func (f *failingIndexer) IndexField(_ context.Context, _ client.Object, field st
 func TestAnIndexOfTheReleasesThatCannotBeCreatedIsReturned(t *testing.T) {
 	names := []string{watchedInputConnectionIndexOnRelease, contextIndexOnRelease}
 	for _, name := range names {
-		err := indexReleases(&failingIndexer{failing: name})
+		err := indexReleases(&failingIndexer{failing: name}, true)
 		want := "could not create the index " + name + " of the Releases: unable to get the informer"
 		if err == nil || err.Error() != want {
 			t.Errorf("got %v, want %q", err, want)
 		}
 	}
 	indexer := &failingIndexer{}
-	if err := indexReleases(indexer); err != nil || !slices.Equal(indexer.created, names) {
+	if err := indexReleases(indexer, true); err != nil || !slices.Equal(indexer.created, names) {
 		t.Fatalf("got error %v and the indexes %q, want %q", err, indexer.created, names)
+	}
+	// With connectionsGate=false, only contextIndexOnRelease is registered.
+	noConnIndexer := &failingIndexer{}
+	if err := indexReleases(noConnIndexer, false); err != nil ||
+		!slices.Equal(noConnIndexer.created, []string{contextIndexOnRelease}) {
+		t.Fatalf("connectionsGate=false: got error %v and indexes %q, want [%q]",
+			err, noConnIndexer.created, contextIndexOnRelease)
+	}
+}
+
+func TestFindReleaseFromConfigIgnoresForeignNamespaces(t *testing.T) {
+	called := false
+	reader := listing(t, func(list client.ObjectList, _ string) error {
+		called = true
+		return twoObjects(list)
+	})
+	fn := findReleaseFromConfig(reader, "kubocd", logr.Discard())
+	foreignCfg := &kubocdv1alpha1.Config{ObjectMeta: metav1.ObjectMeta{Namespace: "tenant-a", Name: "evil"}}
+	if got := fn(context.Background(), foreignCfg); len(got) != 0 || called {
+		t.Fatalf("foreign namespace Config should be ignored without listing Releases, got=%v called=%t", got, called)
+	}
+	ctrlCfg := &kubocdv1alpha1.Config{ObjectMeta: metav1.ObjectMeta{Namespace: "kubocd", Name: "ok"}}
+	if got := fn(context.Background(), ctrlCfg); len(got) != 2 || !called {
+		t.Fatalf("controller namespace Config should list Releases, got=%v called=%t", got, called)
 	}
 }
 

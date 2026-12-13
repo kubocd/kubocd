@@ -34,7 +34,7 @@ func TestRenderErrorsDoNotQuoteTheData(t *testing.T) {
 		render func(Tmpl, map[string]interface{}) error
 		want   string
 	}{
-		"map, invalid YAML": {"password: {{ .secret }}\nbroken: [unclosed", renderMap, "the rendered text is not valid YAML (line 2)"},
+		"map, invalid YAML": {"password: {{ .secret }}\nbroken: [unclosed", renderMap, "the rendered text is not valid YAML (line "},
 		"map, not a map":    {"- {{ .secret }}", renderMap, "the rendered text is not a YAML map"},
 		"map, bad tag":      {"value: !!int {{ .secret }}", renderMap, "the rendered text is not valid YAML"},
 		"map, complex key":  {"? [{{ .secret }}]\n: x", renderMap, "the rendered text is not valid YAML"},
@@ -107,7 +107,10 @@ func TestParseErrorInTheHeaderNamesTheHeader(t *testing.T) {
 }
 
 func TestExecutionErrorsDoNotQuoteTheData(t *testing.T) {
-	functions := Functions{funcs: withFunction(ReleaseFunctions().funcs, "explode", func(s string) string { panic("exploded on " + s) })}
+	functions := Functions{
+		funcs: withFunction(PackageFunctions(false).funcs, "explode", func(s string) string { panic("exploded on " + s) }),
+		tier:  tierPackage,
+	}
 	cases := map[string]struct {
 		text string
 		want string

@@ -23,6 +23,7 @@ import (
 	kv1alpha1 "kubocd/api/v1alpha1"
 	"kubocd/internal/cache"
 	"kubocd/internal/configstore"
+	"kubocd/internal/kubopackage"
 	"os"
 	"path/filepath"
 	"sync/atomic"
@@ -59,6 +60,11 @@ func (s *movingVersion) Version() uint64 {
 	return s.version.Add(1)
 }
 
+func newDurationPtr(d time.Duration) *kv1alpha1.Duration {
+	v := kv1alpha1.NewDuration(d)
+	return &v
+}
+
 func TestAChangeOfTheConfigsReachesAPackageInCache(t *testing.T) {
 	testbed := newReleaseTestbed(t, fmt.Sprintf(afterRenderPackage, "", ""), "", afterRenderContext)
 	cached := &recordingCache{Cache: testbed.reconciler.PackageCache}
@@ -69,7 +75,7 @@ func TestAChangeOfTheConfigsReachesAPackageInCache(t *testing.T) {
 	}{
 		{nil, 2 * time.Minute, 30 * time.Minute},
 		{[]kv1alpha1.Config{{ObjectMeta: metav1.ObjectMeta{Name: "config"}, Spec: kv1alpha1.ConfigSpec{
-			DefaultHelmTimeout: &metav1.Duration{Duration: 7 * time.Minute}, DefaultHelmInterval: &metav1.Duration{Duration: 9 * time.Minute}}}},
+			DefaultHelmTimeout: newDurationPtr(7 * time.Minute), DefaultHelmInterval: newDurationPtr(9 * time.Minute)}}},
 			7 * time.Minute, 9 * time.Minute},
 	} {
 		if want.configs != nil {
@@ -112,7 +118,7 @@ func TestThePackageInCacheWeighsItsManifests(t *testing.T) {
 	if got := testbed.reconcile(t); got.err != nil {
 		t.Fatal(got.err)
 	}
-	status, err := os.ReadFile(filepath.Join(testbed.reconciler.ServerRoot, "hr", "apps", "demo", "status.yaml"))
+	status, err := os.ReadFile(filepath.Join(testbed.reconciler.ServerRoot, "meta", "apps", "demo", "status.yaml"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -143,7 +149,18 @@ func withRevision(t *testing.T, revision string) func(*ReleaseReconciler) {
 		if err := r.Update(ctx, helmRepository); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(filepath.Join(r.ServerRoot, "hr", "apps", "demo", "revision.txt"), []byte(revision), 0o600); err != nil {
+		_, revDigest, err := kubopackage.ExtractRevisionDigest(revision)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(r.ServerRoot, "meta", "apps", "demo", "revision.txt"), []byte(revision), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		hrDir := filepath.Join(r.ServerRoot, "hr", "apps", "demo", revDigest)
+		if err := os.MkdirAll(hrDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(hrDir, "index.yaml"), []byte("apiVersion: v1\nentries: {}\n"), 0o600); err != nil {
 			t.Fatal(err)
 		}
 	}

@@ -102,8 +102,9 @@ func strategy(name string, value string) *v1alpha1.OnFailureStrategySpec {
 	return &v1alpha1.OnFailureStrategySpec{Name: name, Strategy: &apiextensionsv1.JSON{Raw: []byte(value)}}
 }
 
-func duration(d time.Duration) *metav1.Duration {
-	return &metav1.Duration{Duration: d}
+func duration(d time.Duration) *v1alpha1.Duration {
+	v := v1alpha1.NewDuration(d)
+	return &v
 }
 
 // configsA and configsB set every field of the configuration, each to another value.

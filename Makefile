@@ -210,7 +210,7 @@ build-kubocd: ## Build kubocd binary.
 
 .PHONY: cli-release
 cli-release: display  ## Upload a release of kubocd cli client
-	export APP_VERSION=$(APP_VERSION); export BUILD_TS=$(BUILD_TS); goreleaser release --clean --skip validate
+	export APP_VERSION=$(APP_VERSION); export BUILD_TS=$(BUILD_TS); goreleaser release --clean
 
 .PHONY: cli-build
 cli-build:	display ## Build locally a release of kubocd cli client
@@ -240,9 +240,10 @@ docker-push: check-registry ## Push docker image with the manager.
 # because the buildx container driver runs on an isolated network and requires TLS/trusted registry configs.
 # Use standard docker-build (which runs on the host network daemon) for local development testing.
 PLATFORMS ?= linux/arm64,linux/amd64
+BUILDKIT_IMAGE ?= moby/buildkit:buildx-stable-1@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c
 .PHONY: docker-buildx
 docker-buildx: check-registry display  ## Build and push docker image with cross-platform support
-	- $(CONTAINER_TOOL) buildx create --name kubocd-builder --driver=docker-container
+	- $(CONTAINER_TOOL) buildx create --name kubocd-builder --driver=docker-container --driver-opt image=$(BUILDKIT_IMAGE)
 	$(CONTAINER_TOOL) buildx build --builder kubocd-builder --push --platform=$(PLATFORMS) --build-arg VERSION=$(APP_VERSION) --build-arg BUILD_TS=$(BUILD_TS) --tag $(IMG_REPO):$(APP_VERSION) -f Dockerfile .; \
 	status=$$?; $(CONTAINER_TOOL) buildx rm kubocd-builder; exit $$status
 
@@ -258,6 +259,7 @@ define CHART_CTRL_YAML
 apiVersion: v2
 name: kubocd-ctrl
 version: $(HELM_VERSION)
+kubeVersion: ">= 1.30.0-0"
 sources:
   - https://github.com/kubocd/kubocd
 appVersion: $(APP_VERSION)
@@ -271,7 +273,7 @@ chart-ctrl-yaml: check-registry ## Generate the helm/kubocd-ctrl/Chart.yaml
 	echo "$$CHART_CTRL_YAML" >./helm/kubocd-ctrl/Chart.yaml
 
 .PHONY: chart-ctrl
-chart-ctrl: chart-ctrl-yaml crds ## Build and push controller helm chart
+chart-ctrl: chart-ctrl-yaml ## Build and push controller helm chart
 	cd ./helm && helm package -d ./../tmp kubocd-ctrl && helm push ./../tmp/kubocd-ctrl-${HELM_VERSION}.tgz oci://${HELM_DOCKER_REPO}
 
 
@@ -293,34 +295,64 @@ chart-wh-yaml: check-registry ## Generate the helm/kubocd-wh/Chart.yaml
 	echo "$$CHART_WH_YAML" >./helm/kubocd-wh/Chart.yaml
 
 .PHONY: chart-wh
-chart-wh: chart-wh-yaml crds ## Build and push webhook helm chart
+chart-wh: chart-wh-yaml ## Build and push webhook helm chart
 	cd ./helm && helm package -d ./../tmp kubocd-wh && helm push ./../tmp/kubocd-wh-${HELM_VERSION}.tgz oci://${HELM_DOCKER_REPO}
 
 .PHONY: charts
 charts: display chart-ctrl chart-wh ## Build and push both charts
 
 .PHONY: verify-charts
-verify-charts: ## Lint charts in a temporary directory and verify controller RBAC rules
+verify-charts: ## Lint charts in a temporary directory and verify controller and webhook RBAC, strategy, and SA token rules
 	@set -eu; \
 	tmpdir="$$(mktemp -d)"; \
 	trap 'rm -rf "$$tmpdir"' EXIT; \
 	cp -R helm/kubocd-ctrl helm/kubocd-wh "$$tmpdir/"; \
 	for chart in kubocd-ctrl kubocd-wh; do \
-		printf '# Generated for local verification\napiVersion: v2\nname: %s\nversion: %s\nsources:\n  - https://github.com/kubocd/kubocd\nappVersion: %s\nannotations:\n  kubotal_image_repository: registry.local/exec/kubocd\n' \
+		kube_ver=""; \
+		if [ "$$chart" = "kubocd-ctrl" ]; then kube_ver='kubeVersion: ">= 1.30.0-0"\n'; fi; \
+		printf "# Generated for local verification\napiVersion: v2\nname: %s\nversion: %s\n$${kube_ver}sources:\n  - https://github.com/kubocd/kubocd\nappVersion: %s\nannotations:\n  kubotal_image_repository: registry.local/exec/kubocd\n" \
 			"$$chart" "$(HELM_VERSION)" "$(APP_VERSION)" > "$$tmpdir/$$chart/Chart.yaml"; \
 	done; \
 	helm lint "$$tmpdir/kubocd-ctrl" "$$tmpdir/kubocd-wh"; \
 	printf 'controller:\n  featureGates:\n    connections: null\n' > "$$tmpdir/null-connections.yaml"; \
-	for extra in "" "--set controller.featureGates.connections=true" "-f $$tmpdir/null-connections.yaml" "--set controller.featureGates.replications=false"; do \
+	for extra in "" "-f $$tmpdir/null-connections.yaml" "--set-string controller.featureGates.connections=0" "--set controller.featureGates.replications=false" "--set controller.featureGates.connections=true"; do \
 		rendered="$$(helm template test "$$tmpdir/kubocd-ctrl" $$extra)"; \
-		rbac_docs="$$(printf '%s\n' "$$rendered" | awk '/^---/{in_role=0; next} /^kind:[[:space:]]*(ClusterRole|Role)[[:space:]]*$$/{in_role=1} in_role{print}')"; \
-		if ! printf '%s\n' "$$rbac_docs" | grep -Eq '^[[:space:]]*-[[:space:]]*releases[[:space:]]*$$'; then \
+		cr_docs="$$(printf '%s\n' "$$rendered" | awk '/^---/{in_cr=0; next} /^kind:[[:space:]]*ClusterRole[[:space:]]*$$/{in_cr=1} in_cr{print}')"; \
+		role_docs="$$(printf '%s\n' "$$rendered" | awk '/^---/{in_r=0; next} /^kind:[[:space:]]*Role[[:space:]]*$$/{in_r=1} in_r{print}')"; \
+		if ! printf '%s\n' "$$cr_docs" | grep -Eq '^[[:space:]]*-[[:space:]]*releases[[:space:]]*$$'; then \
 			echo "ERROR: Expected ClusterRole releases rule missing in kubocd-ctrl (args: $$extra)" >&2; \
 			exit 1; \
 		fi; \
-		if printf '%s\n' "$$rbac_docs" | grep -Eq '^[[:space:]]*-[[:space:]]*["'"'"']?(secrets|configmaps|replications(/.*)?|clusterconnections(/.*)?|pods|namespaces|\*)["'"'"']?[[:space:]]*$$'; then \
-			echo "ERROR: Forbidden RBAC resource found in kubocd-ctrl (args: $$extra)" >&2; \
+		if printf '%s\n' "$$cr_docs" | grep -Eq '^[[:space:]]*-[[:space:]]*["'"'"']?(secrets|configmaps|configs(/.*)?|replications(/.*)?|clusterconnections(/.*)?|pods|namespaces|endpoints|endpointslices|\*)["'"'"']?[[:space:]]*$$'; then \
+			echo "ERROR: Forbidden ClusterRole resource found in kubocd-ctrl (args: $$extra)" >&2; \
 			exit 1; \
+		fi; \
+		if printf '%s\n' "$$role_docs" | grep -Eq '^[[:space:]]*-[[:space:]]*["'"'"']?(secrets|configmaps|replications(/.*)?|clusterconnections(/.*)?|pods|namespaces|endpoints|endpointslices|\*)["'"'"']?[[:space:]]*$$'; then \
+			echo "ERROR: Forbidden namespaced Role resource found in kubocd-ctrl (args: $$extra)" >&2; \
+			exit 1; \
+		fi; \
+		for ns_res in leases configs; do \
+			if ! printf '%s\n' "$$role_docs" | grep -Eq "^[[:space:]]*-[[:space:]]*$${ns_res}[[:space:]]*$$"; then \
+				echo "ERROR: Expected namespaced Role resource $$ns_res missing in kubocd-ctrl (args: $$extra)" >&2; \
+				exit 1; \
+			fi; \
+		done; \
+		if [ "$$extra" = "--set controller.featureGates.connections=true" ]; then \
+			for conn_res in connections claims contracts clustercontracts; do \
+				if ! printf '%s\n' "$$cr_docs" | grep -Eq "^[[:space:]]*-[[:space:]]*$${conn_res}[[:space:]]*$$"; then \
+					echo "ERROR: Expected connections-gated resource $$conn_res missing when connections=true" >&2; \
+					exit 1; \
+				fi; \
+			done; \
+		else \
+			if printf '%s\n' "$$cr_docs" | grep -Eq '^[[:space:]]*-[[:space:]]*["'"'"']?(connections(/.*)?|claims(/.*)?|contracts(/.*)?|clustercontracts(/.*)?)["'"'"']?[[:space:]]*$$'; then \
+				echo "ERROR: connections-gated resource present in ClusterRole when connections is disabled (args: $$extra)" >&2; \
+				exit 1; \
+			fi; \
+			if ! printf '%s\n' "$$rendered" | grep -q -- '--featureGates=connections=false'; then \
+				echo "ERROR: Expected normalized --featureGates=connections=false when connections is disabled (args: $$extra)" >&2; \
+				exit 1; \
+			fi; \
 		fi; \
 		if printf '%s\n' "$$rendered" | grep -q 'replications='; then \
 			echo "ERROR: Removed replications feature gate emitted in kubocd-ctrl args (args: $$extra)" >&2; \
@@ -328,6 +360,71 @@ verify-charts: ## Lint charts in a temporary directory and verify controller RBA
 		fi; \
 		if printf '%s\n' "$$rendered" | grep -q 'connections=<nil>'; then \
 			echo "ERROR: Null connections feature gate rendered as <nil> (args: $$extra)" >&2; \
+			exit 1; \
+		fi; \
+	done; \
+	default_ctrl="$$(helm template test "$$tmpdir/kubocd-ctrl")"; \
+	if ! printf '%s\n' "$$default_ctrl" | grep -Eq '^[[:space:]]*replicas:[[:space:]]*1[[:space:]]*$$'; then \
+		echo "ERROR: kubocd-ctrl default replicaCount must be 1" >&2; \
+		exit 1; \
+	fi; \
+	if ! printf '%s\n' "$$default_ctrl" | grep -Eq '^[[:space:]]*type:[[:space:]]*Recreate[[:space:]]*$$' || ! printf '%s\n' "$$default_ctrl" | grep -Eq '^[[:space:]]*rollingUpdate:[[:space:]]*null[[:space:]]*$$'; then \
+		echo "ERROR: kubocd-ctrl Deployment strategy must set type: Recreate and rollingUpdate: null" >&2; \
+		exit 1; \
+	fi; \
+	if ! printf '%s\n' "$$default_ctrl" | grep -q -- '--leaderElect=false'; then \
+		echo "ERROR: kubocd-ctrl default Deployment must pass --leaderElect=false" >&2; \
+		exit 1; \
+	fi; \
+	zero_ctrl="$$(helm template test "$$tmpdir/kubocd-ctrl" --set controller.replicaCount=0)"; \
+	if ! printf '%s\n' "$$zero_ctrl" | grep -Eq '^[[:space:]]*replicas:[[:space:]]*0[[:space:]]*$$' || ! printf '%s\n' "$$zero_ctrl" | grep -q -- '--leaderElect=false'; then \
+		echo "ERROR: kubocd-ctrl replicaCount=0 must render replicas: 0 with --leaderElect=false" >&2; \
+		exit 1; \
+	fi; \
+	for bad_repl in 2 -1; do \
+		if repl_err="$$(helm template test "$$tmpdir/kubocd-ctrl" --set controller.replicaCount=$$bad_repl 2>&1)"; then \
+			echo "ERROR: controller.replicaCount=$$bad_repl must fail chart rendering" >&2; \
+			exit 1; \
+		elif ! printf '%s\n' "$$repl_err" | grep -q 'controller.replicaCount must be 0 or 1'; then \
+			echo "ERROR: controller.replicaCount=$$bad_repl failed with unexpected error: $$repl_err" >&2; \
+			exit 1; \
+		fi; \
+	done; \
+	if bogus_err="$$(helm template test "$$tmpdir/kubocd-ctrl" --set-string controller.featureGates.connections=bogus 2>&1)"; then \
+		echo "ERROR: controller.featureGates.connections=bogus must fail chart rendering" >&2; \
+		exit 1; \
+	elif ! printf '%s\n' "$$bogus_err" | grep -q 'invalid value "bogus" for controller.featureGates.connections'; then \
+		echo "ERROR: controller.featureGates.connections=bogus failed with unexpected error: $$bogus_err" >&2; \
+		exit 1; \
+	fi; \
+	if printf '%s\n' "$$default_ctrl" | grep -q -- '--restrictPackageSources'; then \
+		echo "ERROR: kubocd-ctrl default Deployment must not pass --restrictPackageSources" >&2; \
+		exit 1; \
+	fi; \
+	if ! printf '%s\n' "$$default_ctrl" | grep -q -- '--maxServerPublishedBytes=125829120'; then \
+		echo "ERROR: kubocd-ctrl default Deployment (works=200Mi) must derive --maxServerPublishedBytes=125829120" >&2; \
+		exit 1; \
+	fi; \
+	derived_ctrl="$$(helm template test "$$tmpdir/kubocd-ctrl" --set controller.volumeSize.works=300Mi)"; \
+	if ! printf '%s\n' "$$derived_ctrl" | grep -q -- '--maxServerPublishedBytes=230686720'; then \
+		echo "ERROR: kubocd-ctrl works=300Mi must derive --maxServerPublishedBytes=230686720 (220 MiB)" >&2; \
+		exit 1; \
+	fi; \
+	sec_ctrl="$$(helm template test "$$tmpdir/kubocd-ctrl" --set controller.security.restrictPackageSources=true --set controller.volumeSize.works=300Mi --set controller.maxServerPublishedBytes=209715200)"; \
+	if ! printf '%s\n' "$$sec_ctrl" | grep -q -- '--restrictPackageSources=true' || ! printf '%s\n' "$$sec_ctrl" | grep -q -- '--maxServerPublishedBytes=209715200'; then \
+		echo "ERROR: kubocd-ctrl must pass --restrictPackageSources=true and --maxServerPublishedBytes=209715200 when configured within works-80Mi" >&2; \
+		exit 1; \
+	fi; \
+	if helm template test "$$tmpdir/kubocd-ctrl" --set-string controller.security.restrictPackageSources=0 | grep -q -- '--restrictPackageSources'; then \
+		echo "ERROR: controller.security.restrictPackageSources=0 must not pass --restrictPackageSources" >&2; \
+		exit 1; \
+	fi; \
+	for bad_val in "controller.security.restrictPackageSources=yes" "controller.maxServerPublishedBytes=0" "controller.maxServerPublishedBytes=12MiB" "controller.maxServerPublishedBytes=125829121" "controller.volumeSize.works=80Mi"; do \
+		if val_err="$$(helm template test "$$tmpdir/kubocd-ctrl" --set-string "$$bad_val" 2>&1)"; then \
+			echo "ERROR: $$bad_val must fail chart rendering" >&2; \
+			exit 1; \
+		elif ! printf '%s\n' "$$val_err" | grep -q "$${bad_val%%=*}"; then \
+			echo "ERROR: $$bad_val failed with unexpected error: $$val_err" >&2; \
 			exit 1; \
 		fi; \
 	done; \
@@ -348,7 +445,22 @@ verify-charts: ## Lint charts in a temporary directory and verify controller RBA
 		echo "ERROR: kubocd-wh inject-ca-from annotation must reference certificateName" >&2; \
 		exit 1; \
 	fi; \
-	echo "verify-charts passed: helm lint, helm template, and RBAC checks succeeded."
+	printf 'webhook:\n  metrics:\n    enabled: null\n' > "$$tmpdir/null-wh-metrics.yaml"; \
+	for wh_extra in "" "--set webhook.metrics.enabled=true --set webhook.metrics.secured=false" "-f $$tmpdir/null-wh-metrics.yaml"; do \
+		wh_doc="$$(helm template test "$$tmpdir/kubocd-wh" $$wh_extra)"; \
+		false_cnt="$$(printf '%s\n' "$$wh_doc" | grep -Ec '^[[:space:]]*automountServiceAccountToken:[[:space:]]*false[[:space:]]*$$')"; \
+		if [ "$$false_cnt" -ne 2 ] || printf '%s\n' "$$wh_doc" | grep -Eq 'automountServiceAccountToken:[[:space:]]*true|<no value>'; then \
+			echo "ERROR: kubocd-wh must set automountServiceAccountToken: false on ServiceAccount and Deployment (args: $$wh_extra)" >&2; \
+			exit 1; \
+		fi; \
+	done; \
+	wh_sec="$$(helm template test "$$tmpdir/kubocd-wh" --set webhook.metrics.enabled=true --set webhook.metrics.secured=true)"; \
+	true_cnt="$$(printf '%s\n' "$$wh_sec" | grep -Ec '^[[:space:]]*automountServiceAccountToken:[[:space:]]*true[[:space:]]*$$')"; \
+	if [ "$$true_cnt" -ne 2 ] || printf '%s\n' "$$wh_sec" | grep -Eq 'automountServiceAccountToken:[[:space:]]*false'; then \
+		echo "ERROR: kubocd-wh must set automountServiceAccountToken: true on ServiceAccount and Deployment when secured metrics are enabled" >&2; \
+		exit 1; \
+	fi; \
+	echo "verify-charts passed: helm lint, helm template, RBAC, strategy, and SA token checks succeeded."
 
 ##@ Dependencies
 
@@ -369,8 +481,8 @@ GOLANGCI_LINT ?= go tool golangci-lint
 # directive in go.mod and invoked through `go tool ...` — no separate version
 # variables are needed here. Kustomize is the one of the PATH.
 #
-# setup-envtest is installed in $(LOCALBIN) on demand, at the release branch of
-# the controller-runtime version of go.mod (ENVTEST_VERSION below), and
+# setup-envtest is installed in $(LOCALBIN) on demand, at the pinned release tag
+# below (ENVTEST_VERSION, kept in sync with .devcontainer/Dockerfile), and
 # pre-cached in the Devcontainer.
 #
 # govulncheck is the other exception: it runs through `go run` at the version
@@ -378,8 +490,8 @@ GOLANGCI_LINT ?= go tool golangci-lint
 # graph of KuboCD.
 GOVULNCHECK_VERSION ?= v1.9.0
 #
-#ENVTEST_VERSION is the version of controller-runtime release branch to fetch the envtest setup script (i.e. release-0.20)
-ENVTEST_VERSION ?= $(shell go list -m -f "{{ .Version }}" sigs.k8s.io/controller-runtime | awk -F'[v.]' '{printf "release-%d.%d", $$2, $$3}')
+# ENVTEST_VERSION pins the exact setup-envtest release tag (no floating branch).
+ENVTEST_VERSION ?= v0.25.2
 #ENVTEST_K8S_VERSION is the version of Kubernetes to use for setting up ENVTEST binaries (i.e. 1.31)
 ENVTEST_K8S_VERSION ?= $(shell go list -m -f "{{ .Version }}" k8s.io/api | awk -F'[v.]' '{printf "1.%d", $$3}')
 

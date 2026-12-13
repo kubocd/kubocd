@@ -109,7 +109,6 @@ func refusingParentReads(base client.WithWatch) client.WithWatch {
 }
 
 func TestAMissingParentIsToldFromAFailedRead(t *testing.T) {
-	const forbidden = `contexts.kubocd.kubotal.io "parent" is forbidden: access denied`
 	child := &kv1alpha1.Context{ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "child"},
 		Spec: kv1alpha1.ContextSpec{Parents: []kv1alpha1.NamespacedName{{Name: "parent"}}}}
 	missing := reconcileContext(t, contextClient(t, child.DeepCopy()), "child")
@@ -118,9 +117,9 @@ func TestAMissingParentIsToldFromAFailedRead(t *testing.T) {
 	}
 	parent := &kv1alpha1.Context{ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "parent"}}
 	refused := reconcileContext(t, refusingParentReads(contextClient(t, child.DeepCopy(), parent)), "child")
-	want := "could not get parent 'apps:parent': " + forbidden
+	want := "could not get parent 'apps:parent': the API server answered Forbidden, " + objectWithheld
 	var rErr ReconcileError
-	if refused.err == nil || refused.err.Error() != want || !errors.As(refused.err, &rErr) || !apierrors.IsForbidden(rErr.GetBaseError()) ||
+	if refused.err == nil || refused.err.Error() != want || !errors.As(refused.err, &rErr) || rErr.IsFatal() ||
 		!slices.Equal(refused.events, []string{"Warning GetParent " + want}) {
 		t.Fatalf("refused read: got error %v and events %q, want the error %q and the GetParent event", refused.err, refused.events, want)
 	}

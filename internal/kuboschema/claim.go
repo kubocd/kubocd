@@ -60,6 +60,15 @@ func shapeClaim(node map[string]interface{}) {
 
 // shapeClaims shapes the claim parameters of an openAPI schema, which carry the marker only.
 func shapeClaims(node map[string]interface{}) {
+	nodes := 0
+	shapeClaimsBounded(node, 0, &nodes)
+}
+
+func shapeClaimsBounded(node map[string]interface{}, depth int, nodes *int) {
+	if node == nil || depth > MaxSchemaDepth || *nodes > MaxSchemaNodes {
+		return
+	}
+	*nodes++
 	if _, ok := node[MarkerClaim].(map[string]interface{}); ok {
 		shapeClaim(node)
 		return
@@ -67,12 +76,12 @@ func shapeClaims(node map[string]interface{}) {
 	if properties, ok := node["properties"].(map[string]interface{}); ok {
 		for _, v := range properties {
 			if child, ok := v.(map[string]interface{}); ok {
-				shapeClaims(child)
+				shapeClaimsBounded(child, depth+1, nodes)
 			}
 		}
 	}
 	if items, ok := node["items"].(map[string]interface{}); ok {
-		shapeClaims(items)
+		shapeClaimsBounded(items, depth+1, nodes)
 	}
 }
 
@@ -117,7 +126,8 @@ type ClaimDecl struct {
 // Release makes its own claims, and inside array items.
 func CollectClaimDecls(schema map[string]interface{}, isContext bool) ([]ClaimDecl, error) {
 	decls := make([]ClaimDecl, 0)
-	if err := collectClaimDecls(schema, nil, false, false, isContext, &decls); err != nil {
+	nodes := 0
+	if err := collectClaimDecls(schema, nil, false, false, isContext, &decls, 0, &nodes); err != nil {
 		return nil, err
 	}
 	slices.SortFunc(decls, func(a, b ClaimDecl) int {
@@ -126,7 +136,14 @@ func CollectClaimDecls(schema map[string]interface{}, isContext bool) ([]ClaimDe
 	return decls, nil
 }
 
-func collectClaimDecls(node map[string]interface{}, path []string, required bool, inArray bool, isContext bool, decls *[]ClaimDecl) error {
+func collectClaimDecls(node map[string]interface{}, path []string, required bool, inArray bool, isContext bool, decls *[]ClaimDecl, depth int, nodes *int) error {
+	if depth > MaxSchemaDepth {
+		return fmt.Errorf("schema exceeds maximum nesting depth of %d", MaxSchemaDepth)
+	}
+	*nodes++
+	if *nodes > MaxSchemaNodes {
+		return fmt.Errorf("schema exceeds maximum node limit of %d", MaxSchemaNodes)
+	}
 	if marker, ok := node[MarkerClaim].(map[string]interface{}); ok {
 		pathStr := strings.Join(path, ".")
 		if isContext {
@@ -154,13 +171,13 @@ func collectClaimDecls(node map[string]interface{}, path []string, required bool
 			if !ok {
 				continue
 			}
-			if err := collectClaimDecls(child, append(path, k), requiredSet[k], inArray, isContext, decls); err != nil {
+			if err := collectClaimDecls(child, append(path, k), requiredSet[k], inArray, isContext, decls, depth+1, nodes); err != nil {
 				return err
 			}
 		}
 	}
 	if items, ok := node["items"].(map[string]interface{}); ok {
-		if err := collectClaimDecls(items, append(path, "[]"), false, true, isContext, decls); err != nil {
+		if err := collectClaimDecls(items, append(path, "[]"), false, true, isContext, decls, depth+1, nodes); err != nil {
 			return err
 		}
 	}

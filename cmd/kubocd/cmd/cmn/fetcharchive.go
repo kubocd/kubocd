@@ -17,6 +17,11 @@ limitations under the License.
 package cmn
 
 import (
+	"archive/tar"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"kubocd/cmd/kubocd/cmd/helmrepo"
@@ -30,6 +35,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"sort"
 	"strings"
 
 	"github.com/go-git/go-git/v5"
@@ -64,7 +70,7 @@ func FetchArchives(printPrefix string, pck *kubopackage.Package, assemblyPath, w
 func FetchArchivesAt(printPrefix string, pck *kubopackage.Package, assembly, work misc.RootedDir,
 	packageFolder string, sourceOpts ...SourceOptions) ([]ArchiveInfo, *kubopackage.Status, error) {
 	workDir := work.Path()
-	chartSet := make(map[string]bool) // To deduplicate
+	chartDigests := make(map[string]string) // targetArchiveName -> canonical content SHA-256
 	archives := make([]ArchiveInfo, 0, len(pck.Modules))
 	status := &kubopackage.Status{
 		ApiVersion:    global.PackageApiVersion,
@@ -112,8 +118,8 @@ func FetchArchivesAt(printPrefix string, pck *kubopackage.Package, assembly, wor
 				}
 			} else if module.Source.Local != nil {
 				chartPath := module.Source.Local.Path
-				if !path.IsAbs(chartPath) {
-					chartPath = path.Join(packageFolder, module.Source.Local.Path)
+				if !filepath.IsAbs(chartPath) {
+					chartPath = filepath.Join(packageFolder, module.Source.Local.Path)
 				}
 				archive, err = getHelmCharArchiveFromLocal(printPrefix+"    ", chartPath, module.Name, workDir, sourceOpts...)
 				if err != nil {
@@ -133,15 +139,24 @@ func FetchArchivesAt(printPrefix string, pck *kubopackage.Package, assembly, wor
 		if err != nil {
 			return nil, nil, err
 		}
+		if err := validateChartArchiveSegment("name", chartName); err != nil {
+			return nil, nil, fmt.Errorf("module '%s': %w", module.Name, err)
+		}
+		if err := validateChartArchiveSegment("version", chartVersion); err != nil {
+			return nil, nil, fmt.Errorf("module '%s': %w", module.Name, err)
+		}
 		targetArchiveName := fmt.Sprintf("%s-%s.tgz", chartName, chartVersion)
 		target, err := assembly.Child(targetArchiveName)
 		if err != nil {
 			return nil, nil, err
 		}
+		contentDigest, err := canonicalChartDigestAt(work, sourceName, sourceOptions(sourceOpts).ArchiveLimits)
+		if err != nil {
+			return nil, nil, fmt.Errorf("module '%s': unable to digest chart archive: %w", module.Name, err)
+		}
 		targetArchivePath := target.Path()
-		_, ok := chartSet[targetArchiveName]
-		if !ok {
-			chartSet[targetArchiveName] = true
+		if prevDigest, exists := chartDigests[targetArchiveName]; !exists {
+			chartDigests[targetArchiveName] = contentDigest
 			archives = append(archives, ArchiveInfo{
 				Name: targetArchiveName,
 				Path: targetArchivePath,
@@ -150,6 +165,10 @@ func FetchArchivesAt(printPrefix string, pck *kubopackage.Package, assembly, wor
 			if err != nil {
 				return nil, nil, fmt.Errorf("cannot copy %s to %s: %w", archive, targetArchivePath, err)
 			}
+		} else if prevDigest != contentDigest {
+			return nil, nil, fmt.Errorf(
+				"module '%s': chart '%s' conflicts with a different chart archive of the same name and version",
+				module.Name, targetArchiveName)
 		}
 		status.ChartByModule[module.Name] = kubopackage.ChartRef{
 			Name:    chartName,
@@ -184,8 +203,13 @@ func getHelmChartArchiveFromGit(printPrefix, url, branch, tag, chartPath, module
 		return "", err
 	}
 	loc := destination.Path()
-	repoLocation := path.Join(loc, "repo")
-	chartLocation := path.Join(repoLocation, chartPath)
+	repoLocation := filepath.Join(loc, "repo")
+	stageLocation := filepath.Join(loc, "stage")
+	defer func() {
+		_ = os.RemoveAll(repoLocation)
+		_ = os.RemoveAll(stageLocation)
+	}()
+	chartLocation := filepath.Join(repoLocation, chartPath)
 	archiveName := fmt.Sprintf("%s.tgz", moduleName)
 	archiveFile, err := destination.Child(archiveName)
 	if err != nil {
@@ -198,8 +222,24 @@ func getHelmChartArchiveFromGit(printPrefix, url, branch, tag, chartPath, module
 		URL:           url,
 		Progress:      io.Discard,
 		ReferenceName: misc.Ternary(tag == "", plumbing.NewBranchReferenceName(branch), plumbing.NewTagReferenceName(tag)),
+		SingleBranch:  true,
+		Depth:         1,
 	}
 	err = cloneGitWithCredentials(repoLocation, options, policy, http.DefaultTransport)
+	if err != nil && tag == "" && isHexCommitSHA(branch) {
+		_ = os.RemoveAll(repoLocation)
+		fallback := &git.CloneOptions{
+			URL:      url,
+			Progress: io.Discard,
+		}
+		if cloneErr := cloneGitWithCredentials(repoLocation, fallback, policy, http.DefaultTransport); cloneErr == nil {
+			if checkoutErr := checkoutGitCommit(repoLocation, branch); checkoutErr == nil {
+				err = nil
+			} else {
+				err = checkoutErr
+			}
+		}
+	}
 	if err != nil {
 		return "", fmt.Errorf("failed to clone repo: %w", err)
 	}
@@ -209,7 +249,7 @@ func getHelmChartArchiveFromGit(printPrefix, url, branch, tag, chartPath, module
 			return "", err
 		}
 	} else {
-		chartLocation, err = stageChart(repoLocation, filepath.Clean(chartPath), filepath.Join(loc, "stage"), true)
+		chartLocation, err = stageChart(repoLocation, filepath.Clean(chartPath), stageLocation, true)
 		if err != nil {
 			return "", err
 		}
@@ -243,7 +283,9 @@ func isChartItem(fileName string, extraFilePrefixes []string) bool {
 	if _, ok := validChartItems[fileName]; ok {
 		return true
 	}
-	if strings.HasPrefix(fileName, "/charts") || strings.HasPrefix(fileName, "/crds") || strings.HasPrefix(fileName, "/templates") {
+	if strings.HasPrefix(fileName, "/charts/") ||
+		strings.HasPrefix(fileName, "/crds/") ||
+		strings.HasPrefix(fileName, "/templates/") {
 		return true
 	}
 	for _, prefix := range extraFilePrefixes {
@@ -275,6 +317,7 @@ func getHelmCharArchiveFromLocal(printPrefix, chartLocation, moduleName, workDir
 			return "", err
 		}
 		defer func() { _ = source.Close() }()
+		source.SkipGit = true
 		root, err := os.OpenRoot(loc1)
 		if err != nil {
 			return "", err
@@ -287,7 +330,7 @@ func getHelmCharArchiveFromLocal(printPrefix, chartLocation, moduleName, workDir
 			return "", err
 		}
 	} else {
-		if _, err := stageChart(chartLocation, ".", chartCopy, false); err != nil {
+		if _, err := stageChart(chartLocation, ".", chartCopy, true); err != nil {
 			return "", err
 		}
 	}
@@ -328,7 +371,7 @@ func requireChartMetadata(dir string, allowExternal bool) error {
 }
 
 func extractChartInfoAt(source misc.RootedDir, name string, limits ...*archiveio.Limits) (string, string, error) {
-	ba, err := tgz.ExtractDataAt(source, name, "Chart.yaml", limits...)
+	ba, err := tgz.ExtractChartMetadataAt(source, name, limits...)
 	if err != nil {
 		return "", "", err
 	}
@@ -337,4 +380,116 @@ func extractChartInfoAt(source misc.RootedDir, name string, limits ...*archiveio
 		return "", "", err
 	}
 	return metadata.Name, metadata.Version, nil
+}
+
+func validateChartArchiveSegment(field, value string) error {
+	if value == "" || len(value) > 128 || value == "." || value == ".." ||
+		strings.HasPrefix(value, "-") || strings.Contains(value, "..") {
+		return fmt.Errorf("invalid chart %s %q", field, value)
+	}
+	for i := 0; i < len(value); i++ {
+		c := value[i]
+		if c <= 0x20 || c >= 0x7f || c == '/' || c == '\\' || c == ':' {
+			return fmt.Errorf("invalid character in chart %s %q", field, value)
+		}
+	}
+	return nil
+}
+
+// canonicalChartDigestAt hashes every regular file inside a chart archive keyed by its path
+// below the top-level chart directory, sorted lexically, so identical charts produce identical
+// digests across modules while any content difference causes a collision error.
+func canonicalChartDigestAt(source misc.RootedDir, name string, limits ...*archiveio.Limits) (string, error) {
+	f, err := source.OpenRegular(name)
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = f.Close() }()
+	reader, err := archiveio.NewWithContext(context.Background(), f, limits...)
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = reader.Close() }()
+
+	type entryDigest struct {
+		relPath string
+		sum     [32]byte
+	}
+	var entries []entryDigest
+	seen := make(map[string]struct{})
+	for {
+		header, err := reader.Next()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return "", err
+		}
+		if header.Typeflag == tar.TypeXGlobalHeader {
+			continue
+		}
+		if !archiveio.IsLocalEntryName(header.Name) {
+			return "", fmt.Errorf("archive entry %q is not a relative path inside the target folder", header.Name)
+		}
+		clean := path.Clean(header.Name)
+		if header.Typeflag == tar.TypeDir {
+			continue
+		}
+		if header.Typeflag != tar.TypeReg {
+			return "", fmt.Errorf("archive contains unsupported entry type %q for %q", header.Typeflag, clean)
+		}
+		if _, dup := seen[clean]; dup {
+			return "", fmt.Errorf("archive contains duplicate entry %q", clean)
+		}
+		seen[clean] = struct{}{}
+		rel := clean
+		if _, rest, ok := strings.Cut(clean, "/"); ok {
+			rel = rest
+		}
+		h := sha256.New()
+		if _, err := io.Copy(h, reader); err != nil {
+			return "", err
+		}
+		var sum [32]byte
+		copy(sum[:], h.Sum(nil))
+		entries = append(entries, entryDigest{relPath: rel, sum: sum})
+	}
+	sort.Slice(entries, func(i, j int) bool {
+		if entries[i].relPath != entries[j].relPath {
+			return entries[i].relPath < entries[j].relPath
+		}
+		return string(entries[i].sum[:]) < string(entries[j].sum[:])
+	})
+	total := sha256.New()
+	for _, e := range entries {
+		_, _ = fmt.Fprintf(total, "%d:%s:", len(e.relPath), e.relPath)
+		_, _ = total.Write(e.sum[:])
+	}
+	return hex.EncodeToString(total.Sum(nil)), nil
+}
+
+func isHexCommitSHA(ref string) bool {
+	if len(ref) != 40 {
+		return false
+	}
+	for i := 0; i < len(ref); i++ {
+		c := ref[i]
+		isHex := (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+		if !isHex {
+			return false
+		}
+	}
+	return true
+}
+
+func checkoutGitCommit(repoLocation, sha string) error {
+	repo, err := git.PlainOpen(repoLocation)
+	if err != nil {
+		return err
+	}
+	wt, err := repo.Worktree()
+	if err != nil {
+		return err
+	}
+	return wt.Checkout(&git.CheckoutOptions{Hash: plumbing.NewHash(sha)})
 }

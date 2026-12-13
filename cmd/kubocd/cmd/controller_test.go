@@ -47,10 +47,15 @@ func TestTheChartServerServesItsFilesAndListsNoFolder(t *testing.T) {
 	const (
 		chartNamespaceDirectory = "apps"
 		chartReleaseDirectory   = "demo"
+		chartDigestDirectory    = "0123456789abcdef0123456789abcdef"
 	)
 	root := t.TempDir()
-	folder := filepath.Join(root, "hr", chartNamespaceDirectory, chartReleaseDirectory)
-	if err := os.MkdirAll(folder, 0o755); err != nil {
+	folder := filepath.Join(root, "hr", chartNamespaceDirectory, chartReleaseDirectory, chartDigestDirectory)
+	if err := os.MkdirAll(folder, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	metaFolder := filepath.Join(root, "meta", chartNamespaceDirectory, chartReleaseDirectory)
+	if err := os.MkdirAll(metaFolder, 0o700); err != nil {
 		t.Fatal(err)
 	}
 	files := map[string]string{ociTestIndex: "apiVersion: v1\nentries: {}\n", "demo-1.0.0.tgz": "the chart archive"}
@@ -59,23 +64,46 @@ func TestTheChartServerServesItsFilesAndListsNoFolder(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	// Non-chart files under hr or meta must never be served.
+	for p, content := range map[string]string{
+		filepath.Join(folder, "original.yaml"):                  "secret: true\n",
+		filepath.Join(folder, ".transient"):                     "",
+		filepath.Join(root, "hr", "apps", "demo", ".transient"): "",
+		filepath.Join(metaFolder, "original.yaml"):              "secret: true\n",
+		filepath.Join(metaFolder, "status.yaml"):                "apiVersion: v1alpha1\n",
+		filepath.Join(metaFolder, "revision.txt"):               "0.1.0@sha256:" + chartDigestDirectory,
+	} {
+		if err := os.WriteFile(p, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
 	server := httptest.NewServer(helmRepositoryHandler(root, logr.Discard()))
 	defer server.Close()
+	baseURL := server.URL + "/hr/apps/demo/" + chartDigestDirectory + "/"
 	for name, content := range files {
-		if code, body := get(t, server.URL+"/hr/apps/demo/"+name); code != http.StatusOK || body != content {
+		if code, body := get(t, baseURL+name); code != http.StatusOK || body != content {
 			t.Errorf("%s: got %d %q, want 200 %q", name, code, body, content)
 		}
 	}
-	folders := []string{"/", "/hr", "/hr/", "/hr/apps", "/hr/apps/", "/hr/apps/demo", "/hr/apps/demo/",
-		"/hr/apps/demo/index.html"}
-	for _, path := range append(folders, "/hr/apps/demo/missing.yaml") {
-		code, body := get(t, server.URL+path)
+	blocked := []string{
+		"/", "/hr", "/hr/", "/hr/apps", "/hr/apps/", "/hr/apps/demo", "/hr/apps/demo/",
+		"/hr/apps/demo/" + chartDigestDirectory, "/hr/apps/demo/" + chartDigestDirectory + "/",
+		"/hr/apps/demo/" + chartDigestDirectory + "/index.html",
+		"/hr/apps/demo/" + chartDigestDirectory + "/original.yaml",
+		"/hr/apps/demo/" + chartDigestDirectory + "/.transient",
+		"/hr/apps/demo/" + chartDigestDirectory + "/missing.yaml",
+		"/hr/apps/demo/.transient",
+		"/meta/apps/demo/original.yaml",
+		"/hr/apps/demo/../" + chartDigestDirectory + "/original.yaml",
+	}
+	for _, p := range blocked {
+		code, body := get(t, server.URL+p)
 		if code != http.StatusNotFound {
-			t.Errorf("%s: got %d, want 404", path, code)
+			t.Errorf("%s: got %d, want 404", p, code)
 		}
-		for _, name := range []string{chartNamespaceDirectory, chartReleaseDirectory, ociTestIndex} {
+		for _, name := range []string{chartNamespaceDirectory, chartReleaseDirectory, ociTestIndex, "secret: true"} {
 			if strings.Contains(body, name) {
-				t.Errorf("%s: the answer names %s:\n%s", path, name, body)
+				t.Errorf("%s: the answer names %s:\n%s", p, name, body)
 			}
 		}
 	}

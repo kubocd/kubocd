@@ -35,7 +35,15 @@ jobs:
         run: |
           make manifests generate
           git diff --exit-code || {
-            echo "::error::Generated code is stale — run 'make manifests generate' and commit."
+            echo "::error::Generated code is stale. Run 'make manifests generate' and commit."
+            exit 1
+          }
+
+      - name: Module graph is tidy (go mod tidy)
+        run: |
+          go mod tidy
+          git diff --exit-code go.mod go.sum || {
+            echo "::error::go.mod or go.sum is not tidy. Run 'go mod tidy' and commit."
             exit 1
           }
 
@@ -50,6 +58,9 @@ jobs:
       - name: go vet
         run: make vet
 
+      - name: Verify Helm charts and RBAC
+        run: make verify-charts
+
       # `make setup-envtest` installs setup-envtest under bin/ and the kube-apiserver,
       # etcd and kubectl assets under bin/k8s/<version>-<os>-<arch>. Only those paths
       # are cached, not the whole bin/, because `make build-kubocd` writes there too.
@@ -61,7 +72,7 @@ jobs:
             bin/k8s
             bin/setup-envtest
             bin/setup-envtest-*
-          key: envtest-${{ runner.os }}-${{ hashFiles('go.mod') }}
+          key: envtest-${{ runner.os }}-${{ hashFiles('go.mod', 'Makefile') }}
 
       # `make test-only` skips the manifests/generate/fmt/vet prerequisites — they
       # already ran as dedicated gates above; re-running them here would waste time

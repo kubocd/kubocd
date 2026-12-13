@@ -29,8 +29,6 @@ import (
 	"kubocd/internal/kubopackage"
 	"kubocd/internal/misc"
 	"kubocd/internal/tmpl"
-	"strconv"
-	"strings"
 
 	"github.com/go-logr/logr"
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
@@ -39,43 +37,35 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
-func HandleParameters(release *kv1alpha1.Release, kcontext map[string]interface{}, configStore configstore.ConfigStore, pckContainer *kubopackage.PckContainer) (map[string]interface{}, error) {
+func HandleParameters(
+	release *kv1alpha1.Release,
+	kcontext map[string]interface{},
+	configStore configstore.ConfigStore,
+	pckContainer *kubopackage.PckContainer,
+) (map[string]interface{}, error) {
+	return HandleParametersWithOptions(release, kcontext, configStore, pckContainer, true)
+}
 
-	var parametersStr string
-	if release.Spec.Parameters == nil || release.Spec.Parameters.Raw == nil || len(release.Spec.Parameters.Raw) == 0 {
-		parametersStr = "{}"
-		//return pckContainer.DefaultParameters, nil
-	} else {
-		parametersStr = string(release.Spec.Parameters.Raw)
-	}
-
-	var err error
-	jsonObject := strings.HasPrefix(parametersStr, "{")
-	if strings.Contains(parametersStr, "\\n") && parametersStr[0:1] != "{" { // If there is some '\n' and this is not JSON.
-		parametersStr, err = strconv.Unquote(parametersStr)
-		if err != nil {
-			return nil, fmt.Errorf("could not unquote parameter value: %w", err)
-		}
-	}
-
-	parametersTmpl, err := tmpl.NewFromAny("", parametersStr, "", tmpl.ReleaseFunctions())
-	if err != nil && jsonObject {
-		// The text that parses as stored is kept, as a JSON escape can also be a Go escape in an action
-		if written := actionsAsWritten(parametersStr); written != parametersStr {
-			parametersTmpl, err = tmpl.NewFromAny("", written, "", tmpl.ReleaseFunctions())
-		}
-	}
-	if err != nil {
-		return nil, fmt.Errorf("could not create template from parameters: %w", err)
+func HandleParametersWithOptions(
+	release *kv1alpha1.Release,
+	kcontext map[string]interface{},
+	configStore configstore.ConfigStore,
+	pckContainer *kubopackage.PckContainer,
+	withholdUserMessages bool,
+) (map[string]interface{}, error) {
+	var raw []byte
+	if release.Spec.Parameters != nil {
+		raw = release.Spec.Parameters.Raw
 	}
 	pModel, err := BuildModel(kcontext, nil, release, configStore)
 	if err != nil {
 		return nil, err
 	}
 
-	releaseParameters, err := parametersTmpl.RenderToMap(pModel)
+	state := newParamRenderState(withholdUserMessages)
+	releaseParameters, err := renderParametersObjectWithState(raw, pModel, state)
 	if err != nil {
-		return nil, fmt.Errorf("could not render parameters template: %w", err)
+		return nil, err
 	}
 
 	parameters := misc.MergeMaps(pckContainer.DefaultParameters, releaseParameters)
@@ -86,8 +76,8 @@ func HandleParameters(release *kv1alpha1.Release, kcontext map[string]interface{
 	}
 	if len(pckContainer.ParamConnectionDecls) > 0 {
 		// Templated defaults of connectionRef parameters are rendered against
-		// the Context (a literal default is rejected at groom time)
-		err = RenderRefDefaults(pckContainer.ParamConnectionDecls, parameters, releaseParameters, pModel)
+		// the Context using the same Tier 1 state as spec.parameters
+		err = renderRefDefaultsWithState(pckContainer.ParamConnectionDecls, parameters, releaseParameters, pModel, state)
 		if err != nil {
 			return nil, err
 		}
@@ -138,7 +128,7 @@ func ComputeContext(ctx context.Context, k8sClient client.Client, release *kv1al
 				}
 				return nil, nil, NewReconcileError(fmt.Errorf("context '%s' not found or not accessible", entry.ref.String()), true, "ContextNotFound")
 			}
-			return nil, nil, NewReconcileError(err, false, "ContextRetrieval")
+			return nil, nil, NewReconcileError(fmt.Errorf("could not get context '%s': %s", entry.ref.String(), apiError(err)), false, "ContextRetrieval")
 		}
 		if !entry.isPlatformDefault && !contextObj.AllowsNamespace(release.GetNamespace()) {
 			return nil, nil, NewReconcileError(fmt.Errorf("context '%s' not found or not accessible", entry.ref.String()), true, "ContextNotFound")

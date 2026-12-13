@@ -23,10 +23,13 @@ import (
 	"github.com/go-logr/logr"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
+	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
 func protection(protected bool) *bool {
@@ -105,14 +108,60 @@ var _ = Describe("Release webhook", func() {
 		Expect(apierrors.IsNotFound(k8sClient.Get(ctx, key, release))).To(BeTrue())
 	})
 
-	It("decodes a Release whose duration is out of range, and follows the same protection rules", func() {
+	It("rejects new out-of-range durations via CRD CEL, yet decodes and allows deleting pre-existing ones", func() {
 		release := &unstructured.Unstructured{Object: map[string]interface{}{
 			"apiVersion": kubocdv1alpha1.GroupVersion.String(), "kind": "Release",
 			"metadata": map[string]interface{}{"name": "overflow", "namespace": "default"},
 			"spec": map[string]interface{}{"package": map[string]interface{}{
 				"repository": "registry.example/packages/demo", "tag": "0.1.0", "interval": "9999999h"}},
 		}}
-		Expect(k8sClient.Create(ctx, release)).To(Succeed())
+		// Under v0.6.0 CRD CEL validation, creating a new out-of-range duration must fail immediately.
+		Expect(apierrors.IsInvalid(k8sClient.Create(ctx, release.DeepCopy()))).To(BeTrue())
+
+		// Simulate a pre-v0.6.0 Release already stored in etcd before the CRD upgrade.
+		crdScheme := runtime.NewScheme()
+		Expect(apiextensionsv1.AddToScheme(crdScheme)).To(Succeed())
+		crdClient, err := client.New(cfg, client.Options{Scheme: crdScheme})
+		Expect(err).NotTo(HaveOccurred())
+
+		crdKey := types.NamespacedName{Name: "releases.kubocd.kubotal.io"}
+		originalCRD := &apiextensionsv1.CustomResourceDefinition{}
+		Expect(crdClient.Get(ctx, crdKey, originalCRD)).To(Succeed())
+		savedVersions := make([]apiextensionsv1.CustomResourceDefinitionVersion, len(originalCRD.Spec.Versions))
+		for i := range originalCRD.Spec.Versions {
+			originalCRD.Spec.Versions[i].DeepCopyInto(&savedVersions[i])
+		}
+		restoreCRD := func() {
+			current := &apiextensionsv1.CustomResourceDefinition{}
+			Expect(crdClient.Get(ctx, crdKey, current)).To(Succeed())
+			current.Spec.Versions = savedVersions
+			Expect(crdClient.Update(ctx, current)).To(Succeed())
+			Eventually(func() bool {
+				probe := &unstructured.Unstructured{Object: map[string]interface{}{
+					"apiVersion": kubocdv1alpha1.GroupVersion.String(), "kind": "Release",
+					"metadata": map[string]interface{}{"name": "cel-probe-wh", "namespace": "default"},
+					"spec": map[string]interface{}{"package": map[string]interface{}{
+						"repository": "registry.example/packages/demo", "tag": "0.1.0", "interval": "9999999h"}},
+				}}
+				return apierrors.IsInvalid(k8sClient.Create(ctx, probe))
+			}).Should(BeTrue())
+		}
+		defer restoreCRD()
+
+		relaxed := originalCRD.DeepCopy()
+		pkgProps := relaxed.Spec.Versions[0].Schema.OpenAPIV3Schema.Properties["spec"].Properties["package"].Properties
+		intervalProp := pkgProps["interval"]
+		intervalProp.XValidations = nil
+		pkgProps["interval"] = intervalProp
+		Expect(crdClient.Update(ctx, relaxed)).To(Succeed())
+
+		Eventually(func() error {
+			return k8sClient.Create(ctx, release.DeepCopy())
+		}).Should(Succeed())
+
+		// Upgrade back to the v0.6.0 CRD with CEL duration validation enabled.
+		restoreCRD()
+
 		Expect(k8sClient.Delete(ctx, release)).To(MatchError(ContainSubstring("release overflow may be protected by its " +
 			"package, and the controller has not computed its protection yet: set spec.protected to false to delete it anyway")))
 		key := types.NamespacedName{Namespace: "default", Name: "overflow"}

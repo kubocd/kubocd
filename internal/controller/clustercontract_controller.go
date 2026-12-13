@@ -58,9 +58,10 @@ func (r *ClusterContractReconciler) reconcile2(ctx context.Context, req ctrl.Req
 	}
 	if err != nil {
 		logger.V(0).Error(err, "Error on contract", "contract", clusterContract.Name)
-		r.Event(clusterContract, "Warning", "Invalid", err.Error())
+		msg := truncateStatusMessage(err.Error())
+		r.Event(clusterContract, "Warning", "Invalid", msg)
 		clusterContract.Status.Phase = kv1alpha1.ContractPhaseError
-		clusterContract.Status.Message = err.Error()
+		clusterContract.Status.Message = msg
 	} else {
 		if previous.Status.Phase != kv1alpha1.ContractPhaseReady {
 			r.Event(clusterContract, "Normal", "OK", "contract ok")
@@ -72,9 +73,9 @@ func (r *ClusterContractReconciler) reconcile2(ctx context.Context, req ctrl.Req
 		// Status unmodified. End of works (Using Patch does not prevent an unnecessary round trip)
 		return ctrl.Result{}, nil
 	}
-	err = r.Status().Patch(ctx, clusterContract, client.MergeFrom(previous))
+	err = r.Status().Patch(ctx, clusterContract, mergeFromWithUIDAndResourceVersion(previous))
 	if err != nil {
-		return ctrl.Result{}, err
+		return ctrl.Result{}, fmt.Errorf("could not update the ClusterContract status: %s", apiError(err))
 	}
 	// Even in case of error, we don't retry, as the only way to fix is to update object.
 	return ctrl.Result{}, nil

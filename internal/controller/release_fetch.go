@@ -17,22 +17,19 @@ limitations under the License.
 package controller
 
 import (
-	"archive/tar"
-	"compress/gzip"
 	"context"
 	_ "crypto/sha256" // digest algorithms of source-controller
 	_ "crypto/sha512"
 	"errors"
 	"fmt"
 	"io"
+	"kubocd/internal/archiveio"
 	"kubocd/internal/misc"
 	"math"
 	"net/http"
 	"net/url"
 	"os"
-	"path"
 	"path/filepath"
-	"slices"
 	"strings"
 	"time"
 
@@ -216,30 +213,39 @@ func artifactDigest(value string) (digest.Digest, error) {
 	return parsed, nil
 }
 
-// maxPackageLevels is the most levels of the name of an entry of a package
-// archive.
-const maxPackageLevels = 32
+// archiveLimits converts PackageLimits to the shared archiveio.Limits enforced by both CLI and controller.
+func (f *PackageFetcher) archiveLimits() archiveio.Limits {
+	manifestSize := f.limits.ManifestSize
+	if manifestSize <= 0 {
+		manifestSize = DefaultPackageLimits.ManifestSize
+	}
+	contentSize := f.limits.ContentSize
+	if contentSize <= 0 {
+		contentSize = DefaultPackageLimits.ContentSize
+	}
+	entries := f.limits.Entries
+	if entries <= 0 {
+		entries = DefaultPackageLimits.Entries
+	}
+	return archiveio.Limits{
+		StreamSize:   f.limits.streamLimit(),
+		ContentSize:  contentSize,
+		Entries:      int64(entries),
+		MetadataSize: manifestSize,
+		ListingSize:  archiveio.Defaults().ListingSize,
+	}
+}
 
-// extract writes the folders and the files of the gzipped tar archive under
-// folder, with the permission bits of their header and, for the files, its
-// modification time, capped at the start. A hard link and a global header are
-// written as empty files, as their header has the mode of a regular one, and
-// a symbolic link is skipped. The folders that a name needs count as entries.
-// The tar stream is read up to its limit, which bounds the PAX and GNU headers
-// that the tar reader handles without returning them.
+// extract writes the directories and regular files of the gzipped tar archive under
+// folder via the shared archiveio.ExtractToRoot reader, rejecting symlinks, hardlinks,
+// special files, duplicate file paths, traversal names, trailing garbage, and limit violations.
 func (f *PackageFetcher) extract(ctx context.Context, archive string, folder string) error {
-	start := time.Now()
 	file, err := os.Open(archive)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = file.Close() }()
-	unzipped, err := gzip.NewReader(file)
-	if err != nil {
-		return fmt.Errorf("the package archive is not gzipped: %w", err)
-	}
-	defer func() { _ = unzipped.Close() }()
-	if err := os.MkdirAll(folder, 0o750); err != nil {
+	if err := os.MkdirAll(folder, 0o700); err != nil {
 		return err
 	}
 	root, err := os.OpenRoot(folder)
@@ -248,112 +254,23 @@ func (f *PackageFetcher) extract(ctx context.Context, archive string, folder str
 	}
 	defer func() { _ = root.Close() }()
 
-	reader := tar.NewReader(&limitedStream{ctx: ctx, reader: unzipped, left: f.limits.streamLimit()})
-	folders := map[string]bool{}
-	var entries int
-	var size int64
-	for {
-		header, err := reader.Next()
-		if errors.Is(err, io.EOF) {
-			return nil
-		}
-		if err != nil {
-			return f.extractionError(ctx, err)
-		}
-		entries++
-		if !packageEntryName(header.Name) {
-			return fmt.Errorf("the package archive holds an entry whose name is not a relative path inside its folder")
-		}
-		clean := path.Clean(header.Name)
-		if strings.Count(clean, "/") >= maxPackageLevels {
-			return packageLimitf("the package archive holds a name of more than %d levels", maxPackageLevels)
-		}
-		needed := path.Dir(clean)
-		if header.Typeflag == tar.TypeDir {
-			needed = clean
-		}
-		for dir := needed; dir != "." && !folders[dir]; dir = path.Dir(dir) {
-			folders[dir] = true
-			if dir != clean {
-				entries++
-			}
-		}
-		if entries > f.limits.Entries {
-			return packageLimitf("the package archive has more than %d entries", f.limits.Entries)
-		}
-		name := filepath.FromSlash(clean)
-		mode := header.FileInfo().Mode()
-		switch header.Typeflag {
-		case tar.TypeDir:
-			// The owner keeps the access that the cleanup of the folder needs
-			if err := root.MkdirAll(name, mode.Perm()|0o700); err != nil {
-				return err
-			}
-		case tar.TypeReg, tar.TypeGNUSparse, tar.TypeLink, tar.TypeXGlobalHeader:
-			// The size of a sparse file is its logical size, the holes not being in the stream
-			if header.Size > f.limits.ContentSize-size {
-				return packageLimitf("the files of the package archive hold more than %d bytes", f.limits.ContentSize)
-			}
-			size += header.Size
-			if err := writePackageFile(root, name, mode.Perm(), &contextReader{ctx: ctx, reader: reader}); err != nil {
-				return f.extractionError(ctx, err)
-			}
-			modified := header.ModTime
-			if modified.After(start) {
-				modified = start
-			}
-			if !modified.IsZero() {
-				if err := root.Chtimes(name, modified, modified); err != nil {
-					return err
-				}
-			}
-		case tar.TypeSymlink:
-		default:
-			return fmt.Errorf("the package archive holds an entry of type '%c', which is not a file nor a folder", header.Typeflag)
-		}
+	limits := f.archiveLimits()
+	if err := archiveio.ExtractToRoot(ctx, file, root, &limits); err != nil {
+		return f.extractionError(ctx, err)
 	}
+	return nil
 }
 
-// extractionError is the error of an extraction that read err: the end of
-// its context, a refusal on the stream limit, or an invalid archive.
+// extractionError maps shared archiveio errors to context cancellation, errPackageLimit,
+// or a package archive error.
 func (f *PackageFetcher) extractionError(ctx context.Context, err error) error {
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		return ctxErr
 	}
-	if errors.Is(err, errPackageLimit) {
-		return packageLimitf("the package archive is more than %d bytes once uncompressed", f.limits.streamLimit())
+	if errors.Is(err, archiveio.ErrLimit) {
+		return &packageLimitError{msg: err.Error()}
 	}
 	return fmt.Errorf("the package archive is invalid: %w", err)
-}
-
-// packageEntryName tells whether name is a relative slash path without a ..
-// component nor a backslash.
-func packageEntryName(name string) bool {
-	return filepath.IsLocal(name) && !strings.Contains(name, `\`) && !slices.Contains(strings.Split(name, "/"), "..")
-}
-
-// writePackageFile writes content to the file called name under root, with the
-// permission bits perm, after creating its parent folders.
-func writePackageFile(root *os.Root, name string, perm os.FileMode, content io.Reader) error {
-	if err := root.MkdirAll(filepath.Dir(name), 0o750); err != nil {
-		return err
-	}
-	// A file written again is removed first: a read-only one cannot be
-	// truncated, and darwin keeps the signature of a replaced binary
-	if info, err := root.Lstat(name); err == nil && info.Mode().IsRegular() {
-		if err := root.Remove(name); err != nil {
-			return err
-		}
-	}
-	out, err := root.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, perm)
-	if err != nil {
-		return err
-	}
-	_, err = io.Copy(out, content)
-	if closeErr := out.Close(); err == nil {
-		err = closeErr
-	}
-	return err
 }
 
 // LoadFile decodes the YAML file name of folder into target, as
@@ -379,47 +296,4 @@ func decodeManifest(manifest io.Reader, limit int64, target interface{}) (int64,
 		return 0, packageLimitf("the file is more than the limit of %d bytes", limit)
 	}
 	return int64(len(content)), misc.YamlDecode(string(content), target)
-}
-
-// limitedStream reads from reader up to left bytes, then fails with
-// errPackageLimit, and stops with its context.
-type limitedStream struct {
-	ctx    context.Context
-	reader io.Reader
-	left   int64
-}
-
-func (s *limitedStream) Read(p []byte) (int, error) {
-	if err := s.ctx.Err(); err != nil {
-		return 0, err
-	}
-	if s.left > 0 {
-		if int64(len(p)) > s.left {
-			p = p[:s.left]
-		}
-		n, err := s.reader.Read(p)
-		s.left -= int64(n)
-		return n, err
-	}
-	// A stream of exactly the limit ends there
-	var probe [1]byte
-	n, err := s.reader.Read(probe[:])
-	if n > 0 {
-		return 0, &packageLimitError{msg: "package stream limit"}
-	}
-	return 0, err
-}
-
-// contextReader reads from reader until its context ends. The tar reader
-// writes the holes of a sparse file without reading its stream.
-type contextReader struct {
-	ctx    context.Context
-	reader io.Reader
-}
-
-func (r *contextReader) Read(p []byte) (int, error) {
-	if err := r.ctx.Err(); err != nil {
-		return 0, err
-	}
-	return r.reader.Read(p)
 }

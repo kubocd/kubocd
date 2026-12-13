@@ -16,22 +16,38 @@ limitations under the License.
 
 package misc
 
-// Prune recursively remove all null item of the given map
+import "reflect"
+
+// Prune recursively removes all null items of the given map, bounded against cycles and excessive depth.
 func Prune(m map[string]interface{}) map[string]interface{} {
+	return pruneMap(m, 0, make(map[treeVisitKey]bool))
+}
+
+func pruneMap(m map[string]interface{}, depth int, ancestors map[treeVisitKey]bool) map[string]interface{} {
 	result := make(map[string]interface{}, len(m))
+	if m == nil || depth > maxTreeDepth {
+		return result
+	}
+	key := treeVisitKey{kind: reflect.Map, ptr: reflect.ValueOf(m).Pointer()}
+	if ancestors[key] {
+		return result
+	}
+	ancestors[key] = true
+	defer delete(ancestors, key)
+
 	for k, v := range m {
 		if v == nil {
 			continue
 		}
 		if nested, ok := v.(map[string]interface{}); ok {
-			pruned := Prune(nested)
+			pruned := pruneMap(nested, depth+1, ancestors)
 			if len(pruned) > 0 {
 				result[k] = pruned
 			}
 			continue
 		}
 		if slice, ok := v.([]interface{}); ok {
-			result[k] = pruneSlice(slice)
+			result[k] = pruneSlice(slice, depth+1, ancestors)
 			continue
 		}
 		result[k] = v
@@ -39,21 +55,32 @@ func Prune(m map[string]interface{}) map[string]interface{} {
 	return result
 }
 
-func pruneSlice(s []interface{}) []interface{} {
+func pruneSlice(s []interface{}, depth int, ancestors map[treeVisitKey]bool) []interface{} {
 	result := make([]interface{}, 0, len(s))
+	if depth > maxTreeDepth {
+		return result
+	}
+	if len(s) > 0 {
+		key := treeVisitKey{kind: reflect.Slice, ptr: reflect.ValueOf(s).Pointer(), len: len(s)}
+		if ancestors[key] {
+			return result
+		}
+		ancestors[key] = true
+		defer delete(ancestors, key)
+	}
 	for _, v := range s {
 		if v == nil {
 			continue
 		}
 		if nested, ok := v.(map[string]interface{}); ok {
-			pruned := Prune(nested)
+			pruned := pruneMap(nested, depth+1, ancestors)
 			if len(pruned) > 0 {
 				result = append(result, pruned)
 			}
 			continue
 		}
 		if slice, ok := v.([]interface{}); ok {
-			result = append(result, pruneSlice(slice))
+			result = append(result, pruneSlice(slice, depth+1, ancestors))
 			continue
 		}
 		result = append(result, v)

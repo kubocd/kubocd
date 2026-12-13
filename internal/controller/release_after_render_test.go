@@ -203,17 +203,29 @@ func deletingTheRelease(t *testing.T) func(*ReleaseReconciler) {
 // update of a Release whose status holds the canary. The denial quotes the
 // status.
 func refusingCanaryReleaseUpdates(r *ReleaseReconciler) {
-	r.Client = interceptor.NewClient(r.Client.(client.WithWatch), interceptor.Funcs{
-		Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
-			if release, ok := obj.(*kv1alpha1.Release); ok {
-				for _, usage := range release.Status.Usage {
-					if strings.Contains(usage, canaryPassword[:7]) {
-						return apierrors.NewForbidden(schema.GroupResource{Group: kv1alpha1.GroupVersion.Group, Resource: "releases"}, release.Name,
-							fmt.Errorf("admission webhook \"policy.example.com\" denied the request: the usage %v is protected", release.Status.Usage))
-					}
+	refuse := func(obj client.Object) error {
+		if release, ok := obj.(*kv1alpha1.Release); ok {
+			for _, usage := range release.Status.Usage {
+				if strings.Contains(usage, canaryPassword[:7]) {
+					return apierrors.NewForbidden(schema.GroupResource{Group: kv1alpha1.GroupVersion.Group, Resource: "releases"}, release.Name,
+						fmt.Errorf("admission webhook \"policy.example.com\" denied the request: the usage %v is protected", release.Status.Usage))
 				}
 			}
+		}
+		return nil
+	}
+	r.Client = interceptor.NewClient(r.Client.(client.WithWatch), interceptor.Funcs{
+		Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+			if err := refuse(obj); err != nil {
+				return err
+			}
 			return c.Update(ctx, obj, opts...)
+		},
+		Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+			if err := refuse(obj); err != nil {
+				return err
+			}
+			return c.Patch(ctx, obj, patch, opts...)
 		},
 	})
 }
@@ -326,7 +338,7 @@ func TestErrorsAfterTheRenderStayOutOfStatusEventsAndLog(t *testing.T) {
   - contract: database
     name: "{{ .Context.db.password }}"`,
 			options: func(t *testing.T) []func(*ReleaseReconciler) {
-				return []func(*ReleaseReconciler){withObjects(t, readyHelmRelease()), validatingCreates}
+				return []func(*ReleaseReconciler){withConnectionsGate, withObjects(t, readyHelmRelease()), validatingCreates}
 			},
 			want: "output[0]: error while creating its Connection: the API server answered Invalid for metadata.name, " + objectWithheld},
 		"input contract from the Context": {packageFields: `inputs: |
@@ -334,7 +346,7 @@ func TestErrorsAfterTheRenderStayOutOfStatusEventsAndLog(t *testing.T) {
     connectionRef:
       name: pg`,
 			options: func(t *testing.T) []func(*ReleaseReconciler) {
-				return []func(*ReleaseReconciler){withObjects(t, readyConnection("pg", postgresContract, `{"host":"pg"}`))}
+				return []func(*ReleaseReconciler){withConnectionsGate, withObjects(t, readyConnection("pg", postgresContract, `{"host":"pg"}`))}
 			},
 			want: "input#1: the connection has another contract than the input"},
 		"input connection name from the Context rejected without quoting": {packageFields: `inputs: |
@@ -346,8 +358,10 @@ func TestErrorsAfterTheRenderStayOutOfStatusEventsAndLog(t *testing.T) {
   - contract: database
     connectionRef:
       name: "` + canaryPassword[:7] + `db"`,
-			options: func(*testing.T) []func(*ReleaseReconciler) { return []func(*ReleaseReconciler){forbiddingCanaryReads} },
-			want:    "input#1: could not get the Connection: the API server answered Forbidden, " + objectWithheld},
+			options: func(*testing.T) []func(*ReleaseReconciler) {
+				return []func(*ReleaseReconciler){withConnectionsGate, forbiddingCanaryReads}
+			},
+			want: "input#1: could not get the Connection: the API server answered Forbidden, " + objectWithheld},
 		"input cross-namespace releaseRef rejected without quoting": {packageFields: `inputs: |
   - contract: database
     releaseRef:
@@ -391,7 +405,7 @@ func TestErrorsAfterTheRenderStayOutOfStatusEventsAndLog(t *testing.T) {
 
 func TestACreatedConnectionIsLogged(t *testing.T) {
 	manifest := fmt.Sprintf(afterRenderPackage, fmt.Sprintf(outputPackage, databaseContract, kv1alpha1.KindConnection, ""), "")
-	got := reconcileRelease(t, manifest, "", afterRenderContext, withObjects(t, readyHelmRelease()))
+	got := reconcileRelease(t, manifest, "", afterRenderContext, withConnectionsGate, withObjects(t, readyHelmRelease()))
 	wantMsg, wantName := "Created connection", `"name"="kcd-demo-db" "namespace"="apps" "output"="db"`
 	if line := logLine(got.log, wantMsg); got.err != nil || !strings.Contains(line, wantName) {
 		t.Fatalf("got error %v and log\n%s\nwant a line %q with %s", got.err, got.log, wantMsg, wantName)
@@ -495,7 +509,7 @@ func TestAPIErrorKeepsTheReasonAndTheFields(t *testing.T) {
 func TestARefusedDeletionOfAConnectionIsLoggedWithoutTheAnswer(t *testing.T) {
 	orphan := ownedByDemo(readyConnection("kcd-demo-old", postgresContract, canaryValues))
 	got := reconcileRelease(t, fmt.Sprintf(afterRenderPackage, "", ""), "", afterRenderContext,
-		withObjects(t, readyHelmRelease(), orphan), refusingCanaryDeletes)
+		withConnectionsGate, withObjects(t, readyHelmRelease(), orphan), refusingCanaryDeletes)
 	for sink, text := range got.sinks() {
 		if strings.Contains(text, canaryPassword[:7]) {
 			t.Errorf("the %s quotes the data:\n%s", sink, text)

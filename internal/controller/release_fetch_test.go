@@ -33,7 +33,6 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
-	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -243,12 +242,10 @@ func TestAPackageArchiveWithinItsLimitsIsExtracted(t *testing.T) {
 		fileEntry("original.yaml", "name: demo\n"),
 		fileEntry("charts/demo-1.0.0.tgz", strings.Repeat("c", 3000)),
 		fileEntry("empty/folder/inside.txt", ""),
-		archiveEntry{header: tar.Header{Name: "link", Linkname: "original.yaml", Typeflag: tar.TypeSymlink}},
-		archiveEntry{header: tar.Header{Name: "hard", Linkname: "original.yaml", Typeflag: tar.TypeLink}},
 	)
 	server := serveArtifact(t, body, 0, nil)
-	// Every limit reached exactly: 6 entries, and the folders empty and empty/folder
-	fetcher := NewPackageFetcher(PackageLimits{ArtifactSize: int64(len(body)), ContentSize: size, Entries: 8}, 0, "")
+	// Every limit reached exactly: 4 entries, plus the implicit folders empty and empty/folder (6 total).
+	fetcher := NewPackageFetcher(PackageLimits{ArtifactSize: int64(len(body)), ContentSize: size, Entries: 6}, 0, "")
 	folder, err := fetchInto(t, fetcher, artifactOf(server, body))
 	if err != nil {
 		t.Fatal(err)
@@ -258,13 +255,6 @@ func TestAPackageArchiveWithinItsLimitsIsExtracted(t *testing.T) {
 		if got, err := os.ReadFile(filepath.Join(folder, name)); err != nil || string(got) != want {
 			t.Errorf("got %s with %d bytes (%v), want %d bytes", name, len(got), err, len(want))
 		}
-	}
-	// A hard link is written as an empty file, with the mode of its header
-	if info, err := os.Stat(filepath.Join(folder, "hard")); err != nil || info.Size() != 0 || !info.Mode().IsRegular() {
-		t.Errorf("got the hard link %v (%v), want an empty file", info, err)
-	}
-	if _, err := os.Lstat(filepath.Join(folder, "link")); !os.IsNotExist(err) {
-		t.Errorf("got the symbolic link (%v), want it skipped", err)
 	}
 }
 
@@ -412,38 +402,45 @@ func TestTheHostnameOverrideKeepsThePathAndTheQuery(t *testing.T) {
 	}
 }
 
-func TestAPackageArchiveKeepsTheModesAndTimesOfItsEntries(t *testing.T) {
-	past := time.Date(2025, 3, 4, 5, 6, 7, 0, time.UTC)
+func TestAPackageArchiveEnforcesPrivateModesAndHandlesGlobalHeaders(t *testing.T) {
 	body, _ := gzippedTar(t,
-		archiveEntry{header: tar.Header{Typeflag: tar.TypeXGlobalHeader, PAXRecords: map[string]string{"comment": "global"}}},
 		archiveEntry{header: tar.Header{Name: "locked/", Mode: 0o000, Typeflag: tar.TypeDir}},
-		archiveEntry{header: tar.Header{Name: "locked/file", Mode: 0o640, Size: 1, Typeflag: tar.TypeReg, ModTime: past}, content: "f"},
-		archiveEntry{header: tar.Header{Name: "tool", Mode: 0o750, Size: 1, Typeflag: tar.TypeReg, ModTime: time.Now().Add(time.Hour)},
-			content: "t"},
+		archiveEntry{header: tar.Header{Name: "locked/file", Mode: 0o640, Size: 1, Typeflag: tar.TypeReg}, content: "f"},
+		archiveEntry{header: tar.Header{Name: "tool", Mode: 0o750, Size: 1, Typeflag: tar.TypeReg}, content: "t"},
 	)
-	before := time.Now()
 	folder, err := fetchInto(t, NewPackageFetcher(DefaultPackageLimits, 0, ""), artifactOf(serveArtifact(t, body, 0, nil), body))
 	if err != nil {
 		t.Fatal(err)
 	}
-	for name, want := range map[string]os.FileMode{"locked": os.ModeDir | 0o700, "locked/file": 0o640, "tool": 0o750} {
+	for name, want := range map[string]os.FileMode{"locked": os.ModeDir | 0o700, "locked/file": 0o600, "tool": 0o600} {
 		if info, err := os.Stat(filepath.Join(folder, name)); err != nil || info.Mode() != want {
 			t.Errorf("got %s with the mode %v (%v), want %v", name, info.Mode(), err, want)
 		}
 	}
-	if info, err := os.Stat(filepath.Join(folder, "locked/file")); err != nil || !info.ModTime().Equal(past) {
-		t.Errorf("got the time %v (%v), want %v", info.ModTime(), err, past)
-	}
-	if info, err := os.Stat(filepath.Join(folder, "tool")); err != nil || info.ModTime().Before(before.Add(-time.Second)) ||
-		info.ModTime().After(time.Now()) {
-		t.Errorf("got the time %v (%v), want the start of the extraction", info.ModTime(), err)
-	}
-	// A global header is written as an empty file, with the mode of its header
-	if info, err := os.Stat(filepath.Join(folder, "GlobalHead.0.0")); err != nil || info.Size() != 0 || info.Mode() != 0 {
-		t.Errorf("got the global header %v (%v), want an empty file", info, err)
-	}
 	if err := os.RemoveAll(folder); err != nil {
 		t.Errorf("got %v when the folder is removed", err)
+	}
+	// PAX global headers (such as git archive metadata) are safely ignored without writing a file.
+	globalHdr, _ := gzippedTar(t,
+		archiveEntry{header: tar.Header{Typeflag: tar.TypeXGlobalHeader, PAXRecords: map[string]string{"comment": "global"}}},
+		fileEntry("original.yaml", "name: demo\n"),
+	)
+	extracted, err := extractInto(t, context.Background(), DefaultPackageLimits, globalHdr)
+	if err != nil {
+		t.Fatalf("expected PAX global header archive to extract cleanly, got %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(extracted, "original.yaml")); err != nil {
+		t.Fatalf("original.yaml missing after PAX global header extraction: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(extracted, "pax_global_header")); !os.IsNotExist(err) {
+		t.Fatalf("PAX global header must not be extracted as a file, stat err=%v", err)
+	}
+	// Unsupported entry types (such as FIFOs) remain strictly rejected.
+	fifoArchive, _ := gzippedTar(t,
+		archiveEntry{header: tar.Header{Name: "pipe", Typeflag: tar.TypeFifo, Mode: 0o600}},
+	)
+	if _, err := extractInto(t, context.Background(), DefaultPackageLimits, fifoArchive); err == nil {
+		t.Fatal("expected FIFO entry to be rejected")
 	}
 }
 
@@ -462,30 +459,37 @@ func TestASmallSparseFileIsWrittenWhole(t *testing.T) {
 func TestPackageArchivesAtTheEdgeOfTheLimits(t *testing.T) {
 	small := PackageLimits{ArtifactSize: 20 << 20, ContentSize: 512, Entries: 1}
 	exact, _ := gzippedTar(t, fileEntry("one", strings.Repeat("a", 512)))
-	// The same name twice counts twice
+	// The same name twice counts twice and hits the content limit
 	twice, _ := gzippedTar(t, fileEntry("a", strings.Repeat("a", 40<<10)), fileEntry("a", strings.Repeat("b", 40<<10)))
-	// Data after the end of the tar stream is not read
+	// Trailing non-zero data after the tar end marker is rejected
 	trailing := append(append([]byte{}, exact...), gzippedBytes(t, bytes.Repeat([]byte("garbage"), 1<<16))...)
 	cases := map[string]struct {
 		limits  PackageLimits
 		body    []byte
 		refusal string
+		nonLim  string
 	}{
-		"512 bytes in one entry": {small, exact, ""},
-		"the same name twice":    {PackageLimits{ArtifactSize: 20 << 20, ContentSize: 64 << 10, Entries: 10}, twice, "the files of the package archive hold more than 65536 bytes"},
-		"data after the end":     {small, trailing, ""},
+		"512 bytes in one entry": {small, exact, "", ""},
+		"the same name twice":    {PackageLimits{ArtifactSize: 20 << 20, ContentSize: 64 << 10, Entries: 10}, twice, "archive content exceeds 65536 bytes", ""},
+		"data after the end":     {small, trailing, "", "archive has data after its end marker"},
 		"the limit between entries": {PackageLimits{ArtifactSize: 20 << 20, ContentSize: 1024, Entries: 2}, streamOfTheLimit(t),
-			"the package archive is more than 1057792 bytes once uncompressed"},
+			"archive decompressed stream exceeds 1057792 bytes", ""},
 	}
 	for name, c := range cases {
 		t.Run(name, func(t *testing.T) {
 			folder, err := fetchInto(t, NewPackageFetcher(c.limits, 0, ""), artifactOf(serveArtifact(t, c.body, 0, nil), c.body))
-			if c.refusal == "" {
+			if c.refusal == "" && c.nonLim == "" {
 				if err != nil {
 					t.Fatalf("got the error %v", err)
 				}
 				if got, err := os.ReadFile(filepath.Join(folder, "one")); err != nil || len(got) != 512 {
 					t.Fatalf("got %d bytes (%v)", len(got), err)
+				}
+				return
+			}
+			if c.nonLim != "" {
+				if err == nil || !strings.Contains(err.Error(), c.nonLim) {
+					t.Fatalf("got error %v, want one containing %q", err, c.nonLim)
 				}
 				return
 			}
@@ -583,7 +587,7 @@ func TestTheSizesOfAnArchiveAreAddedWithoutOverflow(t *testing.T) {
 	// The context stops a copy of the sparse file within 64 reads, should the content limit let it through
 	limits := PackageLimits{ArtifactSize: 20 << 20, ContentSize: 1024, Entries: 10}
 	_, err := extractInto(t, &cancelledAfter{Context: context.Background(), n: 64}, limits, sparseAfterAFile(t))
-	mustRefuse(t, err, "the files of the package archive hold more than 1024 bytes")
+	mustRefuse(t, err, "archive content exceeds 1024 bytes")
 }
 
 func TestTheFoldersOfANameCountAsEntries(t *testing.T) {
@@ -594,13 +598,13 @@ func TestTheFoldersOfANameCountAsEntries(t *testing.T) {
 	}
 	past, _ := gzippedTar(t, fileEntry("a/b/c/file", "x"))
 	folder, err := extractInto(t, context.Background(), limits, past)
-	mustRefuse(t, err, "the package archive has more than 3 entries")
+	mustRefuse(t, err, "archive entries exceed 3")
 	if _, err := os.Stat(filepath.Join(folder, "a")); !os.IsNotExist(err) {
 		t.Errorf("got the folder a (%v), want nothing created", err)
 	}
 	deep, _ := gzippedTar(t, fileEntry(strings.Repeat("d/", 32)+"file", "x"))
 	folder, err = extractInto(t, context.Background(), DefaultPackageLimits, deep)
-	mustRefuse(t, err, "the package archive holds a name of more than 32 levels")
+	mustRefuse(t, err, "archive entry exceeds 32 path levels")
 	if _, err := os.Stat(filepath.Join(folder, "d")); !os.IsNotExist(err) {
 		t.Errorf("got the folder d (%v), want nothing created", err)
 	}
@@ -651,9 +655,9 @@ func TestAFailedCopyLeavesNoFileOpen(t *testing.T) {
 		body   []byte
 		want   string
 	}{
-		"content cut short": {DefaultPackageLimits, gzippedBytes(t, truncated), "the package archive is invalid: unexpected EOF"},
+		"content cut short": {DefaultPackageLimits, gzippedBytes(t, truncated), "the package archive is invalid: read archive: unexpected EOF"},
 		"the stream limit within a file": {PackageLimits{ArtifactSize: 20 << 20, ContentSize: 64 << 10, Entries: 2}, crossing,
-			"the package archive is more than 1122304 bytes once uncompressed"},
+			"archive decompressed stream exceeds 1122304 bytes"},
 	}
 	for name, c := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -665,16 +669,13 @@ func TestAFailedCopyLeavesNoFileOpen(t *testing.T) {
 	}
 }
 
-func TestAFileWrittenAgainReplacesTheFormerOne(t *testing.T) {
+func TestADuplicateFileEntryIsRejected(t *testing.T) {
 	body, _ := gzippedTar(t,
 		archiveEntry{header: tar.Header{Name: "tool", Mode: 0o555, Size: 5, Typeflag: tar.TypeReg}, content: "first"},
 		archiveEntry{header: tar.Header{Name: "tool", Mode: 0o555, Size: 6, Typeflag: tar.TypeReg}, content: "second"})
-	folder, err := extractInto(t, context.Background(), DefaultPackageLimits, body)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got, err := os.ReadFile(filepath.Join(folder, "tool")); err != nil || string(got) != "second" {
-		t.Fatalf("got %q (%v), want the second content", got, err)
+	_, err := extractInto(t, context.Background(), DefaultPackageLimits, body)
+	if err == nil || !strings.Contains(err.Error(), `archive contains duplicate entry "tool"`) {
+		t.Fatalf("got %v, want duplicate entry rejection", err)
 	}
 }
 
@@ -712,21 +713,21 @@ func TestAPackageArchivePastAnExtractionLimitIsRefused(t *testing.T) {
 		absent  string
 	}{
 		"1001 files": {limits, func(t *testing.T) []byte { b, _ := gzippedTar(t, files...); return b },
-			"the package archive has more than 1000 entries", "f1000"},
+			"archive entries exceed 1000", "f1000"},
 		"1001 folders": {limits, func(t *testing.T) []byte { b, _ := gzippedTar(t, folders...); return b },
-			"the package archive has more than 1000 entries", "d1000"},
+			"archive entries exceed 1000", "d1000"},
 		"files past the content limit": {limits, func(t *testing.T) []byte {
 			b, _ := gzippedTar(t, fileEntry("a", strings.Repeat("a", 32<<10)), fileEntry("b", strings.Repeat("b", 32<<10+1)))
 			return b
-		}, "the files of the package archive hold more than 65536 bytes", "b"},
+		}, "archive content exceeds 65536 bytes", "b"},
 		"a sparse file past the content limit": {limits, func(t *testing.T) []byte { return sparseArchive(t, 16<<20) },
-			"the files of the package archive hold more than 65536 bytes", "sparse.bin"},
+			"archive content exceeds 65536 bytes", "sparse.bin"},
 		"headers past the stream limit": {fewEntries, func(t *testing.T) []byte {
 			b, _ := gzippedTar(t,
 				archiveEntry{header: tar.Header{Name: "a", Mode: 0o644, Typeflag: tar.TypeReg, PAXRecords: padding}},
 				archiveEntry{header: tar.Header{Name: "b", Mode: 0o644, Typeflag: tar.TypeReg, PAXRecords: padding}})
 			return b
-		}, "the package archive is more than 1155072 bytes once uncompressed", "b"},
+		}, "archive decompressed stream exceeds 1155072 bytes", "b"},
 	}
 	for name, c := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -753,6 +754,8 @@ func TestAPackageArchiveWithAnEntryOutsideItsFolderIsRefused(t *testing.T) {
 		"absolute":      {fileEntry("/escaped", "x")},
 		"parent inside": {inside, fileEntry("inside/../escaped", "x")},
 		"backslash":     {inside, fileEntry(`inside\escaped`, "x")},
+		"symlink":       {{header: tar.Header{Name: "link", Linkname: "original.yaml", Typeflag: tar.TypeSymlink}}},
+		"hardlink":      {{header: tar.Header{Name: "hard", Linkname: "original.yaml", Typeflag: tar.TypeLink}}},
 		"device":        {{header: tar.Header{Name: "device", Mode: 0o644, Typeflag: tar.TypeChar, Devmajor: 1, Devminor: 3}}},
 	}
 	for name, entries := range cases {
@@ -779,21 +782,13 @@ func TestARefusedPackageArchiveIsReportedAndNotRetried(t *testing.T) {
 	testbed := newReleaseTestbed(t, fmt.Sprintf(afterRenderPackage, "", ""), "", afterRenderContext, coldFolder(t),
 		servedArchive(t, body), countingHelmRepositoryWrites(writes))
 	got := testbed.reconcile(t)
-	want := "unable to fetch artifact: the package archive has more than 1000 entries"
+	want := "unable to fetch artifact: archive entries exceed 1000"
 	if got.status != want || got.err != nil || !got.result.IsZero() || phaseOf(t, testbed) != kv1alpha1.ReleasePhaseError {
 		t.Fatalf("got the phase %q, the status %q, the error %v and the result %+v, want ERROR, the status %q, no error and no requeue",
 			phaseOf(t, testbed), got.status, got.err, got.result, want)
 	}
-	left, err := os.ReadDir(filepath.Join(testbed.reconciler.ServerRoot, "hr", "apps", "demo"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	names := make([]string, 0, len(left))
-	for _, entry := range left {
-		names = append(names, entry.Name())
-	}
-	if !slices.Equal(names, []string{".transient"}) {
-		t.Errorf("got %d entries in the folder, want it emptied", len(names))
+	if _, err := os.Stat(filepath.Join(testbed.reconciler.ServerRoot, "hr", "apps", "demo")); !os.IsNotExist(err) {
+		t.Errorf("failed staging must not create published hr folder (err=%v)", err)
 	}
 	if deletes, patches := writes.counts(); deletes != 0 || patches != 0 {
 		t.Errorf("got %d deletions and %d patches of the HelmRepository, want none", deletes, patches)

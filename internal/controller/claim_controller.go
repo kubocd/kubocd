@@ -70,6 +70,7 @@ func (r *ClaimReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl
 		claim.Status.Connection = claim.Spec.Target.Connection
 		claim.Status.Message = ""
 	} else {
+		reason = truncateStatusMessage(reason)
 		claim.Status.Phase = kv1alpha1.ClaimPhaseUnbound
 		claim.Status.Connection = ""
 		claim.Status.Message = reason

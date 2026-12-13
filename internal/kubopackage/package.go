@@ -190,6 +190,20 @@ func (pck *Package) Groom(configSore configstore.ConfigStore, functions tmpl.Fun
 		}
 		moduleByName[module.Name] = module
 	}
+	for _, field := range []struct {
+		name string
+		raw  interface{}
+	}{
+		{"roles", pck.Roles},
+		{"dependencies", pck.Dependencies},
+		{"inputs", pck.Inputs},
+		{"outputs", pck.Outputs},
+		{"provisioners", pck.Provisioners},
+	} {
+		if err := rejectNilListElements(field.name, field.raw); err != nil {
+			return err
+		}
+	}
 	pck.templates = &packageTemplates{}
 	pck.templates.description, err = tmpl.New("", string(pck.Description), pck.TemplateHeader, functions)
 	if err != nil {
@@ -294,23 +308,24 @@ func (pck *Package) Render(model map[string]interface{}, release *kv1alpha1.Rele
 	r := &Rendered{
 		ModuleRenderedByName: make(map[string]*ModuleRendered),
 	}
+	renderer := tmpl.NewPackageRenderer()
 	var err error
 	r.Usage = make(map[string]string)
 	for _, key := range slices.Sorted(maps.Keys(pck.templates.usage)) {
-		r.Usage[key], err = pck.templates.usage[key].RenderToText(model)
+		r.Usage[key], err = renderer.RenderToText(pck.templates.usage[key], model)
 		if err != nil {
 			return nil, fmt.Errorf("could not render 'usage[%s]' template: %w", key, err)
 		}
 	}
-	r.Roles, err = pck.templates.roles.RenderToStringList(model)
+	r.Roles, err = renderer.RenderToStringList(pck.templates.roles, model)
 	if err != nil {
 		return nil, fmt.Errorf("could not render 'roles' template: %w", err)
 	}
-	r.Dependencies, err = pck.templates.dependencies.RenderToStringList(model)
+	r.Dependencies, err = renderer.RenderToStringList(pck.templates.dependencies, model)
 	if err != nil {
 		return nil, fmt.Errorf("could not render 'dependencies' template: %w", err)
 	}
-	r.Description, err = pck.templates.description.RenderToText(model)
+	r.Description, err = renderer.RenderToText(pck.templates.description, model)
 	if err != nil {
 		return nil, fmt.Errorf("could not render 'description' template: %w", err)
 	}
@@ -319,7 +334,7 @@ func (pck *Package) Render(model map[string]interface{}, release *kv1alpha1.Rele
 		effectiveTargetNamespace = release.Namespace
 	}
 	for _, module := range pck.Modules {
-		mr, err := module.Render(model)
+		mr, err := module.renderWith(model, renderer)
 		if err != nil {
 			return nil, fmt.Errorf("module '%s': %w", module.Name, err)
 		}
@@ -345,7 +360,7 @@ func (pck *Package) Render(model map[string]interface{}, release *kv1alpha1.Rele
 	}
 	// ---------------------------- Render outputs
 	a := make([]*OutputRendered, 0)
-	err = pck.templates.outputs.RenderInto(model, &a)
+	err = renderer.RenderInto(pck.templates.outputs, model, &a)
 	if err != nil {
 		return nil, fmt.Errorf("could not render 'outputs' template: %w", err)
 	}
@@ -386,7 +401,7 @@ func (pck *Package) Render(model map[string]interface{}, release *kv1alpha1.Rele
 	}
 
 	// ------------------------- Render provisioners
-	if r.Provisioners, err = pck.renderProvisioners(model); err != nil {
+	if r.Provisioners, err = pck.renderProvisioners(model, renderer); err != nil {
 		return nil, err
 	}
 
@@ -395,7 +410,7 @@ func (pck *Package) Render(model map[string]interface{}, release *kv1alpha1.Rele
 
 func (pck *Package) RenderInputs(model map[string]interface{}, defaultNamespace string) ([]*InputRendered, error) {
 	result := make([]*InputRendered, 0)
-	err := pck.templates.inputs.RenderInto(model, &result)
+	err := tmpl.NewPackageRenderer().RenderInto(pck.templates.inputs, model, &result)
 	if err != nil {
 		return nil, fmt.Errorf("could not render 'inputs' template: %w", err)
 	}
@@ -480,13 +495,26 @@ func (pck *Package) RenderInputs(model map[string]interface{}, defaultNamespace 
 //	return result, nil
 //}
 
+func rejectNilListElements(field string, raw interface{}) error {
+	list, ok := raw.([]interface{})
+	if !ok {
+		return nil
+	}
+	for idx, item := range list {
+		if item == nil {
+			return fmt.Errorf("%s[%d]: entry cannot be null", field, idx)
+		}
+	}
+	return nil
+}
+
 func isJSONObject(raw []byte) bool {
 	return bytes.HasPrefix(bytes.TrimSpace(raw), []byte("{"))
 }
 
-func (pck *Package) renderProvisioners(model map[string]interface{}) ([]kv1alpha1.ReleaseProvisioner, error) {
+func (pck *Package) renderProvisioners(model map[string]interface{}, renderer *tmpl.PackageRenderer) ([]kv1alpha1.ReleaseProvisioner, error) {
 	provisioners := make([]kv1alpha1.ReleaseProvisioner, 0)
-	if err := pck.templates.provisioners.RenderInto(model, &provisioners); err != nil {
+	if err := renderer.RenderInto(pck.templates.provisioners, model, &provisioners); err != nil {
 		return nil, fmt.Errorf("could not render 'provisioners' template: %w", err)
 	}
 	declared := make(map[string]struct{})
