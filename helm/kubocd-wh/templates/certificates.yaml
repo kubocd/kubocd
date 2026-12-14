@@ -44,9 +44,10 @@ spec:
 
 
 
-{{ if .Values.webhook.metrics.enabled }}
+{{- $metrics := .Values.webhook.metrics | default dict }}
+{{ if $metrics.enabled }}
 
-{{ if not .Values.webhook.metrics.certificateClusterIssuer }}
+{{ if not $metrics.certificateClusterIssuer }}
 ---
 apiVersion: cert-manager.io/v1
 kind: Issuer
@@ -80,12 +81,12 @@ spec:
     - {{ include "kubocd.webhook.metrics.serviceName" . }}.{{ .Release.Namespace }}.svc
     - {{ include "kubocd.webhook.metrics.serviceName" . }}.{{ .Release.Namespace }}.svc.cluster.local
   issuerRef:
-{{- if not .Values.webhook.metrics.certificateClusterIssuer }}
+{{- if not $metrics.certificateClusterIssuer }}
     kind: Issuer
     name: {{ include "kubocd.webhook.metrics.certificateSelfSignedIssuerName" . }}
 {{- else }}
     kind: ClusterIssuer
-    name: {{ .Values.webhook.metrics.certificateClusterIssuer }}
+    name: {{ $metrics.certificateClusterIssuer }}
 {{- end }}
   secretName: {{ include "kubocd.webhook.metrics.secretName" . }}
 

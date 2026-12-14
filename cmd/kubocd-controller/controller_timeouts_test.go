@@ -15,7 +15,7 @@ limitations under the License.
 */
 
 //nolint:goconst // Keep request bytes and flag values beside the behavior they exercise.
-package cmd
+package main
 
 import (
 	"archive/tar"

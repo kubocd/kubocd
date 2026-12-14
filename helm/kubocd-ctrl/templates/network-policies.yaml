@@ -1,10 +1,13 @@
 
-{{ if .Values.networkPolicies.enabled }}
+{{- $np := .Values.networkPolicies | default dict }}
+{{- $fluxNamespace := $np.fluxNamespace | default "flux-system" }}
+{{- $metrics := .Values.controller.metrics | default dict }}
+{{ if $np.enabled }}
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
   name: kubocd-allow-sources-fetch
-  namespace: {{ .Values.networkPolicies.fluxNamespace }}
+  namespace: {{ $fluxNamespace }}
 spec:
   ingress:
     - from:
@@ -26,7 +29,7 @@ spec:
   policyTypes:
     - Ingress
 {{ end }}
-{{ if and .Values.networkPolicies.enabled .Values.controller.enabled }}
+{{ if and $np.enabled .Values.controller.enabled }}
 ---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
@@ -48,14 +51,14 @@ spec:
     - from:
         - namespaceSelector:
             matchLabels:
-              kubernetes.io/metadata.name: {{ .Values.networkPolicies.fluxNamespace }}
+              kubernetes.io/metadata.name: {{ $fluxNamespace }}
           podSelector:
             matchLabels:
               app: source-controller
       ports:
         - port: 9090
           protocol: TCP
-    {{- if .Values.controller.metrics.enabled }}
+    {{- if $metrics.enabled }}
     - ports:
         - port: 8443
           protocol: TCP

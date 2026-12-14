@@ -21,7 +21,8 @@ spec:
     {{- include "kubocd.webhook.selectorLabels" . | nindent 6 }}
 
 
-{{ if .Values.webhook.metrics.enabled}}
+{{- $metrics := .Values.webhook.metrics | default dict }}
+{{ if $metrics.enabled }}
 ---
 apiVersion: v1
 kind: Service

@@ -12,6 +12,7 @@ metadata:
   annotations:
     {{- toYaml . | nindent 4 }}
   {{- end }}
+automountServiceAccountToken: false
 
 ---
 apiVersion: rbac.authorization.k8s.io/v1
@@ -234,7 +235,8 @@ subjects:
     name: {{ include "kubocd.controller.serviceAccountName" . }}
     namespace: {{ .Release.Namespace }}
 
-{{ if and .Values.controller.metrics.enabled .Values.controller.metrics.secured }}
+{{- $metrics := .Values.controller.metrics | default dict }}
+{{ if and $metrics.enabled $metrics.secured }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
@@ -288,7 +290,8 @@ rules:
       - /metrics
     verbs:
       - get
-{{- $scraper := .Values.controller.metrics.serviceMonitor.prometheusServiceAccount | default dict }}
+{{- $monitor := $metrics.serviceMonitor | default dict }}
+{{- $scraper := $monitor.prometheusServiceAccount | default dict }}
 {{- if and $scraper.name $scraper.namespace }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1

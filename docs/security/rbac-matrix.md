@@ -106,10 +106,13 @@ Feature-gated subtotal: **22 tuples** (total with `connections: true`: **52 tupl
 
 | Role Name (Helm / Generated)                                 | API Group             | Resource  | Verbs                     | Tuples | Scope                                  | Justification                                                                                                                                                               |
 | ------------------------------------------------------------ | --------------------- | --------- | ------------------------- | ------ | -------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `<clusterRoleName>-leader-election` / `leader-election-role` | `coordination.k8s.io` | `leases`  | `get`, `create`, `update` | 3      | Namespaced (`.Release.Namespace` only) | Controller manager leader election (`26cd80d1.kubocd.kubotal.io`, `cmd/kubocd/cmd/controller.go`). Zero access to Leases in any other namespace.                            |
+| `<clusterRoleName>-leader-election` / `leader-election-role` | `coordination.k8s.io` | `leases`  | `get`, `create`, `update` | 3      | Namespaced (`.Release.Namespace` only) | Controller manager leader election (`26cd80d1.kubocd.kubotal.io`, `cmd/kubocd-controller/controller.go`). Zero access to Leases in any other namespace.                     |
 | `<clusterRoleName>-config` / `config-reader-role`            | `kubocd.kubotal.io`   | `configs` | `get`, `list`, `watch`    | 3      | Namespaced (`.Release.Namespace` only) | Load and watch platform `Config` resources strictly in `MY_POD_NAMESPACE` (`config_controller.go`, `configstore.go`). Zero access to `Config` objects in tenant namespaces. |
 
 Total namespaced `Role` tuples: **6 tuples**.
+
+Note on token mounting: `helm/kubocd-ctrl` sets `automountServiceAccountToken: false` on the controller `ServiceAccount`
+and explicitly sets `automountServiceAccountToken: true` on the controller `Deployment` PodSpec.
 
 ## 4. `kubocd-wh` Main `ClusterRole` and Token Automount Posture (0 Tuples)
 

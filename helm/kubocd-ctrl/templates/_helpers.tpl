@@ -58,6 +58,25 @@ Create the name of the deployment to use
 {{- default (printf "%s" (include "kubocd.controller.baseName" .)) .Values.controller.deploymentName }}
 {{- end }}
 
+{{/*
+Render the controller container image reference (<repo>:<tag> or <repo>:<tag>@<digest>), nil-safe on .Values.image.
+*/}}
+{{- define "kubocd.controller.image" -}}
+{{- $img := .Values.image | default dict -}}
+{{- $repo := (index $img "repository") | default .Chart.Annotations.kubotal_image_repository -}}
+{{- $tag := (index $img "tag") | default .Chart.AppVersion -}}
+{{- $digestRaw := index $img "digest" -}}
+{{- if and (not (kindIs "invalid" $digestRaw)) (ne (toString $digestRaw) "") -}}
+  {{- $digest := toString $digestRaw -}}
+  {{- if not (regexMatch "^sha256:[0-9a-f]{64}$" $digest) -}}
+    {{- fail (printf "invalid value %q for image.digest: expected sha256:<64 lowercase hex>" $digest) -}}
+  {{- end -}}
+  {{- printf "%s:%s@%s" $repo $tag $digest -}}
+{{- else -}}
+  {{- printf "%s:%s" $repo $tag -}}
+{{- end -}}
+{{- end }}
+
 {{/* --------------------------------------------------------------------- rbac */}}
 
 {{/*
@@ -80,28 +99,32 @@ Create the name of the associated role
 Create the name of the metrics services
 */}}
 {{- define "kubocd.controller.metrics.serviceName" -}}
-{{- default (printf "%s-metrics" (include "kubocd.controller.baseName" .)) .Values.controller.metrics.serviceName }}
+{{- $metrics := .Values.controller.metrics | default dict -}}
+{{- default (printf "%s-metrics" (include "kubocd.controller.baseName" .)) $metrics.serviceName }}
 {{- end }}
 
 {{/*
 Create the name of the self-signed issuer for metrics certficate
 */}}
 {{- define "kubocd.controller.metrics.certificateSelfSignedIssuerName" -}}
-{{- default (printf "%s-metrics" (include "kubocd.controller.baseName" .)) .Values.controller.metrics.certificateSelfSignedIssuerName }}
+{{- $metrics := .Values.controller.metrics | default dict -}}
+{{- default (printf "%s-metrics" (include "kubocd.controller.baseName" .)) $metrics.certificateSelfSignedIssuerName }}
 {{- end }}
 
 {{/*
 Create the name of the metrics tls certificate
 */}}
 {{- define "kubocd.controller.metrics.certificateName" -}}
-{{- default (printf "%s-metrics" (include "kubocd.controller.baseName" .)) .Values.controller.metrics.certificateName }}
+{{- $metrics := .Values.controller.metrics | default dict -}}
+{{- default (printf "%s-metrics" (include "kubocd.controller.baseName" .)) $metrics.certificateName }}
 {{- end }}
 
 {{/*
 Create the name of the metrics tls secret
 */}}
 {{- define "kubocd.controller.metrics.secretName" -}}
-{{- default (printf "%s-metrics" (include "kubocd.controller.baseName" .)) .Values.controller.metrics.secretName }}
+{{- $metrics := .Values.controller.metrics | default dict -}}
+{{- default (printf "%s-metrics" (include "kubocd.controller.baseName" .)) $metrics.secretName }}
 {{- end }}
 
 
@@ -109,7 +132,9 @@ Create the name of the metrics tls secret
 Create the name of the metrics serviceMonitor
 */}}
 {{- define "kubocd.controller.metrics.serviceMonitor.name" -}}
-{{- default (printf "%s" (include "kubocd.controller.baseName" .)) .Values.controller.metrics.serviceMonitor.name }}
+{{- $metrics := .Values.controller.metrics | default dict -}}
+{{- $monitor := $metrics.serviceMonitor | default dict -}}
+{{- default (printf "%s" (include "kubocd.controller.baseName" .)) $monitor.name }}
 {{- end }}
 
 {{/* --------------------------------------------------------------------- helm-respitory */}}

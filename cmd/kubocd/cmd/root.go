@@ -34,8 +34,6 @@ var (
 )
 
 func init() {
-	rootCmd.AddCommand(controllerCmd)
-	rootCmd.AddCommand(webhookCmd)
 	rootCmd.AddCommand(renderCmd)
 	rootCmd.AddCommand(dumpCmd)
 	rootCmd.AddCommand(versionCmd)

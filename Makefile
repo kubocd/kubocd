@@ -13,7 +13,9 @@
 #    limitations under the License.
 
 
-# Image and chart registry — Must be set via dev.env or from environment.
+SHELL := /usr/bin/env bash
+
+# Image and chart registry. Must be set via dev.env or from environment.
 # Intentionally empty in this makefile, as we want user to set REGISTRY
 # explicitly. Targets that need it depend on `check-registry`, which fails with
 # a clear message when it is unset.
@@ -24,7 +26,7 @@ REGISTRY ?= ""
 # Per-developer overrides (git-ignored, optional).
 # The leading '-' makes a missing file a silent no-op, so this never breaks.
 # If you use the registry set with 'make dev-up', the same values are sourced
-# by the hack/ scripts; see dev.env.example.
+# by the hack/ scripts (see dev.env.example).
 -include dev.env
 
 
@@ -48,7 +50,10 @@ HELM_DOCKER_REPO := $(REGISTRY)/charts
 # echo $GITHUB_TOKEN | docker login ghcr.io -u $USER_NAME --password-stdin
 
 
-BUILD_TS ?= $(shell date -u +%Y%m%d.%H%M%S)
+# Deterministic UTC timestamp from HEAD commit (falls back to current UTC clock outside git).
+BUILD_TS ?= $(shell TZ=UTC git show -s --format=%cd --date=format-local:%Y%m%d.%H%M%S HEAD 2>/dev/null || date -u +%Y%m%d.%H%M%S)
+LDFLAGS := -s -w -X kubocd/internal/global.Version=$(APP_VERSION) -X kubocd/internal/global.BuildTs=$(BUILD_TS)
+
 # Get the currently used golang install path (in GOPATH/bin, unless GOBIN is set)
 ifeq (,$(shell go env GOBIN))
 GOBIN=$(shell go env GOPATH)/bin
@@ -57,36 +62,20 @@ GOBIN=$(shell go env GOBIN)
 endif
 
 # CONTAINER_TOOL defines the container tool to be used for building images.
-# Be aware that the target commands are only tested with Docker which is
-# scaffolded by default. However, you might want to replace it to use other
-# tools. (i.e. podman)
+# BUILDX auto-selects `docker buildx` (Linux CI / Docker Desktop) or standalone `docker-buildx` (Homebrew macOS).
 CONTAINER_TOOL ?= docker
+BUILDX ?= $(shell if $(CONTAINER_TOOL) buildx version >/dev/null 2>&1; then echo "$(CONTAINER_TOOL) buildx"; else echo "docker-buildx"; fi)
 
-# Setting SHELL to bash allows bash commands to be executed by recipes.
-# Options are set to exit when a recipe line exits non-zero or a piped command fails.
-#SHELL = /usr/bin/env bash -o pipefail
-#.SHELLFLAGS = -ec
-
-#.PHONY: all
-#all: build
+# When IMMUTABLE_TAG=true (final SemVer releases), docker-buildx and chart-* skip
+# overwriting an already-published tag and record its existing sha256 digest (F19).
+IMMUTABLE_TAG ?= false
+BUILDX_PROVENANCE ?= false
 
 ##@ General
 
-# The help target prints out all targets with their descriptions organized
-# beneath their categories. The categories are represented by '##@' and the
-# target descriptions by '##'. The awk command is responsible for reading the
-# entire set of makefiles included in this invocation, looking for lines of the
-# file as xyz: ## something, and then pretty-format the target and help. Then,
-# if there's a line with ##@ something, that gets pretty-printed as a category.
-# More info on the usage of ANSI control characters for terminal formatting:
-# https://en.wikipedia.org/wiki/ANSI_escape_code#SGR_parameters
-# More info on the awk command:
-# http://linuxcommand.org/lc3_adv_awk.php
-
 .PHONY: help
 help: ## Display this help.
-	@awk 'BEGIN {FS = ":.*##"; printf "\nUsage:\n  make \033[36m<target>\033[0m\n"} /^[a-zA-Z_0-9-]+:.*?##/ { printf "  \033[36m%-15s\033[0m %s\n", $$1, $$2 } /^##@/ { printf "\n\033[1m%s\033[0m\n", substr($$0, 5) } ' $(MAKEFILE_LIST)
-
+	@awk 'BEGIN {FS = ":.*##"; printf "\nUsage:\n  make \033[36m<target>\033[0m\n"} /^[a-zA-Z_0-9-]+:.*?##/ { printf "  \033[36m%-20s\033[0m %s\n", $$1, $$2 } /^##@/ { printf "\n\033[1m%s\033[0m\n", substr($$0, 5) } ' $(MAKEFILE_LIST)
 
 
 ##@ Build
@@ -144,7 +133,7 @@ check-tools: ## Check if local tools match .tool-versions requirements.
 test: manifests generate fmt vet verify-envtest-version test-only ## Run tests (with codegen/fmt/vet prerequisites).
 
 .PHONY: test-only
-test-only: ## Run tests only — no codegen/fmt/vet prerequisites (CI runs those as dedicated gates).
+test-only: ## Run tests only without codegen/fmt/vet prerequisites (CI runs those as dedicated gates).
 	@if [ -z "$$KUBEBUILDER_ASSETS" ]; then \
 		$(MAKE) setup-envtest; \
 		KUBEBUILDER_ASSETS="$$($(ENVTEST) use $(ENVTEST_K8S_VERSION) --bin-dir $(LOCALBIN) -p path)" go test ./... -coverprofile cover.out; \
@@ -187,7 +176,7 @@ run: manifests generate fmt vet ## Run a controller from your host.
 	# Note: ENABLE_WEBHOOKS=false is required in local out-of-cluster mode because
 	# the API server cannot reach webhooks hosted on the developer machine without tunnels.
 	# We also pass default local values for MY_POD_NAMESPACE and helmRepoAdvAddr.
-	export ENABLE_WEBHOOKS=false; export MY_POD_NAMESPACE=default; go run ./cmd/kubocd/main.go controller --helmRepoAdvAddr=$(HELM_REPO_ADV_ADDR)
+	export ENABLE_WEBHOOKS=false; export MY_POD_NAMESPACE=default; go run ./cmd/kubocd-controller --helmRepoAdvAddr=$(HELM_REPO_ADV_ADDR)
 
 .PHONY: dev-up
 dev-up: ## Bring up local Kind cluster with OCI registry and bootstrap Flux
@@ -198,54 +187,86 @@ dev-down: ## Tear down local Kind cluster and OCI registry
 	@kind delete cluster --name kubocd || true
 	@docker rm -f -v kubocd-registry || true
 
-##@ Build
+##@ Build Binaries & Containers
 
 .PHONY: build
-build:  display manifests generate fmt vet build-kubocd ## Build kubocd binaries with dependencies
+build: display manifests generate fmt vet build-binaries ## Build all KuboCD binaries with codegen/vet prerequisites
+
+.PHONY: build-binaries
+build-binaries: build-kubocd build-controller build-webhook ## Compile kubocd CLI, kubocd-controller, and kubocd-webhook
 
 .PHONY: build-kubocd
-build-kubocd: ## Build kubocd binary.
-	CGO_ENABLED=0 go build -ldflags '-X kubocd/internal/global.Version=$(APP_VERSION) -X kubocd/internal/global.BuildTs=$(BUILD_TS)' -o bin/kubocd cmd/kubocd/main.go
+build-kubocd: ## Build kubocd CLI binary.
+	CGO_ENABLED=0 go build -trimpath -ldflags '$(LDFLAGS)' -o bin/kubocd ./cmd/kubocd
+
+.PHONY: build-controller
+build-controller: ## Build kubocd-controller server binary.
+	CGO_ENABLED=0 go build -trimpath -ldflags '$(LDFLAGS)' -o bin/kubocd-controller ./cmd/kubocd-controller
+
+.PHONY: build-webhook
+build-webhook: ## Build kubocd-webhook server binary.
+	CGO_ENABLED=0 go build -trimpath -ldflags '$(LDFLAGS)' -o bin/kubocd-webhook ./cmd/kubocd-webhook
 
 
 .PHONY: cli-release
-cli-release: display  ## Upload a release of kubocd cli client
-	export APP_VERSION=$(APP_VERSION); export BUILD_TS=$(BUILD_TS); goreleaser release --clean
+cli-release: display  ## Upload a release of kubocd cli client (uses pinned SYFT_IMAGE shim if syft is not on PATH)
+	@set -eu; \
+	shimdir=""; \
+	if ! command -v syft >/dev/null 2>&1; then \
+		shimdir="$$(mktemp -d)"; \
+		trap 'rm -rf "$$shimdir"' EXIT; \
+		printf '#!/usr/bin/env bash\nexec %s run --rm --network=none --tmpfs /tmp:rw,mode=1777 --user "$$(id -u):$$(id -g)" -e HOME=/tmp -e SYFT_CHECK_FOR_APP_UPDATE=false -v "$$PWD:/work" -w /work %s "$$@"\n' "$(CONTAINER_TOOL)" "$(SYFT_IMAGE)" > "$$shimdir/syft"; \
+		chmod +x "$$shimdir/syft"; \
+		export PATH="$$shimdir:$$PATH"; \
+	fi; \
+	export APP_VERSION="$(APP_VERSION)"; export BUILD_TS="$(BUILD_TS)"; goreleaser release --clean
 
 .PHONY: cli-build
-cli-build:	display ## Build locally a release of kubocd cli client
+cli-build: display ## Build locally a release of kubocd cli client
 	export APP_VERSION=$(APP_VERSION); export BUILD_TS=$(BUILD_TS); goreleaser build --clean --skip validate
 
 
 .PHONY: docker
-docker: display docker-build docker-push  ## Build controller docker image and push
+docker: display docker-build docker-push  ## Build server docker image and push
 
-# If you wish to build the manager image targeting other platforms you can use the --platform flag.
-# (i.e. docker build --platform linux/arm64). However, you must enable docker buildKit for it.
-# More info: https://docs.docker.com/develop/develop-images/build_enhancements/
 .PHONY: docker-build
-docker-build: check-registry ## Build docker image with the manager.
-	$(CONTAINER_TOOL) build --build-arg VERSION=$(APP_VERSION) --build-arg BUILD_TS=$(BUILD_TS) -t  $(IMG_REPO):$(APP_VERSION) .
+docker-build: check-registry ## Build docker image containing /kubocd-controller and /kubocd-webhook.
+	$(BUILDX) build --load --build-arg VERSION=$(APP_VERSION) --build-arg BUILD_TS=$(BUILD_TS) -t $(IMG_REPO):$(APP_VERSION) .
 
 .PHONY: docker-push
-docker-push: check-registry ## Push docker image with the manager.
-	$(CONTAINER_TOOL) push  $(IMG_REPO):$(APP_VERSION)
+docker-push: check-registry ## Push docker image.
+	$(CONTAINER_TOOL) push $(IMG_REPO):$(APP_VERSION)
 
-# PLATFORMS defines the target platforms for the manager image be built to provide support to multiple
-# architectures. (i.e. make docker-buildx IMG=myregistry/mypoperator:0.0.1). To use this option you need to:
-# - be able to use docker buildx. More info: https://docs.docker.com/build/buildx/
-# - have enabled BuildKit. More info: https://docs.docker.com/develop/develop-images/build_enhancements/
-# - be able to push the image to your registry
-# Note: Cross-platform buildx pushing does not natively support the local HTTP registry (localhost:5001)
-# because the buildx container driver runs on an isolated network and requires TLS/trusted registry configs.
-# Use standard docker-build (which runs on the host network daemon) for local development testing.
+# PLATFORMS defines the target platforms for multi-arch server image builds.
 PLATFORMS ?= linux/arm64,linux/amd64
 BUILDKIT_IMAGE ?= moby/buildkit:buildx-stable-1@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c
+TRIVY_IMAGE ?= ghcr.io/aquasecurity/trivy:0.77.0@sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36
+KUBESCAPE_IMAGE ?= quay.io/kubescape/kubescape-cli:v4.0.21@sha256:d10c4ead8317bba10834e42cbbb40d1939c55359846eafc95d0bc2cb1ca7fb2e
+SCORECARD_IMAGE ?= ghcr.io/ossf/scorecard:v5.7.0@sha256:70b14bcf41b0a1dda48742257a95bf284f81a6dca866e5c96e3f533bb102666f
+SYFT_IMAGE ?= ghcr.io/anchore/syft:v1.57.2@sha256:e97e20b6e6d1699c60296b66ab337941724f9bd06ac279d893eda89601fc4b2a
+COSIGN_IMAGE ?= ghcr.io/sigstore/cosign/cosign:v3.1.6@sha256:7d08ec40d6f6fd9ced81a498c367ee6d4dd90d73218f58a791f78661bdbef769
+REGISTRY_IMAGE ?= docker.io/library/registry:2.8.3@sha256:a3d8aaa63ed8681a604f1dea0aa03f100d5895b6a58ace528858a7b332415373
+
 .PHONY: docker-buildx
-docker-buildx: check-registry display  ## Build and push docker image with cross-platform support
-	- $(CONTAINER_TOOL) buildx create --name kubocd-builder --driver=docker-container --driver-opt image=$(BUILDKIT_IMAGE)
-	$(CONTAINER_TOOL) buildx build --builder kubocd-builder --push --platform=$(PLATFORMS) --build-arg VERSION=$(APP_VERSION) --build-arg BUILD_TS=$(BUILD_TS) --tag $(IMG_REPO):$(APP_VERSION) -f Dockerfile .; \
-	status=$$?; $(CONTAINER_TOOL) buildx rm kubocd-builder; exit $$status
+docker-buildx: check-registry display  ## Build and push multi-arch server image (records digest in tmp/image.digest)
+	@set -euo pipefail; \
+	mkdir -p tmp; \
+	tag_state="absent"; \
+	if [ "$(IMMUTABLE_TAG)" = "true" ]; then \
+		tag_state="$$(BUILDX="$(BUILDX)" bash hack/oci-tag-digest.sh "$(IMG_REPO):$(APP_VERSION)" tmp/image.digest)"; \
+	fi; \
+	if [ "$$tag_state" = "present" ]; then \
+		echo "Immutable image $(IMG_REPO):$(APP_VERSION) already published ($$(cat tmp/image.digest)), skipping rebuild."; \
+	else \
+		rm -f tmp/buildx-metadata.json tmp/image.digest; \
+		$(BUILDX) create --name kubocd-builder --driver=docker-container --driver-opt image=$(BUILDKIT_IMAGE) || true; \
+		status=0; \
+		$(BUILDX) build --builder kubocd-builder --push --platform=$(PLATFORMS) --provenance=$(BUILDX_PROVENANCE) --metadata-file tmp/buildx-metadata.json --build-arg VERSION=$(APP_VERSION) --build-arg BUILD_TS=$(BUILD_TS) --tag $(IMG_REPO):$(APP_VERSION) -f Dockerfile . || status=$$?; \
+		$(BUILDX) rm kubocd-builder || true; \
+		[ "$$status" -eq 0 ] || exit "$$status"; \
+		sed -nE 's/.*"containerimage\.digest"[[:space:]]*:[[:space:]]*"(sha256:[0-9a-f]{64})".*/\1/p' tmp/buildx-metadata.json > tmp/image.digest; \
+		grep -Eq '^sha256:[0-9a-f]{64}$$' tmp/image.digest; \
+	fi
 
 
 ##@ Helm
@@ -273,8 +294,21 @@ chart-ctrl-yaml: check-registry ## Generate the helm/kubocd-ctrl/Chart.yaml
 	echo "$$CHART_CTRL_YAML" >./helm/kubocd-ctrl/Chart.yaml
 
 .PHONY: chart-ctrl
-chart-ctrl: chart-ctrl-yaml ## Build and push controller helm chart
-	cd ./helm && helm package -d ./../tmp kubocd-ctrl && helm push ./../tmp/kubocd-ctrl-${HELM_VERSION}.tgz oci://${HELM_DOCKER_REPO}
+chart-ctrl: chart-ctrl-yaml ## Build and push controller helm chart (records digest in tmp/chart-ctrl.digest)
+	@set -euo pipefail; \
+	mkdir -p tmp; \
+	tag_state="absent"; \
+	if [ "$(IMMUTABLE_TAG)" = "true" ]; then \
+		tag_state="$$(BUILDX="$(BUILDX)" bash hack/oci-tag-digest.sh "$(HELM_DOCKER_REPO)/kubocd-ctrl:$(HELM_VERSION)" tmp/chart-ctrl.digest)"; \
+	fi; \
+	if [ "$$tag_state" = "present" ]; then \
+		echo "Immutable chart $(HELM_DOCKER_REPO)/kubocd-ctrl:$(HELM_VERSION) already published ($$(cat tmp/chart-ctrl.digest)), skipping push."; \
+	else \
+		rm -f tmp/chart-ctrl.digest; \
+		(cd ./helm && helm package -d ./../tmp kubocd-ctrl && helm push ./../tmp/kubocd-ctrl-${HELM_VERSION}.tgz oci://${HELM_DOCKER_REPO}) 2>&1 | tee tmp/chart-ctrl-push.log; \
+		awk '/^Digest:[[:space:]]*sha256:/ {print $$2}' tmp/chart-ctrl-push.log > tmp/chart-ctrl.digest; \
+		grep -Eq '^sha256:[0-9a-f]{64}$$' tmp/chart-ctrl.digest; \
+	fi
 
 
 define CHART_WH_YAML
@@ -282,6 +316,7 @@ define CHART_WH_YAML
 apiVersion: v2
 name: kubocd-wh
 version: $(HELM_VERSION)
+kubeVersion: ">= 1.30.0-0"
 sources:
   - https://github.com/kubocd/kubocd
 appVersion: $(APP_VERSION)
@@ -295,172 +330,184 @@ chart-wh-yaml: check-registry ## Generate the helm/kubocd-wh/Chart.yaml
 	echo "$$CHART_WH_YAML" >./helm/kubocd-wh/Chart.yaml
 
 .PHONY: chart-wh
-chart-wh: chart-wh-yaml ## Build and push webhook helm chart
-	cd ./helm && helm package -d ./../tmp kubocd-wh && helm push ./../tmp/kubocd-wh-${HELM_VERSION}.tgz oci://${HELM_DOCKER_REPO}
+chart-wh: chart-wh-yaml ## Build and push webhook helm chart (records digest in tmp/chart-wh.digest)
+	@set -euo pipefail; \
+	mkdir -p tmp; \
+	tag_state="absent"; \
+	if [ "$(IMMUTABLE_TAG)" = "true" ]; then \
+		tag_state="$$(BUILDX="$(BUILDX)" bash hack/oci-tag-digest.sh "$(HELM_DOCKER_REPO)/kubocd-wh:$(HELM_VERSION)" tmp/chart-wh.digest)"; \
+	fi; \
+	if [ "$$tag_state" = "present" ]; then \
+		echo "Immutable chart $(HELM_DOCKER_REPO)/kubocd-wh:$(HELM_VERSION) already published ($$(cat tmp/chart-wh.digest)), skipping push."; \
+	else \
+		rm -f tmp/chart-wh.digest; \
+		(cd ./helm && helm package -d ./../tmp kubocd-wh && helm push ./../tmp/kubocd-wh-${HELM_VERSION}.tgz oci://${HELM_DOCKER_REPO}) 2>&1 | tee tmp/chart-wh-push.log; \
+		awk '/^Digest:[[:space:]]*sha256:/ {print $$2}' tmp/chart-wh-push.log > tmp/chart-wh.digest; \
+		grep -Eq '^sha256:[0-9a-f]{64}$$' tmp/chart-wh.digest; \
+	fi
 
 .PHONY: charts
 charts: display chart-ctrl chart-wh ## Build and push both charts
 
 .PHONY: verify-charts
-verify-charts: ## Lint charts in a temporary directory and verify controller and webhook RBAC, strategy, and SA token rules
-	@set -eu; \
+verify-charts: ## Lint charts in a temporary directory and run typed Go RBAC and entrypoint checks
+	@set -euo pipefail; \
 	tmpdir="$$(mktemp -d)"; \
 	trap 'rm -rf "$$tmpdir"' EXIT; \
 	cp -R helm/kubocd-ctrl helm/kubocd-wh "$$tmpdir/"; \
 	for chart in kubocd-ctrl kubocd-wh; do \
-		kube_ver=""; \
-		if [ "$$chart" = "kubocd-ctrl" ]; then kube_ver='kubeVersion: ">= 1.30.0-0"\n'; fi; \
-		printf "# Generated for local verification\napiVersion: v2\nname: %s\nversion: %s\n$${kube_ver}sources:\n  - https://github.com/kubocd/kubocd\nappVersion: %s\nannotations:\n  kubotal_image_repository: registry.local/exec/kubocd\n" \
+		printf "# Generated for local verification\napiVersion: v2\nname: %s\nversion: %s\nkubeVersion: \">= 1.30.0-0\"\nsources:\n  - https://github.com/kubocd/kubocd\nappVersion: %s\nannotations:\n  kubotal_image_repository: registry.local/exec/kubocd\n" \
 			"$$chart" "$(HELM_VERSION)" "$(APP_VERSION)" > "$$tmpdir/$$chart/Chart.yaml"; \
 	done; \
 	helm lint "$$tmpdir/kubocd-ctrl" "$$tmpdir/kubocd-wh"; \
-	printf 'controller:\n  featureGates:\n    connections: null\n' > "$$tmpdir/null-connections.yaml"; \
-	for extra in "" "-f $$tmpdir/null-connections.yaml" "--set-string controller.featureGates.connections=0" "--set controller.featureGates.replications=false" "--set controller.featureGates.connections=true"; do \
-		rendered="$$(helm template test "$$tmpdir/kubocd-ctrl" $$extra)"; \
-		cr_docs="$$(printf '%s\n' "$$rendered" | awk '/^---/{in_cr=0; next} /^kind:[[:space:]]*ClusterRole[[:space:]]*$$/{in_cr=1} in_cr{print}')"; \
-		role_docs="$$(printf '%s\n' "$$rendered" | awk '/^---/{in_r=0; next} /^kind:[[:space:]]*Role[[:space:]]*$$/{in_r=1} in_r{print}')"; \
-		if ! printf '%s\n' "$$cr_docs" | grep -Eq '^[[:space:]]*-[[:space:]]*releases[[:space:]]*$$'; then \
-			echo "ERROR: Expected ClusterRole releases rule missing in kubocd-ctrl (args: $$extra)" >&2; \
-			exit 1; \
-		fi; \
-		if printf '%s\n' "$$cr_docs" | grep -Eq '^[[:space:]]*-[[:space:]]*["'"'"']?(secrets|configmaps|configs(/.*)?|replications(/.*)?|clusterconnections(/.*)?|pods|namespaces|endpoints|endpointslices|\*)["'"'"']?[[:space:]]*$$'; then \
-			echo "ERROR: Forbidden ClusterRole resource found in kubocd-ctrl (args: $$extra)" >&2; \
-			exit 1; \
-		fi; \
-		if printf '%s\n' "$$role_docs" | grep -Eq '^[[:space:]]*-[[:space:]]*["'"'"']?(secrets|configmaps|replications(/.*)?|clusterconnections(/.*)?|pods|namespaces|endpoints|endpointslices|\*)["'"'"']?[[:space:]]*$$'; then \
-			echo "ERROR: Forbidden namespaced Role resource found in kubocd-ctrl (args: $$extra)" >&2; \
-			exit 1; \
-		fi; \
-		for ns_res in leases configs; do \
-			if ! printf '%s\n' "$$role_docs" | grep -Eq "^[[:space:]]*-[[:space:]]*$${ns_res}[[:space:]]*$$"; then \
-				echo "ERROR: Expected namespaced Role resource $$ns_res missing in kubocd-ctrl (args: $$extra)" >&2; \
-				exit 1; \
-			fi; \
-		done; \
-		if [ "$$extra" = "--set controller.featureGates.connections=true" ]; then \
-			for conn_res in connections claims contracts clustercontracts; do \
-				if ! printf '%s\n' "$$cr_docs" | grep -Eq "^[[:space:]]*-[[:space:]]*$${conn_res}[[:space:]]*$$"; then \
-					echo "ERROR: Expected connections-gated resource $$conn_res missing when connections=true" >&2; \
-					exit 1; \
-				fi; \
-			done; \
-		else \
-			if printf '%s\n' "$$cr_docs" | grep -Eq '^[[:space:]]*-[[:space:]]*["'"'"']?(connections(/.*)?|claims(/.*)?|contracts(/.*)?|clustercontracts(/.*)?)["'"'"']?[[:space:]]*$$'; then \
-				echo "ERROR: connections-gated resource present in ClusterRole when connections is disabled (args: $$extra)" >&2; \
-				exit 1; \
-			fi; \
-			if ! printf '%s\n' "$$rendered" | grep -q -- '--featureGates=connections=false'; then \
-				echo "ERROR: Expected normalized --featureGates=connections=false when connections is disabled (args: $$extra)" >&2; \
-				exit 1; \
-			fi; \
-		fi; \
-		if printf '%s\n' "$$rendered" | grep -q 'replications='; then \
-			echo "ERROR: Removed replications feature gate emitted in kubocd-ctrl args (args: $$extra)" >&2; \
-			exit 1; \
-		fi; \
-		if printf '%s\n' "$$rendered" | grep -q 'connections=<nil>'; then \
-			echo "ERROR: Null connections feature gate rendered as <nil> (args: $$extra)" >&2; \
-			exit 1; \
-		fi; \
+	go test -count=1 ./cmd/kubocd-controller -run '^Test(GeneratedControllerRBACMatchesChart|WebhookChartCertificateAnnotationAndEmptyRBAC|ChartsBinaryEntrypointsAndImageDigest)$$'
+
+##@ Security & Supply-Chain Gates
+
+.PHONY: verify-trivy
+verify-trivy: ## Scan multi-arch server images (docker save tarballs, zero docker.sock mount) and Helm charts with Trivy
+	@set -eu; \
+	mkdir -p "$(CURDIR)/tmp" "$(LOCALBIN)/.cache/trivy"; \
+	tmpdir="$$(mktemp -d "$(CURDIR)/tmp/trivy.XXXXXX")"; \
+	trap '$(CONTAINER_TOOL) rmi -f kubocd-trivy-amd64:local kubocd-trivy-arm64:local >/dev/null 2>&1 || true; rm -rf "$$tmpdir"' EXIT; \
+	mkdir -p "$$tmpdir/charts"; \
+	cp -R helm/kubocd-ctrl helm/kubocd-wh "$$tmpdir/charts/"; \
+	for chart in kubocd-ctrl kubocd-wh; do \
+		printf "apiVersion: v2\nname: %s\nversion: 0.6.0\nkubeVersion: \">= 1.30.0-0\"\nsources:\n  - https://github.com/kubocd/kubocd\nappVersion: %s\nannotations:\n  kubotal_image_repository: quay.io/kubocd/exec/kubocd\n" \
+			"$$chart" "$(APP_VERSION)" > "$$tmpdir/charts/$$chart/Chart.yaml"; \
 	done; \
-	default_ctrl="$$(helm template test "$$tmpdir/kubocd-ctrl")"; \
-	if ! printf '%s\n' "$$default_ctrl" | grep -Eq '^[[:space:]]*replicas:[[:space:]]*1[[:space:]]*$$'; then \
-		echo "ERROR: kubocd-ctrl default replicaCount must be 1" >&2; \
-		exit 1; \
-	fi; \
-	if ! printf '%s\n' "$$default_ctrl" | grep -Eq '^[[:space:]]*type:[[:space:]]*Recreate[[:space:]]*$$' || ! printf '%s\n' "$$default_ctrl" | grep -Eq '^[[:space:]]*rollingUpdate:[[:space:]]*null[[:space:]]*$$'; then \
-		echo "ERROR: kubocd-ctrl Deployment strategy must set type: Recreate and rollingUpdate: null" >&2; \
-		exit 1; \
-	fi; \
-	if ! printf '%s\n' "$$default_ctrl" | grep -q -- '--leaderElect=false'; then \
-		echo "ERROR: kubocd-ctrl default Deployment must pass --leaderElect=false" >&2; \
-		exit 1; \
-	fi; \
-	zero_ctrl="$$(helm template test "$$tmpdir/kubocd-ctrl" --set controller.replicaCount=0)"; \
-	if ! printf '%s\n' "$$zero_ctrl" | grep -Eq '^[[:space:]]*replicas:[[:space:]]*0[[:space:]]*$$' || ! printf '%s\n' "$$zero_ctrl" | grep -q -- '--leaderElect=false'; then \
-		echo "ERROR: kubocd-ctrl replicaCount=0 must render replicas: 0 with --leaderElect=false" >&2; \
-		exit 1; \
-	fi; \
-	for bad_repl in 2 -1; do \
-		if repl_err="$$(helm template test "$$tmpdir/kubocd-ctrl" --set controller.replicaCount=$$bad_repl 2>&1)"; then \
-			echo "ERROR: controller.replicaCount=$$bad_repl must fail chart rendering" >&2; \
-			exit 1; \
-		elif ! printf '%s\n' "$$repl_err" | grep -q 'controller.replicaCount must be 0 or 1'; then \
-			echo "ERROR: controller.replicaCount=$$bad_repl failed with unexpected error: $$repl_err" >&2; \
-			exit 1; \
-		fi; \
+	for arch in amd64 arm64; do \
+		$(BUILDX) build --load --platform "linux/$$arch" --build-arg VERSION="$(APP_VERSION)" --build-arg BUILD_TS="$(BUILD_TS)" -t "kubocd-trivy-$$arch:local" -f Dockerfile .; \
+		$(CONTAINER_TOOL) save -o "$$tmpdir/kubocd-$$arch.tar" "kubocd-trivy-$$arch:local"; \
+		$(CONTAINER_TOOL) run --rm \
+			-v "$(LOCALBIN)/.cache/trivy:/root/.cache/trivy" \
+			-v "$$tmpdir:/scan:ro" \
+			$(TRIVY_IMAGE) image --input "/scan/kubocd-$$arch.tar" --scanners vuln --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1; \
 	done; \
-	if bogus_err="$$(helm template test "$$tmpdir/kubocd-ctrl" --set-string controller.featureGates.connections=bogus 2>&1)"; then \
-		echo "ERROR: controller.featureGates.connections=bogus must fail chart rendering" >&2; \
-		exit 1; \
-	elif ! printf '%s\n' "$$bogus_err" | grep -q 'invalid value "bogus" for controller.featureGates.connections'; then \
-		echo "ERROR: controller.featureGates.connections=bogus failed with unexpected error: $$bogus_err" >&2; \
-		exit 1; \
-	fi; \
-	if printf '%s\n' "$$default_ctrl" | grep -q -- '--restrictPackageSources'; then \
-		echo "ERROR: kubocd-ctrl default Deployment must not pass --restrictPackageSources" >&2; \
-		exit 1; \
-	fi; \
-	if ! printf '%s\n' "$$default_ctrl" | grep -q -- '--maxServerPublishedBytes=125829120'; then \
-		echo "ERROR: kubocd-ctrl default Deployment (works=200Mi) must derive --maxServerPublishedBytes=125829120" >&2; \
-		exit 1; \
-	fi; \
-	derived_ctrl="$$(helm template test "$$tmpdir/kubocd-ctrl" --set controller.volumeSize.works=300Mi)"; \
-	if ! printf '%s\n' "$$derived_ctrl" | grep -q -- '--maxServerPublishedBytes=230686720'; then \
-		echo "ERROR: kubocd-ctrl works=300Mi must derive --maxServerPublishedBytes=230686720 (220 MiB)" >&2; \
-		exit 1; \
-	fi; \
-	sec_ctrl="$$(helm template test "$$tmpdir/kubocd-ctrl" --set controller.security.restrictPackageSources=true --set controller.volumeSize.works=300Mi --set controller.maxServerPublishedBytes=209715200)"; \
-	if ! printf '%s\n' "$$sec_ctrl" | grep -q -- '--restrictPackageSources=true' || ! printf '%s\n' "$$sec_ctrl" | grep -q -- '--maxServerPublishedBytes=209715200'; then \
-		echo "ERROR: kubocd-ctrl must pass --restrictPackageSources=true and --maxServerPublishedBytes=209715200 when configured within works-80Mi" >&2; \
-		exit 1; \
-	fi; \
-	if helm template test "$$tmpdir/kubocd-ctrl" --set-string controller.security.restrictPackageSources=0 | grep -q -- '--restrictPackageSources'; then \
-		echo "ERROR: controller.security.restrictPackageSources=0 must not pass --restrictPackageSources" >&2; \
-		exit 1; \
-	fi; \
-	for bad_val in "controller.security.restrictPackageSources=yes" "controller.maxServerPublishedBytes=0" "controller.maxServerPublishedBytes=12MiB" "controller.maxServerPublishedBytes=125829121" "controller.volumeSize.works=80Mi"; do \
-		if val_err="$$(helm template test "$$tmpdir/kubocd-ctrl" --set-string "$$bad_val" 2>&1)"; then \
-			echo "ERROR: $$bad_val must fail chart rendering" >&2; \
-			exit 1; \
-		elif ! printf '%s\n' "$$val_err" | grep -q "$${bad_val%%=*}"; then \
-			echo "ERROR: $$bad_val failed with unexpected error: $$val_err" >&2; \
-			exit 1; \
-		fi; \
+	$(CONTAINER_TOOL) run --rm \
+		-v "$(LOCALBIN)/.cache/trivy:/root/.cache/trivy" \
+		-v "$$tmpdir/charts:/charts:ro" \
+		$(TRIVY_IMAGE) config /charts --severity HIGH,CRITICAL --exit-code 1; \
+	$(CONTAINER_TOOL) run --rm \
+		-v "$(LOCALBIN)/.cache/trivy:/root/.cache/trivy" \
+		-v "$$tmpdir/charts:/charts:ro" \
+		$(TRIVY_IMAGE) config /charts/kubocd-ctrl --helm-set controller.featureGates.connections=true --helm-set controller.metrics.enabled=true --severity HIGH,CRITICAL --exit-code 1; \
+	$(CONTAINER_TOOL) run --rm \
+		-v "$(LOCALBIN)/.cache/trivy:/root/.cache/trivy" \
+		-v "$$tmpdir/charts:/charts:ro" \
+		$(TRIVY_IMAGE) config /charts/kubocd-wh --helm-set webhook.metrics.enabled=true --severity HIGH,CRITICAL --exit-code 1; \
+	echo "verify-trivy passed: 0 High/Critical vulnerabilities on linux/amd64 and linux/arm64 server images and 0 High/Critical Helm misconfigurations."
+
+.PHONY: verify-kubescape
+# CIS threshold 79% accounts for C-0034 (automountServiceAccountToken required when secured metrics are enabled).
+verify-kubescape: ## Scan rendered Helm charts against Kubescape NSA/CISA (offline deterministic) and CIS v1.12.0 frameworks
+	@set -eu; \
+	mkdir -p "$(CURDIR)/tmp"; \
+	tmpdir="$$(mktemp -d "$(CURDIR)/tmp/kubescape.XXXXXX")"; \
+	trap 'rm -rf "$$tmpdir"' EXIT; \
+	mkdir -p "$$tmpdir/charts" "$$tmpdir/default" "$$tmpdir/metrics"; \
+	cp -R helm/kubocd-ctrl helm/kubocd-wh "$$tmpdir/charts/"; \
+	for chart in kubocd-ctrl kubocd-wh; do \
+		printf "apiVersion: v2\nname: %s\nversion: 0.6.0\nkubeVersion: \">= 1.30.0-0\"\nsources:\n  - https://github.com/kubocd/kubocd\nappVersion: %s\nannotations:\n  kubotal_image_repository: quay.io/kubocd/exec/kubocd\n" \
+			"$$chart" "$(APP_VERSION)" > "$$tmpdir/charts/$$chart/Chart.yaml"; \
 	done; \
-	if rep_err="$$(helm template test "$$tmpdir/kubocd-ctrl" --set controller.featureGates.replications=true 2>&1)"; then \
-		echo "ERROR: controller.featureGates.replications=true must fail chart rendering" >&2; \
-		exit 1; \
-	elif ! printf '%s\n' "$$rep_err" | grep -q 'controller.featureGates.replications was removed'; then \
-		echo "ERROR: controller.featureGates.replications=true failed with unexpected error: $$rep_err" >&2; \
-		exit 1; \
-	fi; \
-	ctx_rendered="$$(helm template test "$$tmpdir/kubocd-ctrl" --set 'contexts[0].name=shared' --set 'contexts[0].namespace=contexts' --set 'contexts[0].allowedNamespaces[0]=team-a' --set 'contexts[0].context.env=dev')"; \
-	if ! printf '%s\n' "$$ctx_rendered" | grep -Eq '^[[:space:]]*allowedNamespaces:[[:space:]]*$$'; then \
-		echo "ERROR: kubocd-ctrl contexts.yaml must render allowedNamespaces" >&2; \
-		exit 1; \
-	fi; \
-	wh_rendered="$$(helm template test "$$tmpdir/kubocd-wh" --set webhook.certificateName=custom-cert --set webhook.secretName=custom-secret)"; \
-	if ! printf '%s\n' "$$wh_rendered" | grep -q 'cert-manager.io/inject-ca-from: default/custom-cert'; then \
-		echo "ERROR: kubocd-wh inject-ca-from annotation must reference certificateName" >&2; \
-		exit 1; \
-	fi; \
-	printf 'webhook:\n  metrics:\n    enabled: null\n' > "$$tmpdir/null-wh-metrics.yaml"; \
-	for wh_extra in "" "--set webhook.metrics.enabled=true --set webhook.metrics.secured=false" "-f $$tmpdir/null-wh-metrics.yaml"; do \
-		wh_doc="$$(helm template test "$$tmpdir/kubocd-wh" $$wh_extra)"; \
-		false_cnt="$$(printf '%s\n' "$$wh_doc" | grep -Ec '^[[:space:]]*automountServiceAccountToken:[[:space:]]*false[[:space:]]*$$')"; \
-		if [ "$$false_cnt" -ne 2 ] || printf '%s\n' "$$wh_doc" | grep -Eq 'automountServiceAccountToken:[[:space:]]*true|<no value>'; then \
-			echo "ERROR: kubocd-wh must set automountServiceAccountToken: false on ServiceAccount and Deployment (args: $$wh_extra)" >&2; \
-			exit 1; \
-		fi; \
+	helm template kubocd-ctrl "$$tmpdir/charts/kubocd-ctrl" --namespace kubocd > "$$tmpdir/default/kubocd-ctrl.yaml"; \
+	helm template kubocd-wh "$$tmpdir/charts/kubocd-wh" --namespace kubocd > "$$tmpdir/default/kubocd-wh.yaml"; \
+	helm template kubocd-ctrl "$$tmpdir/charts/kubocd-ctrl" --namespace kubocd --set controller.featureGates.connections=true --set controller.metrics.enabled=true > "$$tmpdir/metrics/kubocd-ctrl.yaml"; \
+	helm template kubocd-wh "$$tmpdir/charts/kubocd-wh" --namespace kubocd --set webhook.metrics.enabled=true > "$$tmpdir/metrics/kubocd-wh.yaml"; \
+	for variant in default metrics; do \
+		echo "=== Kubescape NSA/CISA offline scan ($$variant) ==="; \
+		$(CONTAINER_TOOL) run --rm --network=none -v "$$tmpdir/$$variant:/manifests:ro" $(KUBESCAPE_IMAGE) scan framework nsa /manifests --compliance-threshold 90; \
+		echo "=== Kubescape CIS v1.12.0 scan ($$variant) ==="; \
+		$(CONTAINER_TOOL) run --rm -v "$$tmpdir/$$variant:/manifests:ro" $(KUBESCAPE_IMAGE) scan framework cis-v1.12.0 /manifests --compliance-threshold 79; \
 	done; \
-	wh_sec="$$(helm template test "$$tmpdir/kubocd-wh" --set webhook.metrics.enabled=true --set webhook.metrics.secured=true)"; \
-	true_cnt="$$(printf '%s\n' "$$wh_sec" | grep -Ec '^[[:space:]]*automountServiceAccountToken:[[:space:]]*true[[:space:]]*$$')"; \
-	if [ "$$true_cnt" -ne 2 ] || printf '%s\n' "$$wh_sec" | grep -Eq 'automountServiceAccountToken:[[:space:]]*false'; then \
-		echo "ERROR: kubocd-wh must set automountServiceAccountToken: true on ServiceAccount and Deployment when secured metrics are enabled" >&2; \
-		exit 1; \
+	echo "verify-kubescape passed: NSA/CISA (>= 90%) and CIS v1.12.0 (>= 79%) manifest compliance verified."
+
+.PHONY: verify-scorecard
+verify-scorecard: ## Run local static OpenSSF Scorecard assessment on git-tracked working tree files
+	@set -eu; \
+	mkdir -p "$(CURDIR)/tmp"; \
+	tmpdir="$$(mktemp -d "$(CURDIR)/tmp/scorecard.XXXXXX")"; \
+	trap 'rm -rf "$$tmpdir"' EXIT; \
+	mkdir -p "$$tmpdir/repo"; \
+	git ls-files -co --exclude-standard -z | while IFS= read -r -d '' f; do [ -e "$$f" ] && printf '%s\0' "$$f"; done | tar --null -T - -cf - | tar -xf - -C "$$tmpdir/repo"; \
+	$(CONTAINER_TOOL) run --rm -v "$$tmpdir/repo:/workspace:ro" $(SCORECARD_IMAGE) --local /workspace --show-details
+
+.PHONY: verify-supplychain
+verify-supplychain: build-kubocd ## End-to-end offline supply-chain test (SPDX SBOM, Cosign sign/attest/verify + negative checks against ephemeral registry)
+	@set -euo pipefail; \
+	mkdir -p "$(CURDIR)/tmp"; \
+	tmpdir="$$(mktemp -d "$(CURDIR)/tmp/supplychain.XXXXXX")"; \
+	reg_name="kubocd-sc-reg-$$$$"; \
+	port="$$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')"; \
+	trap '$(CONTAINER_TOOL) rm -f "$$reg_name" >/dev/null 2>&1 || true; $(CONTAINER_TOOL) rmi -f "127.0.0.1:$$port/exec/kubocd:v0.6.0-sc" >/dev/null 2>&1 || true; rm -rf "$$tmpdir"' EXIT; \
+	$(CONTAINER_TOOL) run -d --rm -p "127.0.0.1:$$port:$$port" -e "REGISTRY_HTTP_ADDR=:$$port" --name "$$reg_name" $(REGISTRY_IMAGE) >/dev/null; \
+	for _ in $$(seq 1 30); do \
+		if curl -fsS "http://127.0.0.1:$$port/v2/" >/dev/null 2>&1; then break; fi; \
+		sleep 0.5; \
+	done; \
+	curl -fsS "http://127.0.0.1:$$port/v2/" >/dev/null; \
+	img_ref="127.0.0.1:$$port/exec/kubocd"; \
+	$(BUILDX) build --load --build-arg VERSION=v0.6.0-sc --build-arg BUILD_TS="$(BUILD_TS)" -t "$$img_ref:v0.6.0-sc" -f Dockerfile .; \
+	$(CONTAINER_TOOL) push "$$img_ref:v0.6.0-sc" >/dev/null; \
+	img_digest="$$($(CONTAINER_TOOL) inspect --format='{{index .RepoDigests 0}}' "$$img_ref:v0.6.0-sc" | awk -F@ '{print $$2}')"; \
+	$(CONTAINER_TOOL) save -o "$$tmpdir/image.tar" "$$img_ref:v0.6.0-sc"; \
+	$(CONTAINER_TOOL) run --rm --network=none --tmpfs /tmp:rw,mode=1777 --user "$$(id -u):$$(id -g)" -e HOME=/tmp -e SYFT_CHECK_FOR_APP_UPDATE=false -v "$$tmpdir:/work" -w /work $(SYFT_IMAGE) "docker-archive:/work/image.tar" --output "spdx-json=/work/kubocd-image.sbom.spdx.json"; \
+	cp bin/kubocd "$$tmpdir/kubocd"; \
+	$(CONTAINER_TOOL) run --rm --network=none --tmpfs /tmp:rw,mode=1777 --user "$$(id -u):$$(id -g)" -e HOME=/tmp -e SYFT_CHECK_FOR_APP_UPDATE=false -v "$$tmpdir:/work" -w /work $(SYFT_IMAGE) "/work/kubocd" --output "spdx-json=/work/kubocd_cli.sbom.spdx.json"; \
+	(cd "$$tmpdir" && if command -v sha256sum >/dev/null 2>&1; then sha256sum kubocd kubocd_cli.sbom.spdx.json; else shasum -a 256 kubocd kubocd_cli.sbom.spdx.json; fi > checksums.txt); \
+	cp -R helm/kubocd-ctrl helm/kubocd-wh "$$tmpdir/"; \
+	for chart in kubocd-ctrl kubocd-wh; do \
+		printf "apiVersion: v2\nname: %s\nversion: 0.6.0\nkubeVersion: \">= 1.30.0-0\"\nsources:\n  - https://github.com/kubocd/kubocd\nappVersion: v0.6.0\nannotations:\n  kubotal_image_repository: %s\n" \
+			"$$chart" "$$img_ref" > "$$tmpdir/$$chart/Chart.yaml"; \
+		helm package -d "$$tmpdir" "$$tmpdir/$$chart" >/dev/null; \
+		helm push --plain-http "$$tmpdir/$$chart-0.6.0.tgz" "oci://127.0.0.1:$$port/charts" 2>&1 | tee "$$tmpdir/$$chart-push.log" >/dev/null; \
+		awk '/^Digest:[[:space:]]*sha256:/ {print $$2}' "$$tmpdir/$$chart-push.log" > "$$tmpdir/$$chart.digest"; \
+	done; \
+	ctrl_chart_digest="$$(cat "$$tmpdir/kubocd-ctrl.digest")"; \
+	wh_chart_digest="$$(cat "$$tmpdir/kubocd-wh.digest")"; \
+	mkdir -p "$$tmpdir/keys1" "$$tmpdir/keys2" "$$tmpdir/bin"; \
+	chmod 0777 "$$tmpdir" "$$tmpdir/keys1" "$$tmpdir/keys2"; \
+	$(CONTAINER_TOOL) run --rm --network=none --user "$$(id -u):$$(id -g)" -e COSIGN_PASSWORD="" -v "$$tmpdir/keys1:/keys" -w /keys $(COSIGN_IMAGE) generate-key-pair; \
+	$(CONTAINER_TOOL) run --rm --network=none --user "$$(id -u):$$(id -g)" -e COSIGN_PASSWORD="" -v "$$tmpdir/keys2:/keys" -w /keys $(COSIGN_IMAGE) generate-key-pair; \
+	printf '#!/usr/bin/env bash\nexec %s run --rm --network=container:%s --user "$$(id -u):$$(id -g)" -e HOME=/tmp -e COSIGN_PASSWORD -e COSIGN_PRIVATE_KEY -v "%s:%s" -w "%s" %s "$$@"\n' \
+		"$(CONTAINER_TOOL)" "$$reg_name" "$$tmpdir" "$$tmpdir" "$$tmpdir" "$(COSIGN_IMAGE)" > "$$tmpdir/bin/cosign"; \
+	chmod +x "$$tmpdir/bin/cosign"; \
+	PATH="$$tmpdir/bin:$$PATH" \
+	MODE=private \
+	COSIGN_PRIVATE_KEY="$$(cat "$$tmpdir/keys1/cosign.key")" \
+	COSIGN_PASSWORD="" \
+	COSIGN_OCI_FLAGS="--allow-insecure-registry" \
+	IMG_REPO="$$img_ref" \
+	IMG_DIGEST="$$img_digest" \
+	CTRL_CHART_REPO="127.0.0.1:$$port/charts/kubocd-ctrl" \
+	CTRL_CHART_DIGEST="$$ctrl_chart_digest" \
+	WH_CHART_REPO="127.0.0.1:$$port/charts/kubocd-wh" \
+	WH_CHART_DIGEST="$$wh_chart_digest" \
+	ARCH_SBOMS="$$img_digest=$$tmpdir/kubocd-image.sbom.spdx.json" \
+	CHECKSUMS_FILE="$$tmpdir/checksums.txt" \
+	CHECKSUMS_BUNDLE="$$tmpdir/checksums.txt.sigstore.json" \
+	PUBLIC_KEY_OUT="$$tmpdir/cosign.pub" \
+		bash hack/sign-artifacts.sh; \
+	if PATH="$$tmpdir/bin:$$PATH" MODE=private COSIGN_PRIVATE_KEY="$$(cat "$$tmpdir/keys1/cosign.key")" COSIGN_PASSWORD="" \
+		COSIGN_PUBLIC_KEY="$$tmpdir/keys2/cosign.pub" COSIGN_OCI_FLAGS="--allow-insecure-registry" \
+		IMG_REPO="$$img_ref" IMG_DIGEST="$$img_digest" \
+		CTRL_CHART_REPO="127.0.0.1:$$port/charts/kubocd-ctrl" CTRL_CHART_DIGEST="$$ctrl_chart_digest" \
+		WH_CHART_REPO="127.0.0.1:$$port/charts/kubocd-wh" WH_CHART_DIGEST="$$wh_chart_digest" \
+		ARCH_SBOMS="$$img_digest=$$tmpdir/kubocd-image.sbom.spdx.json" \
+		CHECKSUMS_FILE="$$tmpdir/checksums.txt" CHECKSUMS_BUNDLE="$$tmpdir/checksums.txt.sigstore.json" \
+		PUBLIC_KEY_OUT="$$tmpdir/cosign-mismatch.pub" bash hack/sign-artifacts.sh >/dev/null 2>&1; then \
+		echo "ERROR: sign-artifacts.sh unexpectedly accepted mismatched COSIGN_PUBLIC_KEY" >&2; exit 1; \
 	fi; \
-	echo "verify-charts passed: helm lint, helm template, RBAC, strategy, and SA token checks succeeded."
+	if "$$tmpdir/bin/cosign" verify-attestation --insecure-ignore-tlog=true --allow-insecure-registry --type spdxjson --key "$$tmpdir/keys2/cosign.pub" "$$img_ref@$$img_digest" >/dev/null 2>&1; then \
+		echo "ERROR: cosign verify-attestation unexpectedly accepted wrong public key" >&2; exit 1; \
+	fi; \
+	printf 'tampered\n' >> "$$tmpdir/checksums.txt"; \
+	if "$$tmpdir/bin/cosign" verify-blob --insecure-ignore-tlog=true --new-bundle-format=false --key "$$tmpdir/cosign.pub" --bundle "$$tmpdir/checksums.txt.sigstore.json" "$$tmpdir/checksums.txt" >/dev/null 2>&1; then \
+		echo "ERROR: cosign verify-blob unexpectedly accepted tampered checksums.txt" >&2; exit 1; \
+	fi; \
+	echo "verify-supplychain passed: SPDX SBOMs, Cosign OCI signatures, SPDX attestations, checksum bundle, and negative tamper/key checks succeeded offline."
+
 
 ##@ Dependencies
 
@@ -478,21 +525,19 @@ GOLANGCI_LINT ?= go tool golangci-lint
 
 ## Tool Versions
 # Note: Controller-gen and Golangci-lint versions are pinned via the `tool`
-# directive in go.mod and invoked through `go tool ...` — no separate version
-# variables are needed here. Kustomize is the one of the PATH.
+# directive in go.mod and invoked through `go tool ...`. Kustomize is the one of the PATH.
 #
 # setup-envtest is installed in $(LOCALBIN) on demand, at the pinned release tag
 # below (ENVTEST_VERSION, kept in sync with .devcontainer/Dockerfile), and
 # pre-cached in the Devcontainer.
 #
-# govulncheck is the other exception: it runs through `go run` at the version
-# below, outside of go.mod, so that its dependencies stay out of the module
-# graph of KuboCD.
+# govulncheck runs through `go run` at the pinned version below, outside of
+# go.mod, so that its dependencies stay out of the module graph of KuboCD.
 GOVULNCHECK_VERSION ?= v1.9.0
 #
 # ENVTEST_VERSION pins the exact setup-envtest release tag (no floating branch).
 ENVTEST_VERSION ?= v0.25.2
-#ENVTEST_K8S_VERSION is the version of Kubernetes to use for setting up ENVTEST binaries (i.e. 1.31)
+# ENVTEST_K8S_VERSION is the version of Kubernetes to use for setting up ENVTEST binaries.
 ENVTEST_K8S_VERSION ?= $(shell go list -m -f "{{ .Version }}" k8s.io/api | awk -F'[v.]' '{printf "1.%d", $$3}')
 
 
@@ -508,9 +553,6 @@ setup-envtest: envtest ## Download the binaries required for ENVTEST in the loca
 envtest: $(ENVTEST) ## Download setup-envtest locally if necessary.
 $(ENVTEST): $(LOCALBIN)
 	$(call go-install-tool,$(ENVTEST),sigs.k8s.io/controller-runtime/tools/setup-envtest,$(ENVTEST_VERSION))
-
-# Note: Golangci-lint is managed natively via the tool directive of go.mod.
-# No local bin install rules needed.
 
 # go-install-tool will 'go install' any package with custom target and name of binary, if it doesn't exist
 # $1 - target path with name of binary

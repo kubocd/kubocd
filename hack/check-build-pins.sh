@@ -13,10 +13,10 @@ image='[A-Za-z0-9./_:-]+:[A-Za-z0-9_][A-Za-z0-9_.-]*@sha256:[[:xdigit:]]{64}'
 base="^[[:space:]]*[Ff][Rr][Oo][Mm][[:space:]]+(--platform=[^[:space:]]+[[:space:]]+)?$image([[:space:]]+[Aa][Ss][[:space:]]+[A-Za-z0-9_.-]+)?[[:space:]]*$"
 wf_image_key='^[[:space:]]*image:[[:space:]]*'
 wf_image="^[[:space:]]*image:[[:space:]]+$image([[:space:]]+#.*)?$"
-wf_version_key='^[[:space:]]*version:[[:space:]]*'
-wf_version='^[[:space:]]*version:[[:space:]]+v[0-9]+\.[0-9]+\.[0-9]+([[:space:]]+#.*)?$'
-mk_image_key='^BUILDKIT_IMAGE[[:space:]]*\?='
-mk_image="^BUILDKIT_IMAGE[[:space:]]*\?=[[:space:]]*$image[[:space:]]*$"
+wf_version_key='^[[:space:]]*(version|cosign-release):[[:space:]]*'
+wf_version="^[[:space:]]*(version|cosign-release):[[:space:]]+[\"']?v[0-9]+\\.[0-9]+\\.[0-9]+[\"']?([[:space:]]+#.*)?$"
+mk_image_key='^[A-Z0-9_]+_IMAGE[[:space:]]*[:?]?='
+mk_image="^[A-Z0-9_]+_IMAGE[[:space:]]*\?=[[:space:]]*$image[[:space:]]*$"
 mk_tool_key='^(GOVULNCHECK_VERSION|ENVTEST_VERSION)[[:space:]]*\?='
 mk_tool='^(GOVULNCHECK_VERSION|ENVTEST_VERSION)[[:space:]]*\?=[[:space:]]*v[0-9]+\.[0-9]+\.[0-9]+[[:space:]]*$'
 failed=0 actions=0 images=0 tools=0
@@ -35,7 +35,7 @@ for file in .github/workflows/*.yml .github/workflows/*.yaml Dockerfile Makefile
         elif [[ $file == Makefile ]]; then
             if [[ $line =~ $mk_image_key ]]; then
                 images=$((images + 1))
-                pattern=$mk_image message='BUILDKIT_IMAGE requires image:tag@sha256:<64 hex>'
+                pattern=$mk_image message='Makefile *_IMAGE requires ?= image:tag@sha256:<64 hex>'
             elif [[ $line =~ $mk_tool_key ]]; then
                 tools=$((tools + 1))
                 pattern=$mk_tool message='Makefile tool pin requires exact vX.Y.Z tag'
@@ -63,7 +63,7 @@ for file in .github/workflows/*.yml .github/workflows/*.yaml Dockerfile Makefile
     done < "$file"
 done
 [[ $actions -gt 0 ]] || fail .github/workflows 1 'empty action inventory'
-[[ $images -ge 4 ]] || fail Dockerfile 1 "expected at least 4 pinned images (Dockerfile + BuildKit + QEMU binfmt), got $images"
-[[ $tools -ge 3 ]] || fail Makefile 1 "expected at least 3 pinned tool versions (goreleaser + govulncheck + setup-envtest), got $tools"
+[[ $images -ge 10 ]] || fail Dockerfile 1 "expected at least 10 pinned images (Dockerfile + Makefile *_IMAGE + QEMU binfmt), got $images"
+[[ $tools -ge 4 ]] || fail Makefile 1 "expected at least 4 pinned tool versions (goreleaser + cosign + govulncheck + setup-envtest), got $tools"
 [[ $failed -eq 0 ]] || exit 1
 printf 'Build pins checked: %d actions, %d images, %d tool versions\n' "$actions" "$images" "$tools"

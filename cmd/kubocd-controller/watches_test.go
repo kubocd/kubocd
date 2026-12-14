@@ -15,7 +15,7 @@ limitations under the License.
 */
 
 //nolint:goconst // test inputs read better inline
-package cmd
+package main
 
 import (
 	"context"
@@ -45,7 +45,7 @@ import (
 
 // watchCanary is the name of the object of an event, which the selector of a
 // map function holds, and the error of the cache can quote.
-const watchCanary = renderCanary + "-name"
+const watchCanary = "s3cr3t-SEC1-canary-name"
 
 // mapFunction is a map function of a watch of the controller, the object
 // whose event it maps, the message it logs and the selector it lists with.

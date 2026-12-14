@@ -64,6 +64,25 @@ see:
 
 - [Multi-Tenant Trust Model](docs/security/trust-model.md)
 - [RBAC Matrix and Zero-Secrets Verification](docs/security/rbac-matrix.md)
+- [ANSSI Container and Kubernetes Hardening Traceability Matrix](docs/security/anssi-compliance.md)
+
+## Verifying Release Artifacts
+
+Every `v0.6.x` release publishes Cosign signatures for OCI server images, Helm charts, and `checksums.txt`, plus SPDX
+(`spdx-json`) SBOMs. Verify artifacts before deployment (using `cosign.pub` attached to private releases, or Sigstore
+OIDC identity constraints on public releases):
+
+```bash
+# Private key-signed release (using cosign.pub and checksums.txt.sigstore.json from the GitHub Release):
+cosign verify --insecure-ignore-tlog=true --key cosign.pub <registry>/exec/kubocd@<sha256-digest>
+cosign verify-blob --insecure-ignore-tlog=true --new-bundle-format=false --key cosign.pub --bundle checksums.txt.sigstore.json checksums.txt
+# Public keyless release (Sigstore OIDC + Rekor, matching main workflow_run or tag-dispatched reruns):
+cosign verify --certificate-oidc-issuer=https://token.actions.githubusercontent.com --certificate-identity-regexp='^https://github\.com/kubocd/kubocd/\.github/workflows/build-artifacts\.yml@refs/(heads/main|tags/v[0-9]+\.[0-9]+\.[0-9]+)$' <registry>/exec/kubocd@<sha256-digest>
+cosign verify-blob --certificate-oidc-issuer=https://token.actions.githubusercontent.com --certificate-identity-regexp='^https://github\.com/kubocd/kubocd/\.github/workflows/build-artifacts\.yml@refs/(heads/main|tags/v[0-9]+\.[0-9]+\.[0-9]+)$' --bundle checksums.txt.sigstore.json checksums.txt
+```
+
+After verifying `checksums.txt`, validate downloaded CLI binaries and CLI SPDX SBOMs with
+`sha256sum -c --ignore-missing checksums.txt` (or `shasum -a 256 -c checksums.txt` on macOS).
 
 ## Legacy Remediation (`<= v0.4.3`)
 

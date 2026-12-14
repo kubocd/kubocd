@@ -16,13 +16,15 @@
 # Allow overriding base name of all resources
 baseNameOverride:
 
-# Image is same for controller and webhook
+# Image is same for controller and webhook (contains /kubocd-controller and /kubocd-webhook)
 image:
   pullSecrets: []
   # -- Override the image repository. Default is .Chart.Annotations.kubotal_image_repository (See Chart.yaml)
   repository:
   # -- Overrides the image tag whose default is the chart appVersion.
   tag:
+  # -- Optional sha256:<64 lowercase hex> image digest appended as <repository>:<tag>@<digest>.
+  digest: ""
   pullPolicy: IfNotPresent
 
 
@@ -93,9 +95,11 @@ config:
               retryInterval: 1m0s
 
 
-# for example, to store contexts
+# for example, to store contexts (optional labels map supports Pod Security Admission labels)
 extraNamespaces: []
 # - name: contexts
+#   labels:
+#     pod-security.kubernetes.io/enforce: restricted
 
 networkPolicies:
   enabled: true

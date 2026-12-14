@@ -30,6 +30,7 @@ permissions on the controller and webhook.
 - [Security Policy and Vulnerability Reporting](SECURITY.md)
 - [Multi-Tenant Trust Model and Flux Lockdown Guide](docs/security/trust-model.md)
 - [RBAC Matrix and Zero-Secrets Verification](docs/security/rbac-matrix.md)
+- [ANSSI Kubernetes Security Recommendations Traceability Matrix](docs/security/anssi-compliance.md)
 
 ## Development
 

@@ -1,4 +1,6 @@
 
+{{- $img := .Values.image | default dict }}
+{{- $metrics := .Values.webhook.metrics | default dict }}
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -26,7 +28,7 @@ spec:
         {{- include "kubocd.webhook.labels" . | nindent 8 }}
         {{- include "kubocd.webhook.selectorLabels" . | nindent 8 }}
     spec:
-      {{- with .Values.image.pullSecrets }}
+      {{- with $img.pullSecrets }}
       imagePullSecrets:
         {{ toYaml . | nindent 8 }}
       {{- end }}
@@ -49,19 +51,18 @@ spec:
       {{- end }}
       containers:
         - name: controller
-          image: "{{ .Values.image.repository | default .Chart.Annotations.kubotal_image_repository  }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
-          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          image: {{ include "kubocd.webhook.image" . | quote }}
+          imagePullPolicy: {{ $img.pullPolicy | default "IfNotPresent" }}
           command:
-            - /kubocd
+            - /kubocd-webhook
           args:
-            - webhook
             - --healthProbeBindAddress=:8081
             - --webhookCertPath=/tmp/k8s-webhook-server/serving-certs
             - --logMode={{ .Values.webhook.logger.mode}}
             - --logLevel={{ .Values.webhook.logger.level}}
-            {{- if .Values.webhook.metrics.enabled }}
+            {{- if $metrics.enabled }}
             - --metricsBindAddress=:8443
-              {{- if .Values.webhook.metrics.secured }}
+              {{- if $metrics.secured }}
             - --metricsSecure=true
             - --metricsCertPath=/tmp/k8s-metrics-server/metrics-certs
               {{- else }}
@@ -113,7 +114,7 @@ spec:
             - mountPath: /tmp/k8s-webhook-server/serving-certs
               name: webhook-certs
               readOnly: true
-            {{- if .Values.webhook.metrics.enabled }}
+            {{- if $metrics.enabled }}
             - mountPath: /tmp/k8s-metrics-server/metrics-certs
               name: metrics-certs
               readOnly: true
@@ -124,13 +125,13 @@ spec:
               mountPath: {{ .mountPath }}
           {{- end }}
           {{- end }}
-      automountServiceAccountToken: {{ if and .Values.webhook.metrics.enabled .Values.webhook.metrics.secured }}true{{ else }}false{{ end }}
+      automountServiceAccountToken: {{ if and $metrics.enabled $metrics.secured }}true{{ else }}false{{ end }}
       securityContext:
         {{- toYaml .Values.webhook.podSecurityContext | nindent 8 }}
       serviceAccountName: {{ include "kubocd.webhook.serviceAccountName" . }}
       terminationGracePeriodSeconds: 10
       volumes:
-        {{- if .Values.webhook.metrics.enabled }}
+        {{- if $metrics.enabled }}
         - name: metrics-certs
           secret:
             items:

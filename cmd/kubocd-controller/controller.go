@@ -14,7 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-package cmd
+package main
 
 import (
 	"context"
@@ -160,22 +160,49 @@ func init() {
 		"Restrict Release OCI package repositories to Config.spec.allowedPackageSources (fail-closed when empty).")
 
 	controllerCmd.PersistentFlags().StringVar(&controllerParams.logConfig.Level, "logLevel", "INFO", "Log level")
-	controllerCmd.PersistentFlags().StringVar(&controllerParams.logConfig.Mode, "logMode", "dev", "Log mode: 'dev' or 'json'")
+	controllerCmd.PersistentFlags().StringVar(
+		&controllerParams.logConfig.Mode, "logMode", "dev", "Log mode: 'dev' or 'json'")
 
-	controllerCmd.PersistentFlags().StringVar(&controllerParams.probeAddr, "healthProbeBindAddress", ":8081", "The address the probe endpoint binds to.")
-	controllerCmd.PersistentFlags().BoolVar(&controllerParams.enableLeaderElection, "leaderElect", false, "Enable leader election for controller manager. Enabling this will ensure there is only one active controller manager.")
-	controllerCmd.PersistentFlags().BoolVar(&controllerParams.enableHTTP2, "enableHttp2", false, "If set, HTTP/2 will be enabled for the metrics and webhook servers")
+	controllerCmd.PersistentFlags().StringVar(
+		&controllerParams.probeAddr, "healthProbeBindAddress", ":8081",
+		"The address the probe endpoint binds to.")
+	controllerCmd.PersistentFlags().BoolVar(
+		&controllerParams.enableLeaderElection, "leaderElect", false,
+		"Enable leader election for controller manager. "+
+			"Enabling this will ensure there is only one active controller manager.")
+	controllerCmd.PersistentFlags().BoolVar(
+		&controllerParams.enableHTTP2, "enableHttp2", false,
+		"If set, HTTP/2 will be enabled for the metrics and webhook servers")
 
-	controllerCmd.PersistentFlags().StringVar(&controllerParams.metricsAddr, "metricsBindAddress", "0", "The address the metrics endpoint binds to. Use :8443 for HTTPS or :8080 for HTTP, or leave as 0 to disable the metrics service.")
-	controllerCmd.PersistentFlags().BoolVar(&controllerParams.secureMetrics, "metricsSecure", true, "If set, the metrics endpoint is served securely via HTTPS. Use --metrics-secure=false to use HTTP instead.")
-	controllerCmd.PersistentFlags().StringVar(&controllerParams.metricsCertPath, "metricsCertPath", "", "The directory that contains the metrics server certificate.")
-	controllerCmd.PersistentFlags().StringVar(&controllerParams.metricsCertName, "metricsCertName", "tls.crt", "The name of the metrics server certificate file.")
-	controllerCmd.PersistentFlags().StringVar(&controllerParams.metricsCertKey, "metricsCertKey", "tls.key", "The name of the metrics server key file.")
+	controllerCmd.PersistentFlags().StringVar(
+		&controllerParams.metricsAddr, "metricsBindAddress", "0",
+		"The address the metrics endpoint binds to. Use :8443 for HTTPS or :8080 for HTTP, "+
+			"or leave as 0 to disable the metrics service.")
+	controllerCmd.PersistentFlags().BoolVar(
+		&controllerParams.secureMetrics, "metricsSecure", true,
+		"If set, the metrics endpoint is served securely via HTTPS. "+
+			"Use --metrics-secure=false to use HTTP instead.")
+	controllerCmd.PersistentFlags().StringVar(
+		&controllerParams.metricsCertPath, "metricsCertPath", "",
+		"The directory that contains the metrics server certificate.")
+	controllerCmd.PersistentFlags().StringVar(
+		&controllerParams.metricsCertName, "metricsCertName", "tls.crt",
+		"The name of the metrics server certificate file.")
+	controllerCmd.PersistentFlags().StringVar(
+		&controllerParams.metricsCertKey, "metricsCertKey", "tls.key",
+		"The name of the metrics server key file.")
 
-	controllerCmd.PersistentFlags().StringVar(&controllerParams.rootDataFolder, "rootDataFolder", "/works", "Root data folder")
-	controllerCmd.PersistentFlags().StringVar(&controllerParams.sourceControllerOverride, "sourceControllerOverride", "", "Override source controller fetch entry point. In the form <X.X.X.X:PORT")
-	controllerCmd.PersistentFlags().StringVar(&controllerParams.helmRepoAdvAddr, "helmRepoAdvAddr", "", "The advertised network address of our helm repository file server.")
-	controllerCmd.PersistentFlags().StringVar(&controllerParams.helmRepoBindAddr, "helmRepoBindAddr", ":9090", "The address the static helm repository server binds to.")
+	controllerCmd.PersistentFlags().StringVar(
+		&controllerParams.rootDataFolder, "rootDataFolder", "/works", "Root data folder")
+	controllerCmd.PersistentFlags().StringVar(
+		&controllerParams.sourceControllerOverride, "sourceControllerOverride", "",
+		"Override source controller fetch entry point. In the form <X.X.X.X:PORT")
+	controllerCmd.PersistentFlags().StringVar(
+		&controllerParams.helmRepoAdvAddr, "helmRepoAdvAddr", "",
+		"The advertised network address of our helm repository file server.")
+	controllerCmd.PersistentFlags().StringVar(
+		&controllerParams.helmRepoBindAddr, "helmRepoBindAddr", ":9090",
+		"The address the static helm repository server binds to.")
 	controllerCmd.PersistentFlags().DurationVar(&controllerParams.helmRepoReadHeaderTimeout,
 		"helmRepoReadHeaderTimeout", 5*time.Second,
 		"Maximum time to read the headers of a chart request. 0 disables the limit.")
@@ -212,17 +239,18 @@ func init() {
 		"Maximum cumulative bytes of published chart archives and package metadata under the internal chart server.")
 
 	controllerCmd.PersistentFlags().StringSliceVar(&controllerParams.featureGates, "featureGates", nil,
-		fmt.Sprintf("Comma separated list of EXPERIMENTAL features to activate, as '<name>=true|false'. Valid names: %s", strings.Join(knownFeatureGates, ", ")))
-	controllerCmd.Hidden = true
+		fmt.Sprintf("Comma separated list of EXPERIMENTAL features to activate, "+
+			"as '<name>=true|false'. Valid names: %s", strings.Join(knownFeatureGates, ", ")))
 }
 
 //nolint:lll // RBAC markers must be on one line.
 // +kubebuilder:rbac:groups=coordination.k8s.io,resources=leases,verbs=get;create;update,namespace=kubocd,roleName=leader-election-role
 
 var controllerCmd = &cobra.Command{
-	Use:   "controller",
-	Short: "Run controller",
-	Args:  cobra.NoArgs,
+	Use:     "kubocd-controller",
+	Short:   "KuboCD Kubernetes controller",
+	Version: global.Version,
+	Args:    cobra.NoArgs,
 	PersistentPreRun: func(cmd *cobra.Command, args []string) {
 		var err error
 		controllerRootLog, err = misc.HandleLog(&controllerParams.logConfig)
@@ -255,7 +283,8 @@ var controllerCmd = &cobra.Command{
 		ctrl.SetLogger(controllerRootLog)
 		setupLog := ctrl.Log.WithName("setup")
 
-		controllerRootLog.Info("kubocd controller start", "version", global.Version, "build", global.BuildTs, "logLevel", controllerParams.logConfig.Level)
+		controllerRootLog.Info("kubocd controller start",
+			"version", global.Version, "build", global.BuildTs, "logLevel", controllerParams.logConfig.Level)
 
 		if controllerParams.helmRepoAdvAddr == "" {
 			setupLog.Error(nil, "'helmRepoAdvAddr' is required")
@@ -315,7 +344,9 @@ var controllerCmd = &cobra.Command{
 		// this setup is not recommended for production.
 		if len(controllerParams.metricsCertPath) > 0 {
 			setupLog.Info("Initializing metrics certificate watcher using provided certificates",
-				"metricsCertPath", controllerParams.metricsCertPath, "metricsCertName", controllerParams.metricsCertName, "metricsCertKey", controllerParams.metricsCertKey)
+				"metricsCertPath", controllerParams.metricsCertPath,
+				"metricsCertName", controllerParams.metricsCertName,
+				"metricsCertKey", controllerParams.metricsCertKey)
 
 			var err error
 			metricsCertWatcher, err = certwatcher.New(
@@ -410,7 +441,8 @@ var controllerCmd = &cobra.Command{
 			// ------------------------------------------------------------------------------ Contract controller setup
 
 			contractReconciler := &controller.ContractReconciler{
-				Client:        mgr.GetClient(),
+				Client: mgr.GetClient(),
+				//nolint:staticcheck // ContractReconciler uses record.EventRecorder for core/v1 events.
 				EventRecorder: mgr.GetEventRecorderFor("contract"),
 				Logger:        controllerRootLog.WithName("contractReconciler"),
 			}
@@ -427,7 +459,8 @@ var controllerCmd = &cobra.Command{
 			// ----------------------------------------------------------------------- ClusterContract controller setup
 
 			clusterContractReconciler := &controller.ClusterContractReconciler{
-				Client:        mgr.GetClient(),
+				Client: mgr.GetClient(),
+				//nolint:staticcheck // ClusterContractReconciler uses record.EventRecorder for core/v1 events.
 				EventRecorder: mgr.GetEventRecorderFor("clusterContract"),
 				Logger:        controllerRootLog.WithName("clusterContractReconciler"),
 			}
@@ -444,7 +477,8 @@ var controllerCmd = &cobra.Command{
 			// ---------------------------------------------------------------------------- Connection controller setup
 
 			connectionReconciler := &controller.ConnectionReconciler{
-				Client:        mgr.GetClient(),
+				Client: mgr.GetClient(),
+				//nolint:staticcheck // ConnectionReconciler uses record.EventRecorder for core/v1 events.
 				EventRecorder: mgr.GetEventRecorderFor("connection"),
 				Logger:        controllerRootLog.WithName("connectionReconciler"),
 			}
@@ -495,7 +529,8 @@ var controllerCmd = &cobra.Command{
 		// -------------------------------------------------------------------------------------- Config controller setup
 		configPublished := make(chan event.GenericEvent, 1)
 		configReconciler := &controller.ConfigReconciler{
-			Client:         mgr.GetClient(),
+			Client: mgr.GetClient(),
+			//nolint:staticcheck // ConfigReconciler uses record.EventRecorder for core/v1 events.
 			EventRecorder:  mgr.GetEventRecorderFor("config"),
 			Logger:         controllerRootLog.WithName("ConfigReconciler"),
 			ConfigStore:    theConfigStore,
@@ -512,7 +547,7 @@ var controllerCmd = &cobra.Command{
 			os.Exit(1)
 		}
 
-		// ---------------------------------------------------------------------------------------------------- Release controller setup
+		// ------------------------------------------------------------------------------- Release controller setup
 		if err := indexReleases(mgr.GetFieldIndexer(), connectionsEnabled); err != nil {
 			setupLog.Error(err, "Unable to index the Releases")
 			os.Exit(1)
@@ -532,18 +567,19 @@ var controllerCmd = &cobra.Command{
 
 		// -------------------------------------------------------------------------------------- Context controller setup
 
-		err = mgr.GetFieldIndexer().IndexField(context.Background(), &kubocdv1alpha1.Context{}, parentIndexOnChild, func(rawObj client.Object) []string {
-			child := rawObj.(*kubocdv1alpha1.Context)
-			parents := make([]string, len(child.Spec.Parents))
-			for i, parent := range child.Spec.Parents {
-				ns := parent.Namespace
-				if ns == "" {
-					ns = child.Namespace
+		err = mgr.GetFieldIndexer().IndexField(
+			context.Background(), &kubocdv1alpha1.Context{}, parentIndexOnChild, func(rawObj client.Object) []string {
+				child := rawObj.(*kubocdv1alpha1.Context)
+				parents := make([]string, len(child.Spec.Parents))
+				for i, parent := range child.Spec.Parents {
+					ns := parent.Namespace
+					if ns == "" {
+						ns = child.Namespace
+					}
+					parents[i] = fmt.Sprintf("%s:%s", ns, parent.Name)
 				}
-				parents[i] = fmt.Sprintf("%s:%s", ns, parent.Name)
-			}
-			return parents
-		})
+				return parents
+			})
 		if err != nil {
 			setupLog.Error(err, "Unable to index Context by parent Context")
 			os.Exit(1)
@@ -551,7 +587,7 @@ var controllerCmd = &cobra.Command{
 
 		contextReconciler := &controller.ContextReconciler{
 			Client: mgr.GetClient(),
-			//Scheme:        mgr.GetScheme(),
+			//nolint:staticcheck // ContextReconciler uses record.EventRecorder for core/v1 events.
 			EventRecorder: mgr.GetEventRecorderFor("context"),
 			Logger:        controllerRootLog.WithName("ContextReconciler"),
 		}

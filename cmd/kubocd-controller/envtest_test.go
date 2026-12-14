@@ -14,7 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-package cmd
+package main
 
 import (
 	"context"
@@ -48,13 +48,13 @@ type apiServer struct {
 func startAPIServer(t *testing.T, namespaces []string, crds ...*apiextensionsv1.CustomResourceDefinition) *apiServer {
 	t.Helper()
 	env := &envtest.Environment{
-		CRDDirectoryPaths:     []string{filepath.Join("..", "..", "..", "config", "crd", "bases")},
+		CRDDirectoryPaths:     []string{filepath.Join("..", "..", "config", "crd", "bases")},
 		ErrorIfCRDPathMissing: true,
 		CRDs:                  crds,
 	}
 	if os.Getenv("KUBEBUILDER_ASSETS") == "" {
-		if entries, err := os.ReadDir(filepath.Join("..", "..", "..", "bin", "k8s")); err == nil && len(entries) > 0 {
-			env.BinaryAssetsDirectory = filepath.Join("..", "..", "..", "bin", "k8s", entries[0].Name())
+		if entries, err := os.ReadDir(filepath.Join("..", "..", "bin", "k8s")); err == nil && len(entries) > 0 {
+			env.BinaryAssetsDirectory = filepath.Join("..", "..", "bin", "k8s", entries[0].Name())
 		}
 	}
 	cfg, err := env.Start()

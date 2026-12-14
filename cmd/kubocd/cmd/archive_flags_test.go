@@ -130,7 +130,7 @@ func TestCLIArchiveFlagScopeAndHelp(t *testing.T) {
 			t.Fatalf("%s help omits budget scope", cmd.Name())
 		}
 	}
-	for _, cmd := range []*cobra.Command{rootCmd, controllerCmd, dumpCmd, dumpContextCmd, dumpConfigCmd} {
+	for _, cmd := range []*cobra.Command{rootCmd, dumpCmd, dumpContextCmd, dumpConfigCmd} {
 		if cmd.Flags().Lookup("maxArchiveEntries") != nil || cmd.PersistentFlags().Lookup("maxArchiveEntries") != nil {
 			t.Fatalf("archive flags leaked to %s", cmd.Name())
 		}

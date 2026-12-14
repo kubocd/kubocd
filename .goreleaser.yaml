@@ -17,8 +17,10 @@ version: 2
 builds:
 
   - id: kubocd
-    main: cmd/kubocd/main.go
+    main: ./cmd/kubocd
     binary: kubocd
+    flags:
+      - -trimpath
     env:
       - CGO_ENABLED=0
     goos:
@@ -29,16 +31,17 @@ builds:
       - amd64
       - arm64
     ldflags:
+      - -s -w
       - -X kubocd/internal/global.Version={{ .Env.APP_VERSION }}
       - -X kubocd/internal/global.BuildTs={{ .Env.BUILD_TS }}
 
 release:
+  draft: true
   prerelease: "false"
-  # `mode` applies to the release notes only. A run again on a release that
-  # exists finds its assets in place, and fails to upload them unless
-  # replace_existing_artifacts is set.
+  # Final release assets are staged into a draft without replacing existing
+  # artifacts (F19) and promoted to published only after signing and provenance.
   mode: replace
-  replace_existing_artifacts: true
+  replace_existing_artifacts: false
 
 archives:
   - id: kubocd
@@ -55,9 +58,19 @@ archives:
       {{- else }}{{ .Arch }}{{ end }}
       {{- if .Arm }}v{{ .Arm }}{{ end }}
 
+sboms:
+  - id: spdx
+    artifacts: binary
+    documents:
+      - "kubocd_{{ .Os }}_{{ .Arch }}.sbom.spdx.json"
+    cmd: syft
+    args:
+      - "$artifact"
+      - "--output"
+      - "spdx-json=$document"
+
 checksum:
   name_template: 'checksums.txt'
 
 changelog:
   disable: true
-

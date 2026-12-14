@@ -138,17 +138,37 @@
   single-branch clones capped at `256 MiB` per response and `5` minutes, and the temporary clone is deleted after use.
   `kubocd package` warns when a package exceeds the controller defaults (`20 MiB` archive, `40 MiB` content, `1000`
   entries).
-- Supply-chain and CI hardening: `.github/workflows/build-artifacts.yml` deploys through protected GitHub environment
-  `release` with digest-pinned QEMU binfmt, `.github/dependabot.yml` tracks `gomod`, Go is updated to `1.27.5`
-  (`go.mod`, `.tool-versions`, and multi-arch digest in `Dockerfile`) and `golang.org/x/net` is upgraded so
-  `make vulncheck` exits `0`, `.goreleaser.yaml` removes the publication-time `go mod tidy` hook, `Makefile` enables
-  `cli-release` validation, decouples `chart-ctrl`/`chart-wh` from `crds`, pins `ENVTEST_VERSION` (`v0.25.2`) and
-  `BUILDKIT_IMAGE` by digest, and `.github/workflows/ci.yml` enforces `go mod tidy` cleanliness and
-  `make verify-charts`.
-- Added `make verify-charts` to lint both charts, render templates, and assert RBAC, strategy, replica, and SA token
-  invariants in a temporary directory.
-- Added `SECURITY.md`, `docs/security/trust-model.md` (including mandatory Flux lockdown flags and a native Kubernetes
-  `ValidatingAdmissionPolicy` recipe), and `docs/security/rbac-matrix.md`.
+- BREAKING: Binary entrypoints are split into three dedicated Go binaries: `cmd/kubocd` (CLI only: `package`, `render`,
+  `connections`, `dump`, and `version`, removing hidden `controller` and `webhook` subcommands),
+  `cmd/kubocd-controller` (`/kubocd-controller`, using a deterministic pure-Go `index.yaml` builder with zero
+  `helm.sh/helm/v4`, `oras-go`, `go-git`, `kubectl`/`cli-runtime`, or WASM runtime dependencies), and
+  `cmd/kubocd-webhook` (`/kubocd-webhook`, minimal `v1alpha1`-only scheme). Both server binaries ship together in the
+  single distroless image `<registry>/exec/kubocd` (`gcr.io/distroless/static:nonroot` pinned by `@sha256:` digest,
+  excluding the `kubocd` CLI). `helm/kubocd-ctrl` and `helm/kubocd-wh` invoke `/kubocd-controller` and
+  `/kubocd-webhook` directly, enforce `kubeVersion: ">= 1.30.0-0"` on both charts, support optional `image.digest`
+  (`repo:tag@sha256:<64 hex>`), set `automountServiceAccountToken: false` on `kubocd-ctrl` `ServiceAccount` (`true` on
+  `Deployment`), support optional `.labels` on `extraNamespaces`, and add a default nil-safe `NetworkPolicy` to
+  `helm/kubocd-wh` (`Ingress` TCP `9443` plus `8443` when metrics are enabled, and `egress: []` unless secured metrics
+  are enabled).
+- Supply-chain and CI hardening: `.github/workflows/build-artifacts.yml` scopes write permissions strictly to the
+  protected `release` job, derives a deterministic UTC `BUILD_TS` from the `HEAD` commit timestamp (`-trimpath`),
+  publishes in `docker-buildx` -> `charts` -> `cli-release` order with immutable final-release skip-if-published guards
+  and `replace_existing_artifacts: false` (`F19`), generates SPDX (`spdx-json`) SBOMs for all CLI targets and
+  `linux/amd64` + `linux/arm64` server images, and signs/verifies all OCI digests and `checksums.txt` with Cosign
+  (dedicated `COSIGN_PRIVATE_KEY` with `--tlog-upload=false` while private, and keyless Sigstore OIDC +
+  `actions/attest-build-provenance` + constrained `--certificate-oidc-issuer` / `--certificate-identity` verification
+  when public). `.github/dependabot.yml` tracks `gomod`, Go is updated to `1.27.5` (`go.mod`, `.tool-versions`, and
+  multi-arch digest in `Dockerfile`) and `golang.org/x/net` is upgraded so `make vulncheck` exits `0`,
+  `.goreleaser.yaml` removes the publication-time `go mod tidy` hook, `Makefile` pins all build and security scanner
+  container images by `@sha256:` digest (`hack/check-build-pins.sh`), and CI enforces `go mod tidy` cleanliness,
+  `make verify-charts`, `make verify-trivy` (socket-free multi-arch image and Helm scans, 0 High/Critical), and
+  `make verify-kubescape` (NSA/CISA offline and CIS v1.12.0 Helm scans), alongside `make verify-scorecard`,
+  `make verify-supplychain`, and entitlement-gated `.github/workflows/scorecard.yml` and `.github/workflows/codeql.yml`.
+- Added `make verify-charts` to lint both charts, render templates, and assert RBAC, entrypoint, NetworkPolicy,
+  strategy, replica, and SA token invariants in a temporary directory.
+- Added `SECURITY.md`, `docs/security/trust-model.md` (including mandatory Flux lockdown flags, an operator egress
+  `NetworkPolicy` sample, and a native Kubernetes `ValidatingAdmissionPolicy` recipe), `docs/security/rbac-matrix.md`,
+  and `docs/security/anssi-compliance.md`.
 
 ## Upgrading from v0.5.0
 
@@ -211,9 +231,16 @@ Follow these steps **in order** before upgrading `kubocd-ctrl` to `v0.6.0`:
    helm pull oci://quay.io/kubocd/charts/kubocd-ctrl --version v0.6.0 --untar
    kubectl apply --server-side --force-conflicts -f kubocd-ctrl/crds/crds.yaml
    ```
-7. **Upgrade `kubocd-wh` and `kubocd-ctrl` Helm charts**. Note that pre-existing `Connection` objects lack
-   `status.observedGeneration` prior to their first `v0.6.0` reconciliation, so consuming `Release`s briefly enter
-   `WAIT_ICNX` until `ConnectionReconciler` rewrites `status.observedGeneration`.
+7. **Upgrade `kubocd-wh` and `kubocd-ctrl` Helm charts**:
+   - Both charts continue pulling `<registry>/exec/kubocd:<appVersion>` by default while invoking `/kubocd-webhook` and
+     `/kubocd-controller` instead of `/kubocd`. If your values pin `image.tag` or a private mirror to a `<= v0.5.0`
+     image, update the mirrored image and tag to `v0.6.0` during upgrade (`<= v0.5.0` images contain only `/kubocd`).
+   - Prefer `helm upgrade --reset-then-reuse-values` over `--reuse-values` when upgrading from `<= v0.5.0`. While all
+     templates render safely under `--reuse-values`, reusing old values omits newly added `v0.6.0` keys such as
+     `networkPolicies.enabled: true` on `kubocd-wh` (unless `--set networkPolicies.enabled=true` is passed explicitly)
+     and retains any prior `podSecurityContext` or `metrics.secured` overrides.
+   - Pre-existing `Connection` objects lack `status.observedGeneration` prior to their first `v0.6.0` reconciliation, so
+     consuming `Release`s briefly enter `WAIT_ICNX` until `ConnectionReconciler` rewrites `status.observedGeneration`.
 8. **Delete the removed CRDs** once zero legacy objects remain:
    ```bash
    kubectl delete crd replications.kubocd.kubotal.io clusterconnections.kubocd.kubotal.io

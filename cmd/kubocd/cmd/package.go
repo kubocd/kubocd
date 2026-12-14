@@ -57,6 +57,8 @@ import (
 
 */
 
+const chartIndexFileName = "index.yaml"
+
 // maxPackageImageConfigBytes bounds custom --config blobs read into memory (1 MiB).
 const maxPackageImageConfigBytes = 1 << 20
 

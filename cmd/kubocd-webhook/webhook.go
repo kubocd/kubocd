@@ -14,7 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-package cmd
+package main
 
 import (
 	"context"
@@ -114,25 +114,47 @@ func init() {
 		defaultWebhookBindAddr,
 		"The address the webhook TLS endpoint binds to.",
 	)
-	webhookCmd.PersistentFlags().StringVar(&webhookParams.probeAddr, "healthProbeBindAddress", ":8081", "The address the probe endpoint binds to.")
-	webhookCmd.PersistentFlags().BoolVar(&webhookParams.enableHTTP2, "enableHttp2", false, "If set, HTTP/2 will be enabled for the metrics and webhook servers")
+	webhookCmd.PersistentFlags().StringVar(
+		&webhookParams.probeAddr, "healthProbeBindAddress", ":8081",
+		"The address the probe endpoint binds to.")
+	webhookCmd.PersistentFlags().BoolVar(
+		&webhookParams.enableHTTP2, "enableHttp2", false,
+		"If set, HTTP/2 will be enabled for the metrics and webhook servers")
 
-	webhookCmd.PersistentFlags().StringVar(&webhookParams.metricsAddr, "metricsBindAddress", "0", "The address the metrics endpoint binds to. Use :8443 for HTTPS or :8080 for HTTP, or leave as 0 to disable the metrics service.")
-	webhookCmd.PersistentFlags().BoolVar(&webhookParams.secureMetrics, "metricsSecure", true, "If set, the metrics endpoint is served securely via HTTPS. Use --metrics-secure=false to use HTTP instead.")
-	webhookCmd.PersistentFlags().StringVar(&webhookParams.metricsCertPath, "metricsCertPath", "", "The directory that contains the metrics server certificate.")
-	webhookCmd.PersistentFlags().StringVar(&webhookParams.metricsCertName, "metricsCertName", "tls.crt", "The name of the metrics server certificate file.")
-	webhookCmd.PersistentFlags().StringVar(&webhookParams.metricsCertKey, "metricsCertKey", "tls.key", "The name of the metrics server key file.")
+	webhookCmd.PersistentFlags().StringVar(
+		&webhookParams.metricsAddr, "metricsBindAddress", "0",
+		"The address the metrics endpoint binds to. Use :8443 for HTTPS or :8080 for HTTP, "+
+			"or leave as 0 to disable the metrics service.")
+	webhookCmd.PersistentFlags().BoolVar(
+		&webhookParams.secureMetrics, "metricsSecure", true,
+		"If set, the metrics endpoint is served securely via HTTPS. "+
+			"Use --metrics-secure=false to use HTTP instead.")
+	webhookCmd.PersistentFlags().StringVar(
+		&webhookParams.metricsCertPath, "metricsCertPath", "",
+		"The directory that contains the metrics server certificate.")
+	webhookCmd.PersistentFlags().StringVar(
+		&webhookParams.metricsCertName, "metricsCertName", "tls.crt",
+		"The name of the metrics server certificate file.")
+	webhookCmd.PersistentFlags().StringVar(
+		&webhookParams.metricsCertKey, "metricsCertKey", "tls.key",
+		"The name of the metrics server key file.")
 
-	webhookCmd.PersistentFlags().StringVar(&webhookParams.webhookCertPath, "webhookCertPath", "", "The directory that contains the webhook certificate.")
-	webhookCmd.PersistentFlags().StringVar(&webhookParams.webhookCertName, "webhookCertName", "tls.crt", "The name of the webhook certificate file.")
-	webhookCmd.PersistentFlags().StringVar(&webhookParams.webhookCertKey, "webhookCertKey", "tls.key", "The name of the webhook key file.")
-	webhookCmd.Hidden = true
+	webhookCmd.PersistentFlags().StringVar(
+		&webhookParams.webhookCertPath, "webhookCertPath", "",
+		"The directory that contains the webhook certificate.")
+	webhookCmd.PersistentFlags().StringVar(
+		&webhookParams.webhookCertName, "webhookCertName", "tls.crt",
+		"The name of the webhook certificate file.")
+	webhookCmd.PersistentFlags().StringVar(
+		&webhookParams.webhookCertKey, "webhookCertKey", "tls.key",
+		"The name of the webhook key file.")
 }
 
 var webhookCmd = &cobra.Command{
-	Use:   "webhook",
-	Short: "Run webhook server",
-	Args:  cobra.NoArgs,
+	Use:     "kubocd-webhook",
+	Short:   "KuboCD Kubernetes validating webhook server",
+	Version: global.Version,
+	Args:    cobra.NoArgs,
 	PersistentPreRun: func(cmd *cobra.Command, args []string) {
 		var err error
 		webhookRootLog, err = misc.HandleLog(&webhookParams.logConfig)
@@ -145,7 +167,8 @@ var webhookCmd = &cobra.Command{
 		ctrl.SetLogger(webhookRootLog)
 		setupLog := ctrl.Log.WithName("setup")
 
-		webhookRootLog.Info("kubocd webhook server start", "version", global.Version, "build", global.BuildTs, "logLevel", webhookParams.logConfig.Level)
+		webhookRootLog.Info("kubocd webhook server start",
+			"version", global.Version, "build", global.BuildTs, "logLevel", webhookParams.logConfig.Level)
 
 		cfg := webhookServerConfig{
 			webhookAddr:       webhookParams.webhookAddr,

@@ -20,7 +20,8 @@ spec:
     {{- include "kubocd.controller.selectorLabels" . | nindent 6 }}
 
 
-{{ if .Values.controller.metrics.enabled}}
+{{- $metrics := .Values.controller.metrics | default dict }}
+{{ if $metrics.enabled }}
 ---
 apiVersion: v1
 kind: Service

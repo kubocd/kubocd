@@ -18,6 +18,7 @@ package controller
 
 import (
 	"bytes"
+	"cmp"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -31,13 +32,14 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
+	"unicode"
 
+	"github.com/Masterminds/semver/v3"
 	"github.com/fluxcd/pkg/apis/meta"
 	sourcev1 "github.com/fluxcd/source-controller/api/v1"
-	chart "helm.sh/helm/v4/pkg/chart/v2"
-	"helm.sh/helm/v4/pkg/repo/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
@@ -47,12 +49,217 @@ import (
 const (
 	maxChartSegmentLen     = 128
 	servedRevisionFileName = "served-revision.txt"
+	chartIndexAPIVersion   = "v1"
+	chartAPIVersionV1      = "v1"
+	chartAPIVersionV2      = "v2"
 	// DefaultMaxServerPublishedBytes caps cumulative published chart and metadata
 	// bytes across <serverRoot>/hr and <serverRoot>/meta (plus incoming digest) at
 	// 120 MiB inside the default 200Mi works emptyDir, leaving headroom for one
 	// serialized 40 MiB transient package staging directory (160 MiB worst case).
 	DefaultMaxServerPublishedBytes int64 = 120 << 20
 )
+
+var chartDependencyAliasRE = regexp.MustCompile(`^[a-zA-Z0-9_-]+$`)
+
+// chartMaintainer mirrors the Helm Chart.yaml maintainer entry for index generation.
+type chartMaintainer struct {
+	Name  string `json:"name,omitempty"`
+	Email string `json:"email,omitempty"`
+	URL   string `json:"url,omitempty"`
+}
+
+// chartDependency mirrors the Helm Chart.yaml dependency entry for index generation.
+type chartDependency struct {
+	Name         string   `json:"name"`
+	Version      string   `json:"version,omitempty"`
+	Repository   string   `json:"repository"`
+	Condition    string   `json:"condition,omitempty"`
+	Tags         []string `json:"tags,omitempty"`
+	Enabled      bool     `json:"enabled,omitempty"`
+	ImportValues []any    `json:"import-values,omitempty"`
+	Alias        string   `json:"alias,omitempty"`
+}
+
+// chartMetadata mirrors the Helm Chart.yaml structure without pulling the full
+// Helm SDK (and its WASM and OCI transitive dependencies) into the controller.
+type chartMetadata struct {
+	Name         string             `json:"name,omitempty"`
+	Home         string             `json:"home,omitempty"`
+	Sources      []string           `json:"sources,omitempty"`
+	Version      string             `json:"version,omitempty"`
+	Description  string             `json:"description,omitempty"`
+	Keywords     []string           `json:"keywords,omitempty"`
+	Maintainers  []*chartMaintainer `json:"maintainers,omitempty"`
+	Icon         string             `json:"icon,omitempty"`
+	APIVersion   string             `json:"apiVersion,omitempty"`
+	Condition    string             `json:"condition,omitempty"`
+	Tags         string             `json:"tags,omitempty"`
+	AppVersion   string             `json:"appVersion,omitempty"`
+	Deprecated   bool               `json:"deprecated,omitempty"`
+	Annotations  map[string]string  `json:"annotations,omitempty"`
+	KubeVersion  string             `json:"kubeVersion,omitempty"`
+	Dependencies []*chartDependency `json:"dependencies,omitempty"`
+	Type         string             `json:"type,omitempty"`
+}
+
+// chartVersion mirrors a Helm repository index entry without wall-clock timestamps
+// so index.yaml bytes remain deterministic across reconciles.
+type chartVersion struct {
+	*chartMetadata
+	URLs   []string `json:"urls"`
+	Digest string   `json:"digest,omitempty"`
+}
+
+// chartIndexFile mirrors the Helm repository index.yaml wire format.
+type chartIndexFile struct {
+	APIVersion string                     `json:"apiVersion"`
+	Entries    map[string][]*chartVersion `json:"entries"`
+}
+
+func newChartIndexFile() *chartIndexFile {
+	return &chartIndexFile{
+		APIVersion: chartIndexAPIVersion,
+		Entries:    make(map[string][]*chartVersion),
+	}
+}
+
+func sanitizeChartString(str string) string {
+	return strings.Map(func(r rune) rune {
+		if unicode.IsSpace(r) {
+			return ' '
+		}
+		if unicode.IsPrint(r) {
+			return r
+		}
+		return -1
+	}, str)
+}
+
+func (m *chartMaintainer) validate() error {
+	if m == nil {
+		return errors.New("maintainers must not contain empty or null entries")
+	}
+	m.Name = sanitizeChartString(m.Name)
+	m.Email = sanitizeChartString(m.Email)
+	m.URL = sanitizeChartString(m.URL)
+	return nil
+}
+
+func (d *chartDependency) validate() error {
+	if d == nil {
+		return errors.New("dependencies must not contain empty or null entries")
+	}
+	d.Name = sanitizeChartString(d.Name)
+	d.Version = sanitizeChartString(d.Version)
+	d.Repository = sanitizeChartString(d.Repository)
+	d.Condition = sanitizeChartString(d.Condition)
+	for i := range d.Tags {
+		d.Tags[i] = sanitizeChartString(d.Tags[i])
+	}
+	if d.Alias != "" && !chartDependencyAliasRE.MatchString(d.Alias) {
+		return fmt.Errorf("dependency %q has disallowed characters in alias", d.Name)
+	}
+	return nil
+}
+
+func (md *chartMetadata) validate() error {
+	if md == nil {
+		return errors.New("chart metadata is required")
+	}
+	md.Name = sanitizeChartString(md.Name)
+	md.Description = sanitizeChartString(md.Description)
+	md.Home = sanitizeChartString(md.Home)
+	md.Icon = sanitizeChartString(md.Icon)
+	md.Condition = sanitizeChartString(md.Condition)
+	md.Tags = sanitizeChartString(md.Tags)
+	md.AppVersion = sanitizeChartString(md.AppVersion)
+	md.KubeVersion = sanitizeChartString(md.KubeVersion)
+	for i := range md.Sources {
+		md.Sources[i] = sanitizeChartString(md.Sources[i])
+	}
+	for i := range md.Keywords {
+		md.Keywords[i] = sanitizeChartString(md.Keywords[i])
+	}
+	if md.APIVersion != chartAPIVersionV1 && md.APIVersion != chartAPIVersionV2 {
+		return fmt.Errorf("chart apiVersion must be %q or %q", chartAPIVersionV1, chartAPIVersionV2)
+	}
+	if md.Name == "" {
+		return errors.New("chart name is required")
+	}
+	if md.Name == "." || md.Name == ".." || md.Name != filepath.Base(md.Name) {
+		return fmt.Errorf("chart name %q is invalid", md.Name)
+	}
+	if md.Version == "" {
+		return errors.New("chart version is required")
+	}
+	if _, err := semver.NewVersion(md.Version); err != nil {
+		return fmt.Errorf("chart version %q is invalid", md.Version)
+	}
+	switch md.Type {
+	case "", "application", "library":
+	default:
+		return errors.New("chart type must be application or library")
+	}
+	for _, maintainer := range md.Maintainers {
+		if err := maintainer.validate(); err != nil {
+			return err
+		}
+	}
+	seenDeps := make(map[string]struct{}, len(md.Dependencies))
+	for _, dep := range md.Dependencies {
+		if err := dep.validate(); err != nil {
+			return err
+		}
+		key := dep.Name
+		if dep.Alias != "" {
+			key = dep.Alias
+		}
+		if _, exists := seenDeps[key]; exists {
+			return fmt.Errorf("more than one dependency with name or alias %q", key)
+		}
+		seenDeps[key] = struct{}{}
+	}
+	return nil
+}
+
+func isLocalChartURL(u string) bool {
+	return u != "" &&
+		!strings.Contains(u, "/") &&
+		!strings.Contains(u, `\`) &&
+		!strings.Contains(u, ":") &&
+		!strings.Contains(u, "..")
+}
+
+func (idx *chartIndexFile) add(md *chartMetadata, filename, digest string) error {
+	if md != nil && md.APIVersion == "" {
+		md.APIVersion = chartAPIVersionV1
+	}
+	if err := md.validate(); err != nil {
+		return err
+	}
+	if !isLocalChartURL(filename) {
+		return fmt.Errorf("chart filename %q must be a local relative filename", filename)
+	}
+	idx.Entries[md.Name] = append(idx.Entries[md.Name], &chartVersion{
+		chartMetadata: md,
+		URLs:          []string{filename},
+		Digest:        digest,
+	})
+	return nil
+}
+
+func (idx *chartIndexFile) sortEntries() {
+	for _, versions := range idx.Entries {
+		slices.SortFunc(versions, func(a, b *chartVersion) int {
+			va, _ := semver.NewVersion(a.Version)
+			vb, _ := semver.NewVersion(b.Version)
+			if c := vb.Compare(va); c != 0 {
+				return c
+			}
+			return cmp.Compare(a.URLs[0], b.URLs[0])
+		})
+	}
+}
 
 func validateChartFileSegment(field, value string) error {
 	if value == "" || len(value) > maxChartSegmentLen {
@@ -209,7 +416,7 @@ func (r *ReleaseReconciler) buildVerifiedChartIndex(
 	sortedFiles []string,
 	chartsByFile map[string]kubopackage.ChartRef,
 ) ([]byte, ReconcileError) {
-	index := repo.NewIndexFile()
+	index := newChartIndexFile()
 	remaining := r.Fetcher.archiveLimits()
 	var totalArchiveBytes int64
 	for _, tgzName := range sortedFiles {
@@ -225,20 +432,11 @@ func (r *ReleaseReconciler) buildVerifiedChartIndex(
 			remaining.ContentSize -= stats.ContentBytes
 			remaining.Entries -= stats.Entries
 		}
-		if err := index.MustAdd(md, tgzName, "", digestHex); err != nil {
+		if err := index.add(md, tgzName, digestHex); err != nil {
 			return nil, NewReconcileError(fmt.Errorf("unable to index chart '%s'", tgzName), true, "OCIImage")
 		}
 	}
-	index.SortEntries()
-	for _, versions := range index.Entries {
-		for _, cv := range versions {
-			for _, u := range cv.URLs {
-				if strings.Contains(u, "/") || strings.Contains(u, `\`) || strings.Contains(u, ":") || strings.Contains(u, "..") {
-					return nil, NewReconcileError(errors.New("generated chart index contains non-local URL"), true, "OCIImage")
-				}
-			}
-		}
-	}
+	index.sortEntries()
 	indexBytes, err := yaml.Marshal(index)
 	if err != nil {
 		return nil, NewReconcileError(fmt.Errorf("unable to encode chart index: %w", err), false, "LocalFS")
@@ -253,7 +451,7 @@ func (r *ReleaseReconciler) verifyStagedChartArchive(
 	expected kubopackage.ChartRef,
 	chartLimits *archiveio.Limits,
 	usedArchiveBytes int64,
-) (*chart.Metadata, string, int64, archiveio.Stats, ReconcileError) {
+) (*chartMetadata, string, int64, archiveio.Stats, ReconcileError) {
 	info, err := stageRoot.Lstat(tgzName)
 	if err != nil || !info.Mode().IsRegular() {
 		return nil, "", 0, archiveio.Stats{}, NewReconcileError(fmt.Errorf("missing chart archive '%s' in package", tgzName), true, "OCIImage")
@@ -285,7 +483,7 @@ func (r *ReleaseReconciler) verifyStagedChartArchive(
 	if metaErr != nil {
 		return nil, "", 0, stats, NewReconcileError(fmt.Errorf("invalid chart archive '%s': %w", tgzName, metaErr), true, "OCIImage")
 	}
-	var md chart.Metadata
+	var md chartMetadata
 	if err := yaml.Unmarshal(chartYAML, &md); err != nil {
 		return nil, "", 0, stats, NewReconcileError(fmt.Errorf("invalid Chart.yaml in '%s'", tgzName), true, "OCIImage")
 	}

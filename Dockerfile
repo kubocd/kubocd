@@ -12,7 +12,7 @@
 #    See the License for the specific language governing permissions and
 #    limitations under the License.
 
-# Build the manager binary.
+# Build the controller and webhook server binaries (the kubocd CLI is excluded).
 # Pin the builder to the *build* platform so the toolchain runs natively and Go
 # cross-compiles via GOARCH below (fast). Without this, buildx runs the builder
 # under QEMU emulation for the non-native arch, which is much slower.
@@ -26,29 +26,28 @@ WORKDIR /workspace
 # Copy the Go Modules manifests
 COPY go.mod go.mod
 COPY go.sum go.sum
-# cache deps before building and copying source so that we don't need to re-download as much
-# and so that source changes don't invalidate our downloaded layer
+# Cache dependencies before copying source so source edits do not invalidate module downloads.
 RUN go mod download
 
-# Copy the go source
-COPY cmd/kubocd/ cmd/kubocd
+# Copy server entrypoints and internal packages only (cmd/kubocd CLI is intentionally excluded).
+COPY cmd/kubocd-controller/ cmd/kubocd-controller/
+COPY cmd/kubocd-webhook/ cmd/kubocd-webhook/
 COPY api/ api/
 COPY internal/ internal/
 
-# Build
-# the GOARCH has not a default value to allow the binary be built according to the host where the command
-# was called. For example, if we call make docker-build in a local env which has the Apple Silicon M1 SO
-# the docker BUILDPLATFORM arg will be linux/arm64 when for Apple x86 it will be linux/amd64. Therefore,
-# by leaving it empty we can ensure that the container and binary shipped on it will have the same platform.
-RUN CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH} go build -a \
-  -ldflags "-X kubocd/internal/global.Version=${VERSION} -X kubocd/internal/global.BuildTs=${BUILD_TS}" \
-  -o kubocd cmd/kubocd/main.go
+# Compile minimal stripped static binaries with reproducible trimmed paths while preserving .go.buildinfo.
+RUN CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH} go build -trimpath \
+    -ldflags "-s -w -X kubocd/internal/global.Version=${VERSION} -X kubocd/internal/global.BuildTs=${BUILD_TS}" \
+    -o kubocd-controller ./cmd/kubocd-controller && \
+  CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH} go build -trimpath \
+    -ldflags "-s -w -X kubocd/internal/global.Version=${VERSION} -X kubocd/internal/global.BuildTs=${BUILD_TS}" \
+    -o kubocd-webhook ./cmd/kubocd-webhook
 
-# Use distroless as minimal base image to package the manager binary
-# Refer to https://github.com/GoogleContainerTools/distroless for more details
-FROM gcr.io/distroless/static:nonroot@sha256:25ac8f0c3b2334a9eb05452266bd4697864a8c8ef0ef71e5e6480d7f92868329
+# Package both server binaries in a single minimal distroless image (Option B: preserves exec/kubocd repository).
+FROM gcr.io/distroless/static:nonroot@sha256:8ce6dd87e9823c5b48dcfb2c8604714ccb351ce59607327bcc4957448da279b5
 WORKDIR /
-COPY --from=builder /workspace/kubocd .
+COPY --from=builder /workspace/kubocd-controller /kubocd-controller
+COPY --from=builder /workspace/kubocd-webhook /kubocd-webhook
 USER 65532:65532
 
-ENTRYPOINT ["/kubocd"]
+ENTRYPOINT ["/kubocd-controller"]

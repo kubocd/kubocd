@@ -3,14 +3,21 @@
 # Allow overriding base name of all resources
 baseNameOverride:
 
-# Image is same for controller and webhook
+# Image is same for controller and webhook (contains /kubocd-controller and /kubocd-webhook)
 image:
   pullSecrets: []
   # -- Override the image repository. Default is .Chart.Annotations.kubotal_image_repository (See Chart.yaml)
   repository:
   # -- Overrides the image tag whose default is the chart appVersion.
   tag:
+  # -- Optional sha256:<64 lowercase hex> image digest appended as <repository>:<tag>@<digest>.
+  digest: ""
   pullPolicy: IfNotPresent
+
+networkPolicies:
+  # --reuse-values from <= v0.5.0 omits networkPolicies (leaving it inactive).
+  # Pass --set networkPolicies.enabled=true or use --reset-then-reuse-values on upgrade.
+  enabled: true
 
 webhook:
   replicaCount: 2

@@ -15,7 +15,7 @@ limitations under the License.
 */
 
 //nolint:goconst // test inputs read better inline
-package cmd
+package main
 
 import (
 	"context"

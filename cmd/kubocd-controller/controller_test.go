@@ -14,7 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-package cmd
+package main
 
 import (
 	"io"
@@ -58,7 +58,7 @@ func TestTheChartServerServesItsFilesAndListsNoFolder(t *testing.T) {
 	if err := os.MkdirAll(metaFolder, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	files := map[string]string{ociTestIndex: "apiVersion: v1\nentries: {}\n", "demo-1.0.0.tgz": "the chart archive"}
+	files := map[string]string{chartIndexFileName: "apiVersion: v1\nentries: {}\n", "demo-1.0.0.tgz": "the chart archive"}
 	for name, content := range files {
 		if err := os.WriteFile(filepath.Join(folder, name), []byte(content), 0o600); err != nil {
 			t.Fatal(err)
@@ -101,7 +101,7 @@ func TestTheChartServerServesItsFilesAndListsNoFolder(t *testing.T) {
 		if code != http.StatusNotFound {
 			t.Errorf("%s: got %d, want 404", p, code)
 		}
-		for _, name := range []string{chartNamespaceDirectory, chartReleaseDirectory, ociTestIndex, "secret: true"} {
+		for _, name := range []string{chartNamespaceDirectory, chartReleaseDirectory, chartIndexFileName, "secret: true"} {
 			if strings.Contains(body, name) {
 				t.Errorf("%s: the answer names %s:\n%s", p, name, body)
 			}

@@ -1,0 +1,36 @@
+{{- $metrics := .Values.webhook.metrics | default dict }}
+{{- if eq (include "kubocd.webhook.networkPolicies.enabled" .) "true" }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "kubocd.webhook.baseName" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "kubocd.webhook.labels" . | nindent 4 }}
+  {{- with .Values.webhook.commonAnnotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  # Kubelet health probes originate from the node and are not filtered by NetworkPolicy.
+  podSelector:
+    matchLabels:
+      {{- include "kubocd.webhook.selectorLabels" . | nindent 6 }}
+  ingress:
+    - ports:
+        - port: 9443
+          protocol: TCP
+        {{- if $metrics.enabled }}
+        - port: 8443
+          protocol: TCP
+        {{- end }}
+  {{- if not (and $metrics.enabled $metrics.secured) }}
+  egress: []
+  {{- end }}
+  policyTypes:
+    - Ingress
+    {{- if not (and $metrics.enabled $metrics.secured) }}
+    - Egress
+    {{- end }}
+{{- end }}

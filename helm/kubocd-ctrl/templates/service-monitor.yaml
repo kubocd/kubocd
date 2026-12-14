@@ -9,7 +9,7 @@
 {{- if ne (empty $credentials.name) (empty $credentials.key) }}
 {{- fail "controller.metrics.serviceMonitor.authorization.credentials requires both name and key, or neither" }}
 {{- end }}
-{{- if and .Values.controller.enabled .Values.controller.metrics.enabled .Values.controller.metrics.serviceMonitor.enabled }}
+{{- if and .Values.controller.enabled $metrics.enabled $monitor.enabled }}
 ---
 apiVersion: monitoring.coreos.com/v1
 kind: ServiceMonitor
@@ -25,7 +25,7 @@ metadata:
 spec:
   endpoints:
     - port: https
-      {{- if .Values.controller.metrics.secured }}
+      {{- if $metrics.secured }}
       scheme: https
       tlsConfig:
         ca:

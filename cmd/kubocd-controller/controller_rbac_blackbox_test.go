@@ -1,5 +1,5 @@
 //nolint:goconst // Keep the complete expected permission table beside its assertions.
-package cmd
+package main
 
 import (
 	"fmt"

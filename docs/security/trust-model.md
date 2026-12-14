@@ -65,9 +65,11 @@ This design rests on a strict separation of responsibilities:
   `claims`, `contracts`, and `clustercontracts` permission tuples (leaving **30** `ClusterRole` tuples), and the
   controller skips those indexers, watches, reconcilers, and deletion listings, failing closed
   (`ConnectionsGateDisabled`) before any API call if a package or `Release` references connection features.
-- `kubocd-wh` runs as a standalone TLS 1.2+ server (`--webhookBindAddress`, default `:9443`) with live `certwatcher`
-  hot-reload, bounded request body (`4 MiB`) and HTTP read/write/idle timeouts (`5s/15s/15s/60s`), and
-  `automountServiceAccountToken: false` by default (calling `GetConfigOrDie()` and mounting a token only when
+- `kubocd-ctrl` sets `automountServiceAccountToken: false` on its `ServiceAccount` and explicitly sets
+  `automountServiceAccountToken: true` on the controller `Deployment` PodSpec.
+- `kubocd-wh` (`/kubocd-webhook`) runs as a standalone TLS 1.2+ server (`--webhookBindAddress`, default `:9443`) with
+  live `certwatcher` hot-reload, bounded request body (`4 MiB`) and HTTP read/write/idle timeouts (`5s/15s/15s/60s`),
+  and `automountServiceAccountToken: false` by default (calling `GetConfigOrDie()` and mounting a token only when
   `webhook.metrics.enabled && webhook.metrics.secured`).
 - **Scope clarification**: Zero Secrets RBAC means KuboCD controllers hold no direct Kubernetes API access to `Secret`
   or `ConfigMap` resources. It does **not** make inline `Connection.spec.values`, `Release.status`, rendered
@@ -334,8 +336,58 @@ escalate to host or node privileges.
 
 ### 3.5 Enforcing CNI for NetworkPolicies
 
-Run a CNI plugin that enforces Kubernetes `NetworkPolicy` objects and keep `networkPolicies.enabled: true` (the
-`kubocd-ctrl` chart default) so Flux `source-controller` and the internal chart server port (`9090`) remain isolated.
+Run a CNI plugin that enforces Kubernetes `NetworkPolicy` objects and keep `networkPolicies.enabled: true` (the default
+in both `kubocd-ctrl` and `kubocd-wh`):
+
+- `helm/kubocd-ctrl` isolates Flux `source-controller` and restricts inbound traffic to the internal chart server port
+  (`9090`, plus `8443` when metrics are enabled).
+- `helm/kubocd-wh` restricts inbound traffic strictly to TCP `9443` (plus `8443` when metrics are enabled) and blocks
+  all outbound connections (`egress: []`, `policyTypes: [Ingress, Egress]`) whenever secured metrics are disabled.
+
+Because post-DNAT `kube-apiserver` endpoint CIDRs and ports vary across Kubernetes distributions, `helm/kubocd-ctrl`
+does not impose a default egress rule. Operators who enforce strict egress isolation on the `kubocd` namespace can apply
+an additional `Egress` `NetworkPolicy` allowing cluster DNS (`53` UDP/TCP), Flux `source-controller` (`9090` TCP), and
+their cluster's `kube-apiserver` endpoint CIDR:
+
+```yaml
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: kubocd-controller-egress
+  namespace: kubocd
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: kubocd-ctrl-controller
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+      ports:
+        - port: 53
+          protocol: UDP
+        - port: 53
+          protocol: TCP
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: flux-system
+          podSelector:
+            matchLabels:
+              app: source-controller
+      ports:
+        - port: 9090
+          protocol: TCP
+    - to:
+        - ipBlock:
+            cidr: <kube-apiserver-endpoint-cidr>/32
+      ports:
+        - port: 6443
+          protocol: TCP
+```
 
 ### 3.6 Strict Platform vs Tenant Kubernetes RBAC Boundary
 

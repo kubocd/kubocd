@@ -1,5 +1,5 @@
 //nolint:goconst // Expected authorization tuples remain explicit.
-package cmd
+package main
 
 import (
 	"context"
@@ -24,7 +24,7 @@ import (
 )
 
 func TestGeneratedControllerRBACMatchesChart(t *testing.T) {
-	raw, err := os.ReadFile(filepath.Join("..", "..", "..", "config", "rbac", "role.yaml"))
+	raw, err := os.ReadFile(filepath.Join("..", "..", "config", "rbac", "role.yaml"))
 	if err != nil {
 		t.Fatal(err)
 	}
