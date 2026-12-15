@@ -21,6 +21,25 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
+// ContractClaim defines the requirements a Claim on the contract can hold, and how each one is checked
+// against a connection.
+type ContractClaim struct {
+	// The schema of the requirements. Unknown requirements are refused.
+	// May be a JSON/openAPI schema or the kubocd simplified schema format.
+	// +kubebuilder:validation:Optional
+	Requirements *apiextensionsv1.JSON `json:"requirements,omitempty"`
+
+	// One CEL expression by requirement, true when the connection meets it. Variables are 'connection'
+	// (the values of the connection) and 'claim' (the requirements of the claim).
+	// +kubebuilder:validation:Optional
+	Checks map[string]string `json:"checks,omitempty"`
+}
+
+type ContractPhase string
+
+const ContractPhaseReady = ContractPhase("READY")
+const ContractPhaseError = ContractPhase("ERROR")
+
 type ClusterContractSpec struct {
 
 	// Allow validation of the 'values' attribute on Release.output[x]
@@ -70,10 +89,6 @@ type ClusterContractList struct {
 func init() {
 	SchemeBuilder.Register(&ClusterContract{}, &ClusterContractList{})
 }
-
-// ------------------------------------------------------
-
-var _ ContractFacade = &ClusterContract{}
 
 func (cContract *ClusterContract) GetKind() Kind {
 	return KindClusterContract

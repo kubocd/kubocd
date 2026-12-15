@@ -33,9 +33,9 @@ func controllerBaseRules() []rbacv1.PolicyRule {
 
 func controllerConnectionsRules() []rbacv1.PolicyRule {
 	return []rbacv1.PolicyRule{
-		rbacRule("kubocd.kubotal.io", "contracts,clustercontracts", "get,list,watch"),
+		rbacRule("kubocd.kubotal.io", "clustercontracts", "get,list,watch"),
 		rbacRule("kubocd.kubotal.io", "connections,claims", "get,list,watch,create,patch,delete"),
-		rbacRule("kubocd.kubotal.io", "connections/status,contracts/status,clustercontracts/status,claims/status", "patch"),
+		rbacRule("kubocd.kubotal.io", "connections/status,clustercontracts/status,claims/status", "patch"),
 	}
 }
 
@@ -134,11 +134,11 @@ func TestControllerChartExactRBAC(t *testing.T) {
 		"kubocd.kubotal.io/configs:",
 		"kubocd.kubotal.io/replications:", "kubocd.kubotal.io/replications/status:",
 		"kubocd.kubotal.io/clusterconnections:", "kubocd.kubotal.io/clusterconnections/status:",
+		"kubocd.kubotal.io/contracts:", "kubocd.kubotal.io/contracts/status:",
 	}
 	connectionsForbiddenPrefixes := []string{
 		"kubocd.kubotal.io/connections:", "kubocd.kubotal.io/connections/status:",
 		"kubocd.kubotal.io/claims:", "kubocd.kubotal.io/claims/status:",
-		"kubocd.kubotal.io/contracts:", "kubocd.kubotal.io/contracts/status:",
 		"kubocd.kubotal.io/clustercontracts:", "kubocd.kubotal.io/clustercontracts/status:",
 	}
 	for _, names := range []struct{ release, ns, base, role, sa string }{
@@ -167,7 +167,7 @@ func TestControllerChartExactRBAC(t *testing.T) {
 					tuples := permissionTuples(t, main.Rules)
 					wantTuples := 30
 					if connections {
-						wantTuples = 52
+						wantTuples = 48
 					}
 					if len(tuples) != wantTuples {
 						t.Errorf("got %d ClusterRole permission tuples, want %d", len(tuples), wantTuples)

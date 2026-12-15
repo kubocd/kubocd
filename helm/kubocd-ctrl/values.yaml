@@ -271,8 +271,8 @@ controller:
   # use for production and be ready to modify any application using one of these features.
   #
   # NB: The CRDs of a gated feature are always installed, as helm does not allow conditional CRDs. With
-  # 'connections: false', controller RBAC omits connections, claims, contracts, and clustercontracts, and
+  # 'connections: false', controller RBAC omits connections, claims, and clustercontracts, and
   # the controller does not index, watch, or reconcile them.
   featureGates:
-    # Activate the Contract/Connection subsystem, allowing a Release to publish and consume services.
+    # Activate the ClusterContract/Connection subsystem, allowing a Release to publish and consume services.
     connections: false

@@ -467,14 +467,14 @@ func TestConnectionReconcilerObservedGenerationContractResetAndInvalidAllowedNam
 		}
 
 		res = reconcileConnection(t, cl, key)
-		if res.err != nil {
-			t.Fatalf("reconcile after contract deletion failed: %v", res.err)
+		if res.err == nil || !strings.Contains(res.err.Error(), "the ClusterContract named in spec.contract is missing") {
+			t.Fatalf("expected missing ClusterContract error after deletion on valueless Connection, got: %v", res.err)
 		}
 		if err := cl.Get(context.Background(), key, got); err != nil {
 			t.Fatal(err)
 		}
-		if got.Status.Phase != kv1alpha1.ConnectionPhaseReady || got.Status.ObservedGeneration != 5 {
-			t.Fatalf("expected READY at generation 5, got %+v", got.Status)
+		if got.Status.Phase != kv1alpha1.ConnectionPhaseError || got.Status.ObservedGeneration != 5 {
+			t.Fatalf("expected ERROR at generation 5 when ClusterContract is deleted, got %+v", got.Status)
 		}
 		if got.Status.ContractKind != "" || got.Status.ContractGeneration != 0 {
 			t.Fatalf("ContractKind/ContractGeneration were not cleared after ClusterContract deletion: %+v", got.Status)
@@ -620,13 +620,10 @@ func TestCrossNamespaceConnectionAntiOracleAndLiveClusterContractFreshness(t *te
 				c.Spec.Values = nil
 				return []client.Object{c}
 			}(),
-			"shadowing local Contract in provider namespace even with stale status.contractKind=ClusterContract": func() []client.Object {
-				shadow := &kv1alpha1.Contract{
-					ObjectMeta: metav1.ObjectMeta{Namespace: "platform", Name: "database"},
-					Spec:       kv1alpha1.ContractSpec{Schema: &apiextensionsv1.JSON{Raw: []byte(hostSchema)}},
-					Status:     kv1alpha1.ContractStatus{Phase: kv1alpha1.ContractPhaseReady},
-				}
-				return []client.Object{validConn(), clusterContract(hostSchema), shadow}
+			"unready ClusterContract": func() []client.Object {
+				cc := clusterContract(hostSchema)
+				cc.Status.Phase = kv1alpha1.ContractPhaseError
+				return []client.Object{validConn(), cc}
 			}(),
 			"ClusterContract schema rejects current Connection values": func() []client.Object {
 				strict := `{"properties":{"host":{"type":"string","pattern":"^prod-"}},"required":["host"]}`

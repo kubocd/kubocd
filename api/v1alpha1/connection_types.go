@@ -69,7 +69,7 @@ type ConnectionStatus struct {
 	// connection was last checked against.
 	// +kubebuilder:validation:Optional
 	ContractGeneration int64 `json:"contractGeneration,omitempty"`
-	// Contract or ClusterContract. For user usage
+	// ClusterContract. For user usage
 	// +kubebuilder:validation:Optional as empty in initial state
 	ContractKind Kind `json:"contractKind,omitempty"`
 	// Decorated contract name, for user display

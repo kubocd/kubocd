@@ -19,9 +19,8 @@ import (
 	"sigs.k8s.io/yaml"
 )
 
-// Aim of this controller is to validate its spec against contract and handle error
+// Aim of this controller is to validate its spec against its ClusterContract and handle error.
 
-// ConnectionReconciler feed connectionStore (Memory storage) with connections
 type ConnectionReconciler struct {
 	client.Client
 	record.EventRecorder
@@ -31,10 +30,6 @@ type ConnectionReconciler struct {
 // +kubebuilder:rbac:groups=kubocd.kubotal.io,resources=connections,verbs=get;list;watch;create;patch;delete
 // +kubebuilder:rbac:groups=kubocd.kubotal.io,resources=connections/status,verbs=patch
 
-// Reconcile is part of the main kubernetes reconciliation loop which aims to
-// move the current state of the cluster closer to the desired state.
-// For more details, check Reconcile and its Result here:
-// - https://pkg.go.dev/sigs.k8s.io/controller-runtime@v0.20.0/pkg/reconcile
 func (r *ConnectionReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	logger := r.Logger.WithValues("namespace", req.Namespace, "name", req.Name)
 	logger.V(1).Info(fmt.Sprintf("vv..............vv  %s:%s", req.NamespacedName.Namespace, req.NamespacedName.Name))
@@ -44,20 +39,15 @@ func (r *ConnectionReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 }
 
 func (r *ConnectionReconciler) reconcile2(ctx context.Context, req ctrl.Request, logger logr.Logger) (ctrl.Result, error) {
-	// We don't use logger provided by the manager, as it is quite verbose
-	//logger := log.FromContext(ctx)
-
 	connection := &kv1alpha1.Connection{}
 	err := r.Get(ctx, req.NamespacedName, connection)
 	if err != nil {
 		logger.V(1).Info("Unable to fetch resource. Seems deleted")
-		// we'll ignore not-found errors, since they can't be fixed by an immediate requeue
-		// (we'll need to wait for a new notification), and we can get them on deleted requests.
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
 	// NB: As there is no non-k8s related object, there is no need for finalizer
 
-	var finalError error = nil
+	var finalError error
 	previous := connection.DeepCopy()
 	connection.Status.ObservedGeneration = connection.Generation
 
@@ -70,58 +60,38 @@ func (r *ConnectionReconciler) reconcile2(ctx context.Context, req ctrl.Request,
 		connection.Status.ContractKind = ""
 		connection.Status.ContractGeneration = 0
 		connection.Status.Message = message
-		finalError = nil
 	} else {
 		contract, err := findContract(ctx, r, connection)
 		if err != nil {
 			return ctrl.Result{}, err
 		}
-		if contract == nil {
-			connection.Status.ContractKind = ""
-			connection.Status.ContractGeneration = 0
-			if err := connectionError(contract, connection); err == nil {
-				// If no Values, this is legal
-				if previous.Status.Phase != kv1alpha1.ConnectionPhaseReady {
-					r.Event(connection, "Normal", "Status", "Connection ready")
-				}
-				connection.Status.Phase = kv1alpha1.ConnectionPhaseReady
-				connection.Status.Message = ""
-				finalError = nil
-			} else {
-				connection.Status.Phase = kv1alpha1.ConnectionPhaseError
-				message := truncateStatusMessage(err.Error())
-				if connection.Status.Message != message {
-					r.Event(connection, "Warning", "Status", message)
-				}
-				connection.Status.Message = message
-				finalError = err
-			}
-		} else {
-			if err := checkConnection(contract, connection); err != nil {
+		if err := connectionError(contract, connection); err != nil {
+			if contract != nil {
 				logger.V(0).Error(err, "unable to validate connection", "connection", req.String())
-				message := truncateStatusMessage(err.Error())
-				if connection.Status.Message != message {
-					r.Event(connection, "Warning", "Status", message)
-				}
-				connection.Status.Phase = kv1alpha1.ConnectionPhaseError
-				connection.Status.Message = message
-				finalError = err
+				connection.Status.ContractGeneration = contract.GetGeneration()
+				connection.Status.ContractKind = contract.GetKind()
 			} else {
-				if previous.Status.Phase != kv1alpha1.ConnectionPhaseReady {
-					r.Event(connection, "Normal", "Status", "Connection ready")
-				}
-				connection.Status.Phase = kv1alpha1.ConnectionPhaseReady
-				connection.Status.Message = ""
-				finalError = nil
+				connection.Status.ContractKind = ""
+				connection.Status.ContractGeneration = 0
 			}
+			connection.Status.Phase = kv1alpha1.ConnectionPhaseError
+			message := truncateStatusMessage(err.Error())
+			if connection.Status.Message != message {
+				r.Event(connection, "Warning", "Status", message)
+			}
+			connection.Status.Message = message
+			finalError = err
+		} else {
+			if previous.Status.Phase != kv1alpha1.ConnectionPhaseReady {
+				r.Event(connection, "Normal", "Status", "Connection ready")
+			}
+			connection.Status.Phase = kv1alpha1.ConnectionPhaseReady
+			connection.Status.Message = ""
 			connection.Status.ContractGeneration = contract.GetGeneration()
 			connection.Status.ContractKind = contract.GetKind()
 		}
 	}
-	// For prettier contract display
 	switch connection.Status.ContractKind {
-	case kv1alpha1.KindContract:
-		connection.Status.ContractDisplay = connection.Spec.Contract
 	case kv1alpha1.KindClusterContract:
 		connection.Status.ContractDisplay = fmt.Sprintf("[%s]", connection.Spec.Contract)
 	default:
@@ -136,7 +106,6 @@ func (r *ConnectionReconciler) reconcile2(ctx context.Context, req ctrl.Request,
 		}
 	}
 	if reflect.DeepEqual(previous.Status, connection.Status) {
-		// Status unmodified. End of works (Using Patch does not prevent an unnecessary round trip)
 		return ctrl.Result{}, finalError
 	}
 	err = r.Status().Patch(ctx, connection, mergeFromWithUIDAndResourceVersion(previous))
@@ -146,26 +115,15 @@ func (r *ConnectionReconciler) reconcile2(ctx context.Context, req ctrl.Request,
 	return ctrl.Result{}, finalError
 }
 
-// findContract returns the contract that connection names: the Contract of
-// its namespace, or else the ClusterContract. It is nil when there is none. A
-// refused read gives the reason of the answer only, as an output renders the
+// findContract returns the ClusterContract that connection names, or nil when missing.
+// A refused read gives the reason of the answer only, as an output renders the
 // name of its contract.
-func findContract(ctx context.Context, reader client.Reader, connection *kv1alpha1.Connection) (kv1alpha1.ContractFacade, error) {
-	return findContractNamed(ctx, reader, connection.Spec.Contract, connection.Namespace)
+func findContract(ctx context.Context, reader client.Reader, connection *kv1alpha1.Connection) (*kv1alpha1.ClusterContract, error) {
+	return findContractNamed(ctx, reader, connection.Spec.Contract)
 }
 
-// findContractNamed returns the Contract of the namespace, if any, else the ClusterContract, nil when missing.
-func findContractNamed(ctx context.Context, reader client.Reader, name, namespace string) (kv1alpha1.ContractFacade, error) {
-	if namespace != "" {
-		contract := &kv1alpha1.Contract{}
-		err := reader.Get(ctx, types.NamespacedName{Name: name, Namespace: namespace}, contract)
-		if err == nil {
-			return contract, nil
-		}
-		if !apierrors.IsNotFound(err) {
-			return nil, fmt.Errorf("could not get the Contract: %s", apiError(err))
-		}
-	}
+// findContractNamed returns the ClusterContract of the given name, or nil when missing.
+func findContractNamed(ctx context.Context, reader client.Reader, name string) (*kv1alpha1.ClusterContract, error) {
 	clusterContract := &kv1alpha1.ClusterContract{}
 	err := reader.Get(ctx, types.NamespacedName{Name: name}, clusterContract)
 	if err == nil {
@@ -177,30 +135,24 @@ func findContractNamed(ctx context.Context, reader client.Reader, name, namespac
 	return nil, nil
 }
 
-// connectionError checks connection against contract, nil when missing. It
-// returns nil when connection is ready, and otherwise the error whose text
-// the controller of connection writes in its status. A connection without
-// values needs no contract.
-func connectionError(contract kv1alpha1.ContractFacade, connection *kv1alpha1.Connection) error {
-	if contract != nil {
-		return checkConnection(contract, connection)
+// connectionError checks connection against contract. Every Connection requires
+// an existing READY ClusterContract, even when spec.values is empty.
+func connectionError(contract *kv1alpha1.ClusterContract, connection *kv1alpha1.Connection) error {
+	if contract == nil {
+		return errors.New("the ClusterContract named in spec.contract is missing")
 	}
-	if misc.IsZero(connection.GetValuesRaw()) {
-		return nil
-	}
-	return errors.New("the Contract or ClusterContract named in spec.contract is missing")
+	return checkConnection(contract, connection)
 }
 
 // checkConnection validates the values of connection against contract. Its
 // errors give a place and a category, never a key or a value of the values,
 // which a Release renders for its outputs.
-func checkConnection(contract kv1alpha1.ContractFacade, connection *kv1alpha1.Connection) error {
+func checkConnection(contract *kv1alpha1.ClusterContract, connection *kv1alpha1.Connection) error {
 	if contract.GetStatusPhase() != kv1alpha1.ContractPhaseReady {
 		return fmt.Errorf("contract is not ready")
 	}
 	defaultValue, schema, goSchema, err := resolveContract(contract)
 	if err != nil {
-		// NB: This should newer occurs, as contract should be in error case.
 		return fmt.Errorf("contract in error: %w", err)
 	}
 	values := make(map[string]interface{})
@@ -210,7 +162,6 @@ func checkConnection(contract kv1alpha1.ContractFacade, connection *kv1alpha1.Co
 		}
 	}
 	values = misc.MergeMaps(defaultValue, values)
-	// Must check against contract schema
 	validate, err := goSchema.Validate(values)
 	if err != nil {
 		return errors.New("unable to check connection values against the contract")

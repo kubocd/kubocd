@@ -28,7 +28,6 @@ import (
 const maxCompiledContracts = 512
 
 type contractCacheKey struct {
-	kind            kv1alpha1.Kind
 	uid             types.UID
 	resourceVersion string
 }
@@ -107,14 +106,13 @@ var (
 	compiledContractClaimCache = newLRUCache[contractCacheKey, compiledContractClaimEntry](maxCompiledContracts)
 )
 
-func cacheKeyForContract(contract kv1alpha1.ContractFacade) (contractCacheKey, bool) {
+func cacheKeyForContract(contract *kv1alpha1.ClusterContract) (contractCacheKey, bool) {
 	uid := contract.GetUID()
 	rv := contract.GetResourceVersion()
 	if uid == "" || rv == "" {
 		return contractCacheKey{}, false
 	}
 	return contractCacheKey{
-		kind:            contract.GetKind(),
 		uid:             uid,
 		resourceVersion: rv,
 	}, true

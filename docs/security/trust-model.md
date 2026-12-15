@@ -36,7 +36,7 @@ This design rests on a strict separation of responsibilities:
                                      v
 +-----------------------------------+ +---------------------------------------+
 | Tenant Namespace: team-a          | | Tenant Namespace: team-b              |
-| - Release, Context, Contract      | | - Release, Context, Contract          |
+| - Release, Context                | | - Release, Context                    |
 | - Connection, Claim               | | - Connection, Claim                   |
 | - Owned OCIRepository             | | - Owned OCIRepository                 |
 | - Owned HelmRepository            | | - Owned HelmRepository                |
@@ -61,8 +61,8 @@ This design rests on a strict separation of responsibilities:
 - `kubocd-ctrl` scopes `Config` informers and RBAC strictly to `MY_POD_NAMESPACE` (`Cache.ByObject` plus namespaced
   `Role/<clusterRoleName>-config`), so a `Config` created in a tenant namespace triggers zero reconciliations and cannot
   invalidate the package cache.
-- When `controller.featureGates.connections` is `false` (default), `helm/kubocd-ctrl` omits all 22 `connections`,
-  `claims`, `contracts`, and `clustercontracts` permission tuples (leaving **30** `ClusterRole` tuples), and the
+- When `controller.featureGates.connections` is `false` (default), `helm/kubocd-ctrl` omits all 18 `connections`,
+  `claims`, and `clustercontracts` permission tuples (leaving **30** `ClusterRole` tuples), and the
   controller skips those indexers, watches, reconcilers, and deletion listings, failing closed
   (`ConnectionsGateDisabled`) before any API call if a package or `Release` references connection features.
 - `kubocd-ctrl` sets `automountServiceAccountToken: false` on its `ServiceAccount` and explicitly sets
@@ -89,10 +89,10 @@ This design rests on a strict separation of responsibilities:
     **`Release.metadata.namespace`** even when the reference comes from a shared `Context`.
   - `Package.inputs[].connectionRef` uses the structured `{namespace, name}` form only (`/` is rejected in `name`).
   - Cross-namespace `inputs[].releaseRef` and cross-namespace contract-only discovery are rejected.
-- **Live `ClusterContract` integrity**: For any cross-namespace `Connection`, after `AllowsNamespace` succeeds, KuboCD
-  requires `Connection.IsReady()` (`Phase == READY` and `ObservedGeneration == Generation`), resolves the live contract
-  via `findContract` requiring a `ClusterContract` (blocking shadowing by a provider-local `Contract`), and validates
-  current `spec.values` against the live `ClusterContract` schema.
+- **Live `ClusterContract` integrity**: Every `Connection` requires an existing `READY` `ClusterContract` (even when
+  `spec.values` is empty). For any cross-namespace `Connection`, after `AllowsNamespace` succeeds, KuboCD requires
+  `Connection.IsReady()` (`Phase == READY` and `ObservedGeneration == Generation`), resolves the live `ClusterContract`
+  via `findContract`, and validates current `spec.values` against the live `ClusterContract` schema.
 - **Uniform denial parity**: `AllowsNamespace` runs before checking `spec.contract`, `ContractKind`, `Phase`, or
   `values`. Unauthorized and nonexistent cross-namespace `Connection` targets produce identical `WAIT_ICNX` phase,
   `Ready: False` condition, static `status.message` (`input#<N>: waiting for connection`), and deduplicated
@@ -398,7 +398,7 @@ spec:
 | `ClusterContract` (cluster-scoped)                             | Full control            | Read-only (`get`, `list`, `watch`)                         |
 | `Namespace` lifecycle and deployer SA `RoleBinding`s           | Full control            | No write access                                            |
 | Shared platform `Context` namespaces                           | Full control            | Read-only (or via `defaultContexts` / `allowedNamespaces`) |
-| Tenant `Release`, `Context`, `Connection`, `Contract`, `Claim` | Audit / break-glass     | CRUD on spec in own namespace only (never `*/status`)      |
+| Tenant `Release`, `Context`, `Connection`, `Claim`             | Audit / break-glass     | CRUD on spec in own namespace only (never `*/status`)      |
 | Tenant `OCIRepository`, `HelmRepository`, `HelmRelease`        | Audit / break-glass     | Read-only (`get`, `list`, `watch`) in own namespace        |
 
 See [RBAC Matrix](rbac-matrix.md) for a ready-to-apply `kubocd-tenant-editor` `ClusterRole` template.
@@ -497,17 +497,12 @@ controller:
 7. **Intentional Removal of Unenumerated Global `ClusterConnection` Discovery**: With `ClusterConnection` removed,
    cross-namespace connection discovery by contract name alone is no longer supported. Consumers must address shared
    `Connection`s explicitly by namespace and name, and providers must opt in via `allowedNamespaces`.
-8. **`kubocd render` Live Cross-Namespace `contracts` Read Requirement**: Running `kubocd render` against live
-   cross-namespace `Connection`s performs the same live `ClusterContract` shadow-check (`findContract`) as the
-   controller. This requires caller `get` permission on `contracts` in the provider namespace (in addition to
-   `clustercontracts` and the `Connection`). Users without provider-namespace `contracts` read access should render
-   against offline connection fixtures instead.
-9. **Package Catalog Allowlisting and CLI Trust Contract**: KuboCD provides `Config.spec.packageRedirects`, Flux OCI
+8. **Package Catalog Allowlisting and CLI Trust Contract**: KuboCD provides `Config.spec.packageRedirects`, Flux OCI
    signature verification (`spec.package.verify`), default refusal of direct `insecure: true` OCI sources, and the
    optional `--restrictPackageSources` allowlist (Section 2.9). Approving individual package versions or requiring
    signatures cluster-wide remains a platform admission-policy responsibility. The `kubocd` CLI executes with the
    caller's local and kubeconfig permissions and treats local package manifests as trusted input.
-10. **Disabling `controller.featureGates.connections` After Prior Use**: When `controller.featureGates.connections` is
+9. **Disabling `controller.featureGates.connections` After Prior Use**: When `controller.featureGates.connections` is
     `false`, the controller holds no RBAC on `Connection` or `Claim` objects and skips their cleanup passes. Before
     turning `connections` off on a cluster where Releases previously created managed `Connection` or `Claim` objects,
     drain or delete those objects first (or allow Kubernetes owner-reference garbage collection to remove them when the

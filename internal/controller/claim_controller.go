@@ -116,8 +116,7 @@ func (r *ClaimReconciler) bindingError(ctx context.Context, claim *kv1alpha1.Cla
 		return "", err
 	}
 	if contract == nil {
-		// Without a contract, no requirement can be checked
-		contract = &kv1alpha1.ClusterContract{}
+		return fmt.Sprintf("contract '%s' not found", connection.Spec.Contract), nil
 	} else if contract.GetStatusPhase() != kv1alpha1.ContractPhaseReady {
 		return fmt.Sprintf("contract '%s' is not ready", claim.Spec.Contract), nil
 	}

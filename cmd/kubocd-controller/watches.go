@@ -151,16 +151,13 @@ func selecting(index string, value string) client.ListOption {
 	return &client.ListOptions{FieldSelector: fields.OneTermEqualSelector(index, value)}
 }
 
-// findConnectionFromContract maps a Contract (in its own namespace) or a
-// ClusterContract (cluster-wide) to the Connections that name it.
+// findConnectionFromContract maps a ClusterContract (cluster-wide) to the
+// Connections that name it.
 func findConnectionFromContract(reader client.Reader, logger logr.Logger) handler.MapFunc {
 	return func(ctx context.Context, contract client.Object) []reconcile.Request {
-		options := []client.ListOption{selecting(controller.ContractIndexOnConnection, contract.GetName())}
-		if ns := contract.GetNamespace(); ns != "" {
-			options = append(options, client.InNamespace(ns))
-		}
 		return requestsFromList(ctx, reader, logger, &kubocdv1alpha1.ConnectionList{},
-			"findConnectionFromContract(): Unable to find contract bindings", options...)
+			"findConnectionFromContract(): Unable to find contract bindings",
+			selecting(controller.ContractIndexOnConnection, contract.GetName()))
 	}
 }
 
@@ -204,16 +201,13 @@ func findClaimFromConnection(reader client.Reader, logger logr.Logger) handler.M
 	}
 }
 
-// findClaimFromContract maps a Contract (in its own namespace) or a
-// ClusterContract (cluster-wide) to the Claims that name it and a connection.
+// findClaimFromContract maps a ClusterContract (cluster-wide) to the Claims
+// that name it and a connection.
 func findClaimFromContract(reader client.Reader, logger logr.Logger) handler.MapFunc {
 	return func(ctx context.Context, contract client.Object) []reconcile.Request {
-		options := []client.ListOption{selecting(controller.ClaimIndexOnContract, contract.GetName())}
-		if ns := contract.GetNamespace(); ns != "" {
-			options = append(options, client.InNamespace(ns))
-		}
 		return requestsFromList(ctx, reader, logger, &kubocdv1alpha1.ClaimList{},
-			"findClaimFromContract(): Unable to find claim bindings", options...)
+			"findClaimFromContract(): Unable to find claim bindings",
+			selecting(controller.ClaimIndexOnContract, contract.GetName()))
 	}
 }
 

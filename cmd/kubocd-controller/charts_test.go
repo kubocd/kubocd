@@ -1130,7 +1130,6 @@ func TestChartCRDsMatchConfigCRDBases(t *testing.T) {
 		"configs.kubocd.kubotal.io",
 		"connections.kubocd.kubotal.io",
 		"contexts.kubocd.kubotal.io",
-		"contracts.kubocd.kubotal.io",
 		"releases.kubocd.kubotal.io",
 	}
 	if gotNames := slices.Sorted(maps.Keys(wantCRDs)); !slices.Equal(gotNames, wantNames) {

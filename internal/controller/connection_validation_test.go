@@ -68,9 +68,9 @@ func TestConnectionValidationErrorsDoNotQuoteTheValues(t *testing.T) {
 	}
 	for name, c := range cases {
 		t.Run(name, func(t *testing.T) {
-			contract := &kv1alpha1.Contract{
-				Spec:   kv1alpha1.ContractSpec{Schema: &apiextensionsv1.JSON{Raw: []byte(c.schema)}},
-				Status: kv1alpha1.ContractStatus{Phase: kv1alpha1.ContractPhaseReady},
+			contract := &kv1alpha1.ClusterContract{
+				Spec:   kv1alpha1.ClusterContractSpec{Schema: &apiextensionsv1.JSON{Raw: []byte(c.schema)}},
+				Status: kv1alpha1.ClusterContractStatus{Phase: kv1alpha1.ContractPhaseReady},
 			}
 			err := checkConnection(contract, readyConnection("db", databaseContract, c.values))
 			if err != nil && strings.Contains(err.Error(), canaryPassword[:7]) {
@@ -126,11 +126,6 @@ func TestAContractRefusalReachesTheReleaseWithoutTheValues(t *testing.T) {
 		contractFromTheContext = `"{{ .Context.db.password }}"`
 		notDeclared            = "validation error on values: (root): a property is not declared in the schema"
 	)
-	contract := &kv1alpha1.Contract{
-		ObjectMeta: metav1.ObjectMeta{Name: databaseContract, Namespace: "apps"},
-		Spec:       kv1alpha1.ContractSpec{Schema: &apiextensionsv1.JSON{Raw: []byte(hostSchema)}},
-		Status:     kv1alpha1.ContractStatus{Phase: kv1alpha1.ContractPhaseReady},
-	}
 	clusterContract := &kv1alpha1.ClusterContract{
 		ObjectMeta: metav1.ObjectMeta{Name: databaseContract},
 		Spec:       kv1alpha1.ClusterContractSpec{Schema: &apiextensionsv1.JSON{Raw: []byte(hostSchema)}},
@@ -144,12 +139,10 @@ func TestAContractRefusalReachesTheReleaseWithoutTheValues(t *testing.T) {
 		key      types.NamespacedName
 		want     string
 	}{
-		"Connection refused by its Contract": {databaseContract, propertyFromTheContext,
-			[]client.Object{contract}, connectionKey, notDeclared},
 		"Connection refused by its ClusterContract": {databaseContract, propertyFromTheContext,
 			[]client.Object{clusterContract}, connectionKey, notDeclared},
 		"Connection whose contract is missing": {contractFromTheContext, "",
-			nil, connectionKey, "the Contract or ClusterContract named in spec.contract is missing"},
+			nil, connectionKey, "the ClusterContract named in spec.contract is missing"},
 	}
 	for name, c := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -258,7 +251,7 @@ func TestAnOutputConnectionInErrorComesBeforeAnUncheckedOne(t *testing.T) {
 	if err := testbed.client.Status().Update(context.Background(), b); err != nil {
 		t.Fatal(err)
 	}
-	if got, want := testbed.reconcile(t), "Connection 'b': the Contract or ClusterContract named in spec.contract is missing"; got.status != want {
+	if got, want := testbed.reconcile(t), "Connection 'b': the ClusterContract named in spec.contract is missing"; got.status != want {
 		t.Fatalf("got status %q, want %q", got.status, want)
 	}
 }
@@ -300,13 +293,12 @@ func withStoredMessage(t *testing.T) func(*ReleaseReconciler) {
 	}
 }
 
-// refusingContractReads refuses, as RBAC would, every read of a Contract or a
-// ClusterContract.
+// refusingContractReads refuses, as RBAC would, every read of a ClusterContract.
 func refusingContractReads(base client.WithWatch) client.WithWatch {
 	return interceptor.NewClient(base, interceptor.Funcs{
 		Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
 			switch obj.(type) {
-			case *kv1alpha1.Contract, *kv1alpha1.ClusterContract:
+			case *kv1alpha1.ClusterContract:
 				gvk, err := apiutil.GVKForObject(obj, c.Scheme())
 				if err != nil {
 					return err
@@ -327,11 +319,6 @@ func TestAnOutputConnectionKeepsItsStoredMessageOutOfTheRelease(t *testing.T) {
 		notDeclared            = "validation error on values: (root): a property is not declared in the schema"
 		refused                = ": the API server answered Forbidden, " + objectWithheld
 	)
-	contract := &kv1alpha1.Contract{
-		ObjectMeta: metav1.ObjectMeta{Name: databaseContract, Namespace: "apps"},
-		Spec:       kv1alpha1.ContractSpec{Schema: &apiextensionsv1.JSON{Raw: []byte(hostSchema)}},
-		Status:     kv1alpha1.ContractStatus{Phase: kv1alpha1.ContractPhaseReady},
-	}
 	clusterContract := &kv1alpha1.ClusterContract{
 		ObjectMeta: metav1.ObjectMeta{Name: databaseContract},
 		Spec:       kv1alpha1.ClusterContractSpec{Schema: &apiextensionsv1.JSON{Raw: []byte(hostSchema)}},
@@ -348,7 +335,7 @@ func TestAnOutputConnectionKeepsItsStoredMessageOutOfTheRelease(t *testing.T) {
 		"Release first": {want: notDeclared},
 		"Release after a refused refresh": {refresh: refusingContractReads,
 			refreshStatus: storedMessage,
-			refreshError:  "could not get the Contract" + refused,
+			refreshError:  "could not get the ClusterContract" + refused,
 			want:          notDeclared},
 		"Release after the replacement": {refresh: func(base client.WithWatch) client.WithWatch { return base },
 			refreshStatus: notDeclared,
@@ -356,12 +343,12 @@ func TestAnOutputConnectionKeepsItsStoredMessageOutOfTheRelease(t *testing.T) {
 			want:          notDeclared},
 		"Release whose contract read is refused": {
 			release: []func(*ReleaseReconciler){func(r *ReleaseReconciler) { r.Client = refusingContractReads(r.Client.(client.WithWatch)) }},
-			want:    "could not get the Contract" + refused},
+			want:    "could not get the ClusterContract" + refused},
 	}
 	for name, s := range scenarios {
 		t.Run(name, func(t *testing.T) {
 			manifest := fmt.Sprintf(afterRenderPackage, fmt.Sprintf(outputPackage, databaseContract, kv1alpha1.KindConnection, propertyFromTheContext), "")
-			options := append([]func(*ReleaseReconciler){withConnectionsGate, withObjects(t, readyHelmRelease(), contract.DeepCopy(), clusterContract.DeepCopy()),
+			options := append([]func(*ReleaseReconciler){withConnectionsGate, withObjects(t, readyHelmRelease(), clusterContract.DeepCopy()),
 				withStoredMessage(t)}, s.release...)
 			testbed := newReleaseTestbed(t, manifest, "", afterRenderContext, options...)
 			if s.refresh != nil {
@@ -437,20 +424,18 @@ func TestARefusedRequestOfTheConnectionControllersIsReturnedWithoutTheAnswer(t *
 		return &kv1alpha1.Connection{ObjectMeta: metav1.ObjectMeta{Name: "db", Namespace: "apps"},
 			Spec: kv1alpha1.ConnectionSpec{Contract: contract, Values: values}}
 	}
-	contract := &kv1alpha1.Contract{ObjectMeta: metav1.ObjectMeta{Name: databaseContract, Namespace: "apps"},
-		Spec:   kv1alpha1.ContractSpec{Schema: &apiextensionsv1.JSON{Raw: []byte(hostSchema)}},
-		Status: kv1alpha1.ContractStatus{Phase: kv1alpha1.ContractPhaseReady}}
+	clusterContract := &kv1alpha1.ClusterContract{ObjectMeta: metav1.ObjectMeta{Name: databaseContract},
+		Spec:   kv1alpha1.ClusterContractSpec{Schema: &apiextensionsv1.JSON{Raw: []byte(hostSchema)}},
+		Status: kv1alpha1.ClusterContractStatus{Phase: kv1alpha1.ContractPhaseReady}}
 	const answered = "the API server answered Forbidden, " + objectWithheld
 	cases := map[string]struct {
 		objects []client.Object
 		refused []string
 		want    string
 	}{
-		"Contract of a Connection": {[]client.Object{connection(canaryPassword)},
-			[]string{"Contract"}, "could not get the Contract: " + answered},
 		"ClusterContract of a Connection": {[]client.Object{connection(canaryPassword)},
 			[]string{"ClusterContract"}, "could not get the ClusterContract: " + answered},
-		"status of a Connection": {[]client.Object{connection(databaseContract), contract},
+		"status of a Connection": {[]client.Object{connection(databaseContract), clusterContract},
 			nil, "could not update the Connection status: " + answered},
 	}
 	for name, c := range cases {
@@ -476,4 +461,69 @@ func TestARefusedRequestOfTheConnectionControllersIsReturnedWithoutTheAnswer(t *
 			}
 		})
 	}
+}
+
+func TestEmptyValuesConnectionRequiresReadyClusterContract(t *testing.T) {
+	scheme := runtime.NewScheme()
+	if err := kv1alpha1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	key := types.NamespacedName{Namespace: "apps", Name: "empty-conn"}
+	emptyConn := func() *kv1alpha1.Connection {
+		return &kv1alpha1.Connection{
+			ObjectMeta: metav1.ObjectMeta{Namespace: key.Namespace, Name: key.Name, Generation: 1},
+			Spec:       kv1alpha1.ConnectionSpec{Contract: databaseContract, Values: nil},
+		}
+	}
+
+	t.Run("missing ClusterContract fails closed even with nil values", func(t *testing.T) {
+		cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(emptyConn()).
+			WithStatusSubresource(&kv1alpha1.Connection{}).Build()
+		got := reconcileConnection(t, cl, key)
+		conn := &kv1alpha1.Connection{}
+		if err := cl.Get(context.Background(), key, conn); err != nil {
+			t.Fatal(err)
+		}
+		if conn.Status.Phase != kv1alpha1.ConnectionPhaseError || got.err == nil ||
+			!strings.Contains(conn.Status.Message, "the ClusterContract named in spec.contract is missing") {
+			t.Fatalf("expected ERROR for missing ClusterContract on empty values, got phase=%q msg=%q err=%v",
+				conn.Status.Phase, conn.Status.Message, got.err)
+		}
+	})
+
+	t.Run("unready ClusterContract fails closed even with nil values", func(t *testing.T) {
+		unready := &kv1alpha1.ClusterContract{
+			ObjectMeta: metav1.ObjectMeta{Name: databaseContract},
+			Status:     kv1alpha1.ClusterContractStatus{Phase: kv1alpha1.ContractPhaseError},
+		}
+		cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(emptyConn(), unready).
+			WithStatusSubresource(&kv1alpha1.Connection{}).Build()
+		_ = reconcileConnection(t, cl, key)
+		conn := &kv1alpha1.Connection{}
+		if err := cl.Get(context.Background(), key, conn); err != nil {
+			t.Fatal(err)
+		}
+		if conn.Status.Phase != kv1alpha1.ConnectionPhaseError || !strings.Contains(conn.Status.Message, "contract is not ready") {
+			t.Fatalf("expected ERROR for unready ClusterContract, got phase=%q msg=%q", conn.Status.Phase, conn.Status.Message)
+		}
+	})
+
+	t.Run("ready ClusterContract with optional schema succeeds with nil values", func(t *testing.T) {
+		ready := &kv1alpha1.ClusterContract{
+			ObjectMeta: metav1.ObjectMeta{Name: databaseContract, Generation: 2},
+			Spec:       kv1alpha1.ClusterContractSpec{Schema: &apiextensionsv1.JSON{Raw: []byte(hostSchema)}},
+			Status:     kv1alpha1.ClusterContractStatus{Phase: kv1alpha1.ContractPhaseReady},
+		}
+		cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(emptyConn(), ready).
+			WithStatusSubresource(&kv1alpha1.Connection{}).Build()
+		got := reconcileConnection(t, cl, key)
+		conn := &kv1alpha1.Connection{}
+		if err := cl.Get(context.Background(), key, conn); err != nil {
+			t.Fatal(err)
+		}
+		if got.err != nil || conn.Status.Phase != kv1alpha1.ConnectionPhaseReady ||
+			conn.Status.ContractKind != kv1alpha1.KindClusterContract || conn.Status.ContractGeneration != 2 {
+			t.Fatalf("expected READY Connection with ClusterContract metadata, got status=%+v err=%v", conn.Status, got.err)
+		}
+	})
 }

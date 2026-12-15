@@ -130,29 +130,7 @@ func TestATK1B01ClosedSchemaNoSSRFOrFileRead(t *testing.T) {
 	}
 
 	for name, rawSchema := range payloads {
-		t.Run("contract_and_claim/"+name, func(t *testing.T) {
-			contract := &kv1alpha1.Contract{
-				ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "evil-" + name, UID: types.UID("uid-" + name), ResourceVersion: "1"},
-				Spec: kv1alpha1.ContractSpec{
-					Schema: &apiextensionsv1.JSON{Raw: []byte(rawSchema)},
-				},
-			}
-			cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(contract).WithStatusSubresource(contract).Build()
-			rec := &ContractReconciler{Client: cl, EventRecorder: record.NewFakeRecorder(10), Logger: logr.Discard()}
-			if _, err := rec.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(contract)}); err != nil {
-				t.Fatalf("unexpected reconcile error: %v", err)
-			}
-			updated := &kv1alpha1.Contract{}
-			if err := cl.Get(context.Background(), client.ObjectKeyFromObject(contract), updated); err != nil {
-				t.Fatal(err)
-			}
-			if updated.Status.Phase != kv1alpha1.ContractPhaseError {
-				t.Fatalf("expected ContractPhaseError, got %q", updated.Status.Phase)
-			}
-			if strings.Contains(updated.Status.Message, sentinelCanary) || strings.Contains(updated.Status.Message, sentinelFile) {
-				t.Fatalf("Contract status leaked file oracle: %q", updated.Status.Message)
-			}
-
+		t.Run("clustercontract_and_claim/"+name, func(t *testing.T) {
 			// ClusterContract.spec.schema
 			cc := &kv1alpha1.ClusterContract{
 				ObjectMeta: metav1.ObjectMeta{Name: "cc-" + name, UID: types.UID("ccuid-" + name), ResourceVersion: "1"},
@@ -170,11 +148,14 @@ func TestATK1B01ClosedSchemaNoSSRFOrFileRead(t *testing.T) {
 			if updatedCC.Status.Phase != kv1alpha1.ContractPhaseError {
 				t.Fatalf("expected ClusterContract error, got %q", updatedCC.Status.Phase)
 			}
+			if strings.Contains(updatedCC.Status.Message, sentinelCanary) || strings.Contains(updatedCC.Status.Message, sentinelFile) {
+				t.Fatalf("ClusterContract status leaked file oracle: %q", updatedCC.Status.Message)
+			}
 
-			// Contract.spec.claim.requirements
-			claimContract := &kv1alpha1.Contract{
-				ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "claim-" + name, UID: types.UID("cuid-" + name), ResourceVersion: "1"},
-				Spec: kv1alpha1.ContractSpec{
+			// ClusterContract.spec.claim.requirements
+			claimContract := &kv1alpha1.ClusterContract{
+				ObjectMeta: metav1.ObjectMeta{Name: "claim-" + name, UID: types.UID("cuid-" + name), ResourceVersion: "1"},
+				Spec: kv1alpha1.ClusterContractSpec{
 					Schema: &apiextensionsv1.JSON{Raw: []byte(`{"type":"object"}`)},
 					Claim:  &kv1alpha1.ContractClaim{Requirements: &apiextensionsv1.JSON{Raw: []byte(rawSchema)}},
 				},
@@ -989,11 +970,11 @@ func TestATK1B11ScaleAlgorithmicDoSBounds(t *testing.T) {
 		t.Fatal("expected >8 numeric segments to be rejected")
 	}
 
-	// 3. Contract compilation cache hits on same (Kind, UID, RV) and invalidates on RV bump.
+	// 3. ClusterContract compilation cache hits on same (UID, RV) and invalidates on RV bump.
 	compiledContractCache.reset()
-	contract := &kv1alpha1.Contract{
-		ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "db", UID: "uid-db", ResourceVersion: "10"},
-		Spec:       kv1alpha1.ContractSpec{Schema: &apiextensionsv1.JSON{Raw: []byte(`{"properties":{"host":{"type":"string"}}}`)}},
+	contract := &kv1alpha1.ClusterContract{
+		ObjectMeta: metav1.ObjectMeta{Name: "db", UID: "uid-db", ResourceVersion: "10"},
+		Spec:       kv1alpha1.ClusterContractSpec{Schema: &apiextensionsv1.JSON{Raw: []byte(`{"properties":{"host":{"type":"string"}}}`)}},
 	}
 	_, _, s1, err := resolveContract(contract)
 	if err != nil {
@@ -1049,7 +1030,6 @@ func TestATK1B13ConnectionsGateOffFailClosed(t *testing.T) {
 		switch obj.(type) {
 		case *kv1alpha1.Connection, *kv1alpha1.ConnectionList,
 			*kv1alpha1.Claim, *kv1alpha1.ClaimList,
-			*kv1alpha1.Contract, *kv1alpha1.ContractList,
 			*kv1alpha1.ClusterContract, *kv1alpha1.ClusterContractList:
 			return errors.New("403 Forbidden: connections RBAC not granted")
 		}

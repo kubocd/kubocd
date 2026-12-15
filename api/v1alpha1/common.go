@@ -52,7 +52,6 @@ type Kind string
 
 const KindConnection = Kind("Connection")
 
-const KindContract = Kind("Contract")
 const KindClusterContract = Kind("ClusterContract")
 
 //----------------------------------------------------

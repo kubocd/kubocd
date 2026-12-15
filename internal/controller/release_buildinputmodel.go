@@ -156,8 +156,8 @@ func bimHandleContractConnection(ctx context.Context, idx int, consumerNamespace
 }
 
 // isConnectionEligible checks whether connection is ready for consumerNamespace.
-// Cross-namespace consumption additionally verifies live ClusterContract governance
-// (no shadowing local Contract) and validates current values against that ClusterContract.
+// Cross-namespace consumption additionally verifies live ClusterContract readiness
+// and validates current values against that ClusterContract.
 func isConnectionEligible(ctx context.Context, reader client.Reader, consumerNamespace string, connection *kv1alpha1.Connection) (bool, error) {
 	if !connection.IsReady() {
 		return false, nil
@@ -169,7 +169,7 @@ func isConnectionEligible(ctx context.Context, reader client.Reader, consumerNam
 	if err != nil {
 		return false, err
 	}
-	if contract == nil || contract.GetKind() != kv1alpha1.KindClusterContract {
+	if contract == nil {
 		return false, nil
 	}
 	if err := checkConnection(contract, connection); err != nil {

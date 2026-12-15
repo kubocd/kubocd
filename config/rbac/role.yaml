@@ -40,7 +40,6 @@ rules:
   - claims/status
   - clustercontracts/status
   - connections/status
-  - contracts/status
   verbs:
   - patch
 - apiGroups:
@@ -48,7 +47,6 @@ rules:
   resources:
   - clustercontracts
   - contexts
-  - contracts
   verbs:
   - get
   - list

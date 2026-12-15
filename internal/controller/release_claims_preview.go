@@ -90,7 +90,7 @@ func provisionerPreview(ctx context.Context, reader client.Reader, namespace str
 	if err != nil {
 		return nil, nil, err
 	}
-	contract, err := findContractNamed(ctx, reader, param.Contract, namespace)
+	contract, err := findContractNamed(ctx, reader, param.Contract)
 	if err != nil {
 		return nil, nil, err
 	}

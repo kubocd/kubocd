@@ -410,7 +410,7 @@ var controllerCmd = &cobra.Command{
 		roleStore := rolestore.New(theConfigStore, controllerRootLog.WithName("roleStore"))
 
 		// ---------------------------------------------------------------- EXPERIMENTAL 'connections' feature gate
-		// All Connection/Claim/Contract/ClusterContract indexes, informers, watches, and reconcilers are
+		// All Connection/Claim/ClusterContract indexes, informers, watches, and reconcilers are
 		// registered strictly when the connections feature gate is enabled, keeping default RBAC free of
 		// those API groups.
 		connectionsEnabled := controllerParams.gates[featureGateConnections]
@@ -435,24 +435,6 @@ var controllerCmd = &cobra.Command{
 				})
 			if err != nil {
 				setupLog.Error(err, "Unable to index Connection by Release")
-				os.Exit(1)
-			}
-
-			// ------------------------------------------------------------------------------ Contract controller setup
-
-			contractReconciler := &controller.ContractReconciler{
-				Client: mgr.GetClient(),
-				//nolint:staticcheck // ContractReconciler uses record.EventRecorder for core/v1 events.
-				EventRecorder: mgr.GetEventRecorderFor("contract"),
-				Logger:        controllerRootLog.WithName("contractReconciler"),
-			}
-
-			err = ctrl.NewControllerManagedBy(mgr).
-				For(&kubocdv1alpha1.Contract{}).
-				Named("kubocd-contract-controller").
-				Complete(contractReconciler)
-			if err != nil {
-				setupLog.Error(err, "unable to create controller", "controller", "contract")
 				os.Exit(1)
 			}
 
@@ -486,8 +468,6 @@ var controllerCmd = &cobra.Command{
 			err = ctrl.NewControllerManagedBy(mgr).
 				For(&kubocdv1alpha1.Connection{}).
 				Named("kubocd-connection-controller").
-				Watches(&kubocdv1alpha1.Contract{}, handler.EnqueueRequestsFromMapFunc(
-					findConnectionFromContract(mgr.GetClient(), controllerRootLog))).
 				Watches(&kubocdv1alpha1.ClusterContract{}, handler.EnqueueRequestsFromMapFunc(
 					findConnectionFromContract(mgr.GetClient(), controllerRootLog))).
 				Complete(connectionReconciler)
@@ -515,8 +495,6 @@ var controllerCmd = &cobra.Command{
 				Named("kubocd-claim-controller").
 				Watches(&kubocdv1alpha1.Connection{}, handler.EnqueueRequestsFromMapFunc(
 					findClaimFromConnection(mgr.GetClient(), controllerRootLog))).
-				Watches(&kubocdv1alpha1.Contract{}, handler.EnqueueRequestsFromMapFunc(
-					findClaimFromContract(mgr.GetClient(), controllerRootLog))).
 				Watches(&kubocdv1alpha1.ClusterContract{}, handler.EnqueueRequestsFromMapFunc(
 					findClaimFromContract(mgr.GetClient(), controllerRootLog))).
 				Complete(claimReconciler)

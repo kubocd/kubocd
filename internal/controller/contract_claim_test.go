@@ -39,33 +39,22 @@ func TestAnInvalidClaimSectionPutsTheContractInError(t *testing.T) {
 		t.Fatal(err)
 	}
 	claim := &kv1alpha1.ContractClaim{Checks: map[string]string{"dbName": "true"}}
-	contract := &kv1alpha1.Contract{ObjectMeta: metav1.ObjectMeta{Name: "db", Namespace: "apps"}, Spec: kv1alpha1.ContractSpec{Claim: claim}}
 	clusterContract := &kv1alpha1.ClusterContract{ObjectMeta: metav1.ObjectMeta{Name: "db"}, Spec: kv1alpha1.ClusterContractSpec{Claim: claim}}
-	k8sClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(contract, clusterContract).
-		WithStatusSubresource(&kv1alpha1.Contract{}, &kv1alpha1.ClusterContract{}).Build()
+	k8sClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(clusterContract).
+		WithStatusSubresource(&kv1alpha1.ClusterContract{}).Build()
 	recorder := record.NewFakeRecorder(10)
 	ctx := context.Background()
-	if _, err := (&ContractReconciler{Client: k8sClient, EventRecorder: recorder, Logger: logr.Discard()}).
-		Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(contract)}); err != nil {
-		t.Fatal(err)
-	}
 	if _, err := (&ClusterContractReconciler{Client: k8sClient, EventRecorder: recorder, Logger: logr.Discard()}).
 		Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(clusterContract)}); err != nil {
 		t.Fatal(err)
 	}
-	gotContract, gotClusterContract := &kv1alpha1.Contract{}, &kv1alpha1.ClusterContract{}
-	if err := k8sClient.Get(ctx, client.ObjectKeyFromObject(contract), gotContract); err != nil {
-		t.Fatal(err)
-	}
+	gotClusterContract := &kv1alpha1.ClusterContract{}
 	if err := k8sClient.Get(ctx, client.ObjectKeyFromObject(clusterContract), gotClusterContract); err != nil {
 		t.Fatal(err)
 	}
-	for kind, status := range map[string]kv1alpha1.ContractStatus{
-		"Contract": gotContract.Status, "ClusterContract": kv1alpha1.ContractStatus(gotClusterContract.Status),
-	} {
-		if status.Phase != kv1alpha1.ContractPhaseError || !strings.Contains(status.Message, "the check 'dbName' names no requirement") {
-			t.Errorf("%s: got phase %q, message %q", kind, status.Phase, status.Message)
-		}
+	if gotClusterContract.Status.Phase != kv1alpha1.ContractPhaseError ||
+		!strings.Contains(gotClusterContract.Status.Message, "the check 'dbName' names no requirement") {
+		t.Errorf("ClusterContract: got phase %q, message %q", gotClusterContract.Status.Phase, gotClusterContract.Status.Message)
 	}
 }
 

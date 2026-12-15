@@ -92,19 +92,16 @@ func TestAClaimOnAConnectionIsBoundWhenTheConnectionMeetsItsRequirements(t *test
 		"no requirement": {func(_ *kv1alpha1.ClusterContract, _ *kv1alpha1.Connection, claim *kv1alpha1.Claim) {
 			claim.Spec.Requirements = nil
 		}, false, ""},
-		"no contract and no requirement": {func(_ *kv1alpha1.ClusterContract, connection *kv1alpha1.Connection, claim *kv1alpha1.Claim) {
+		"missing contract": {func(_ *kv1alpha1.ClusterContract, connection *kv1alpha1.Connection, claim *kv1alpha1.Claim) {
 			connection.Spec.Values = nil
 			claim.Spec.Requirements = nil
-		}, true, ""},
+		}, true, "contract 'database-v1' not found"},
 		"unmet requirement": {func(_ *kv1alpha1.ClusterContract, _ *kv1alpha1.Connection, claim *kv1alpha1.Claim) {
 			claim.Spec.Requirements = &apiextensionsv1.JSON{Raw: []byte(`{"serverVersion": ">=17"}`)}
 		}, false, "requirement 'serverVersion' is not met by connection 'ext-pg'"},
 		"unknown requirement": {func(_ *kv1alpha1.ClusterContract, _ *kv1alpha1.Connection, claim *kv1alpha1.Claim) {
 			claim.Spec.Requirements = &apiextensionsv1.JSON{Raw: []byte(`{"size": "10Gi"}`)}
 		}, false, "invalid requirements: "},
-		"no contract and a requirement": {func(_ *kv1alpha1.ClusterContract, connection *kv1alpha1.Connection, _ *kv1alpha1.Claim) {
-			connection.Spec.Values = nil
-		}, true, "invalid requirements: "},
 		"missing connection": {func(_ *kv1alpha1.ClusterContract, _ *kv1alpha1.Connection, claim *kv1alpha1.Claim) {
 			claim.Spec.Target.Connection = "other"
 		}, false, "connection 'other' not found"},

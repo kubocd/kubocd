@@ -59,13 +59,13 @@ type mapFunction struct {
 func mapFunctions() map[string]mapFunction {
 	named := metav1.ObjectMeta{Namespace: "apps", Name: watchCanary}
 	return map[string]mapFunction{
-		"findConnectionFromContract": {findConnectionFromContract, &kubocdv1alpha1.Contract{ObjectMeta: named},
+		"findConnectionFromContract": {findConnectionFromContract, &kubocdv1alpha1.ClusterContract{ObjectMeta: metav1.ObjectMeta{Name: watchCanary}},
 			"findConnectionFromContract(): Unable to find contract bindings",
 			controller.ContractIndexOnConnection + "=" + watchCanary},
 		"findClaimFromConnection": {findClaimFromConnection, &kubocdv1alpha1.Connection{ObjectMeta: named},
 			"findClaimFromConnection(): Unable to find claim bindings",
 			controller.ClaimIndexOnTargetConnection + "=" + watchCanary},
-		"findClaimFromContract": {findClaimFromContract, &kubocdv1alpha1.Contract{ObjectMeta: named},
+		"findClaimFromContract": {findClaimFromContract, &kubocdv1alpha1.ClusterContract{ObjectMeta: metav1.ObjectMeta{Name: watchCanary}},
 			"findClaimFromContract(): Unable to find claim bindings",
 			controller.ClaimIndexOnContract + "=" + watchCanary},
 		"findReleaseFromWatchedInputConnection": {findReleaseFromWatchedInputConnection,
@@ -267,12 +267,8 @@ func TestContractWatchesScopeLocalContractsToNamespace(t *testing.T) {
 		object client.Object
 		wantNS string
 	}{
-		{"Connection from local Contract", findConnectionFromContract,
-			&kubocdv1alpha1.Contract{ObjectMeta: metav1.ObjectMeta{Namespace: "team-a", Name: "db"}}, "team-a"},
 		{"Connection from ClusterContract", findConnectionFromContract,
 			&kubocdv1alpha1.ClusterContract{ObjectMeta: metav1.ObjectMeta{Name: "db"}}, ""},
-		{"Claim from local Contract", findClaimFromContract,
-			&kubocdv1alpha1.Contract{ObjectMeta: metav1.ObjectMeta{Namespace: "team-a", Name: "db"}}, "team-a"},
 		{"Claim from ClusterContract", findClaimFromContract,
 			&kubocdv1alpha1.ClusterContract{ObjectMeta: metav1.ObjectMeta{Name: "db"}}, ""},
 	} {

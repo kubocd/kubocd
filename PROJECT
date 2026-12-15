@@ -65,15 +65,6 @@ resources:
   controller: true
   domain: kubotal.io
   group: kubocd
-  kind: Contract
-  path: kubocd/api/v1alpha1
-  version: v1alpha1
-- api:
-    crdVersion: v1
-    namespaced: true
-  controller: true
-  domain: kubotal.io
-  group: kubocd
   kind: Claim
   path: kubocd/api/v1alpha1
   version: v1alpha1

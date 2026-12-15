@@ -60,7 +60,6 @@ rules:
   - apiGroups:
       - kubocd.kubotal.io
     resources:
-      - contracts
       - clustercontracts
     verbs:
       - get
@@ -82,7 +81,6 @@ rules:
       - kubocd.kubotal.io
     resources:
       - connections/status
-      - contracts/status
       - clustercontracts/status
       - claims/status
     verbs:

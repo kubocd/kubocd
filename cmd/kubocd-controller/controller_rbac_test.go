@@ -83,8 +83,9 @@ func controllerAuthorizationExpectations(connections bool) []authorizationExpect
 		rbacRule("discovery.k8s.io", "endpointslices", "get,list,watch,create,update,patch,delete"),
 		rbacRule("kubocd.kubotal.io",
 			"replications,replications/status,clusterconnections,clusterconnections/status,"+
+				"contracts,contracts/status,"+
 				"configs/status,configs/finalizers,contexts/finalizers,contracts/finalizers,clustercontracts/finalizers,"+
-				"connections/finalizers,clusterconnections/finalizers,replications/finalizers,claims/finalizers", "get,update"))
+				"connections/finalizers,clusterconnections/finalizers,replications/finalizers,claims/finalizers", "get,list,watch,patch,update"))
 	var result []authorizationExpectation
 	for _, rule := range inventory {
 		for _, resource := range rule.Resources {

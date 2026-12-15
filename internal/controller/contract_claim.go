@@ -46,7 +46,7 @@ type contractClaim struct {
 
 // resolveContractClaim compiles the claim section of contract. Without one, a claim can hold no requirement.
 // Results for persisted contracts with UID and ResourceVersion are cached in a bounded LRU.
-func resolveContractClaim(contract kv1alpha1.ContractFacade) (*contractClaim, error) {
+func resolveContractClaim(contract *kv1alpha1.ClusterContract) (*contractClaim, error) {
 	if key, ok := cacheKeyForContract(contract); ok {
 		if cached, hit := compiledContractClaimCache.get(key); hit {
 			return cached.claim, cached.err
@@ -58,7 +58,7 @@ func resolveContractClaim(contract kv1alpha1.ContractFacade) (*contractClaim, er
 	return compileContractClaim(contract)
 }
 
-func compileContractClaim(contract kv1alpha1.ContractFacade) (*contractClaim, error) {
+func compileContractClaim(contract *kv1alpha1.ClusterContract) (*contractClaim, error) {
 	claim := contract.GetClaim()
 	raw := []byte(`{ "properties": {} }`)
 	checks := map[string]string{}

@@ -105,7 +105,7 @@ spec:
                 format: int64
                 type: integer
               contractKind:
-                description: Contract or ClusterContract. For user usage
+                description: ClusterContract. For user usage
                 type: string
               message:
                 type: string
