@@ -85,7 +85,8 @@ func controllerAuthorizationExpectations(connections bool) []authorizationExpect
 			"replications,replications/status,clusterconnections,clusterconnections/status,"+
 				"contracts,contracts/status,"+
 				"configs/status,configs/finalizers,contexts/finalizers,contracts/finalizers,clustercontracts/finalizers,"+
-				"connections/finalizers,clusterconnections/finalizers,replications/finalizers,claims/finalizers", "get,list,watch,patch,update"))
+				"connections/finalizers,clusterconnections/finalizers,replications/finalizers,claims/finalizers",
+			"get,list,watch,patch,update"))
 	var result []authorizationExpectation
 	for _, rule := range inventory {
 		for _, resource := range rule.Resources {

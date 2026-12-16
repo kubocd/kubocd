@@ -58,14 +58,15 @@ type mapFunction struct {
 
 func mapFunctions() map[string]mapFunction {
 	named := metav1.ObjectMeta{Namespace: "apps", Name: watchCanary}
+	clusterContract := &kubocdv1alpha1.ClusterContract{ObjectMeta: metav1.ObjectMeta{Name: watchCanary}}
 	return map[string]mapFunction{
-		"findConnectionFromContract": {findConnectionFromContract, &kubocdv1alpha1.ClusterContract{ObjectMeta: metav1.ObjectMeta{Name: watchCanary}},
+		"findConnectionFromContract": {findConnectionFromContract, clusterContract,
 			"findConnectionFromContract(): Unable to find contract bindings",
 			controller.ContractIndexOnConnection + "=" + watchCanary},
 		"findClaimFromConnection": {findClaimFromConnection, &kubocdv1alpha1.Connection{ObjectMeta: named},
 			"findClaimFromConnection(): Unable to find claim bindings",
 			controller.ClaimIndexOnTargetConnection + "=" + watchCanary},
-		"findClaimFromContract": {findClaimFromContract, &kubocdv1alpha1.ClusterContract{ObjectMeta: metav1.ObjectMeta{Name: watchCanary}},
+		"findClaimFromContract": {findClaimFromContract, clusterContract,
 			"findClaimFromContract(): Unable to find claim bindings",
 			controller.ClaimIndexOnContract + "=" + watchCanary},
 		"findReleaseFromWatchedInputConnection": {findReleaseFromWatchedInputConnection,

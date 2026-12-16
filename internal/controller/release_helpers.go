@@ -29,6 +29,7 @@ import (
 	"kubocd/internal/kubopackage"
 	"kubocd/internal/misc"
 	"kubocd/internal/tmpl"
+	"slices"
 
 	"github.com/go-logr/logr"
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
@@ -97,9 +98,10 @@ func ComputeContext(ctx context.Context, k8sClient client.Client, release *kv1al
 		isPlatformDefault bool
 	}
 
+	defaultContexts := store.GetDefaultContexts()
 	contextList := make([]contextEntry, 0, 3)
 	if !release.Spec.SkipDefaultContext {
-		for _, defCtx := range store.GetDefaultContexts() {
+		for _, defCtx := range defaultContexts {
 			contextList = append(contextList, contextEntry{ref: defCtx, isPlatformDefault: true})
 		}
 		for _, nsContextName := range store.GetDefaultNamespaceContexts() {
@@ -114,7 +116,10 @@ func ComputeContext(ctx context.Context, k8sClient client.Client, release *kv1al
 		if ref.Namespace == "" {
 			ref.Namespace = release.GetNamespace()
 		}
-		contextList = append(contextList, contextEntry{ref: ref})
+		contextList = append(contextList, contextEntry{
+			ref:               ref,
+			isPlatformDefault: slices.Contains(defaultContexts, ref),
+		})
 	}
 	effectiveContextList := make([]kv1alpha1.NamespacedName, 0, len(contextList))
 	resultContext := defaultContext

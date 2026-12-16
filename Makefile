@@ -33,8 +33,8 @@ REGISTRY ?= ""
 # The product VERSIONS below are intentionally NOT overridable from dev.env or from environment.
 # They are code-bound and git-controlled (see the ':=' assignment type).
 
-APP_VERSION := v0.5.0
-HELM_VERSION := v0.5.0
+APP_VERSION := v0.6.0
+HELM_VERSION := v0.6.0
 
 IMG_REPO := $(REGISTRY)/exec/kubocd
 

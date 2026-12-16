@@ -3,10 +3,10 @@
 - BREAKING: The `Replication` CRD, `ReplicationReconciler`, `controller.featureGates.replications` Helm value, and all
   `secrets`, `configmaps`, `replications`, and `replications/status` RBAC rules are removed from both
   `config/rbac/role.yaml` and `helm/kubocd-ctrl`. `kubocd-ctrl` `Config` RBAC and informer watches are narrowed to the
-  installation namespace (`Role/<clusterRoleName>-config` / `Role/config-reader-role`), and the 22
-  `connections`/`claims`/`contracts`/`clustercontracts` RBAC tuples (plus their Go indexers, watches, reconcilers, and
+  installation namespace (`Role/<clusterRoleName>-config` / `Role/config-reader-role`), and the 18
+  `connections`/`claims`/`clustercontracts` RBAC tuples (plus their Go indexers, watches, reconcilers, and
   deletion passes) are gated behind `controller.featureGates.connections` (default `false`). Default `kubocd-ctrl` RBAC
-  is now **30** `ClusterRole` tuples (**52** with `connections: true`) plus **6** installation-namespace `Role` tuples
+  is now **30** `ClusterRole` tuples (**48** with `connections: true`) plus **6** installation-namespace `Role` tuples
   (`leases` and `configs`), with zero `Secret`, `ConfigMap`, `Pod`, or `Namespace` permissions.
 - BREAKING: The `ClusterConnection` CRD, controller, RBAC, and CLI support are removed. Cross-namespace service sharing
   is replaced by namespaced `Connection` resources with `spec.allowedNamespaces` (private to their own namespace by
@@ -15,12 +15,13 @@
   authorized against `Release.metadata.namespace`) or structured `{namespace, name}` in `Package.inputs[].connectionRef`
   (`/` rejected in `name`). Cross-namespace `inputs[].releaseRef` and cross-namespace contract-only lookups are
   rejected.
-- BREAKING: Cross-namespace `Connection` consumption requires a live `ClusterContract` (local `Contract` shadowing is
-  rejected) and live schema validation against current `spec.values`. `ConnectionStatus` gains `observedGeneration`,
-  clears stale `contractKind`/`contractGeneration` when no contract exists, and `Connection.IsReady()` verifies both
-  `READY` phase and `observedGeneration == generation`. Unauthorized and nonexistent cross-namespace `Connection`
-  targets report identical `WAIT_ICNX` status (`input#<N>: waiting for connection`), and `MissingConnections` events are
-  deduplicated on status change.
+- BREAKING: The namespaced `Contract` CRD and controller are removed in favor of platform-wide `ClusterContract`
+  resources. Every `Connection` (including one with empty `spec.values`) and `Claim` now requires a live `READY`
+  `ClusterContract` and live schema validation against current `spec.values`. `ConnectionStatus` gains
+  `observedGeneration`, clears stale `contractKind`/`contractGeneration` when no contract exists, and
+  `Connection.IsReady()` verifies both `READY` phase and `observedGeneration == generation`. Unauthorized and
+  nonexistent cross-namespace `Connection` targets report identical `WAIT_ICNX` status
+  (`input#<N>: waiting for connection`), and `MissingConnections` events are deduplicated on status change.
 - BREAKING: Cross-namespace sharing of Release-managed output `Connection`s is authorized exclusively by the `Release`
   owner via `Release.spec.outputAllowedNamespaces` (private by default, never set by `Package.outputs`). Grant
   reductions synchronize early before deletion handling, `Suspended`, duration validation, and `WAIT_*` checks (failing
@@ -29,9 +30,10 @@
   `metav1.IsControlledBy`, UID-keyed output indexing, and UID preconditions on patches, status updates, and deletes.
 - BREAKING: `Context` resources gain `spec.allowedNamespaces` (private by default, exact DNS-1123 namespace names).
   Cross-namespace `Context` reads are enforced in both `Release` context merging (`ComputeContext`, with an explicit
-  exemption for platform `Config.spec.defaultContexts`) and `Context` inheritance (`spec.parents` and `parentCycle`
-  traversal), with uniform `not found or not accessible` errors and clearing of stale child `status.context` on missing
-  or revoked parents. `helm/kubocd-ctrl` supports `allowedNamespaces` under `.Values.contexts[]`.
+  exemption for platform `Config.spec.defaultContexts` whether merged implicitly or also named in `Release.spec.contexts`)
+  and `Context` inheritance (`spec.parents` and `parentCycle` traversal), with uniform `not found or not accessible`
+  errors and clearing of stale child `status.context` on missing or revoked parents. `helm/kubocd-ctrl` supports
+  `allowedNamespaces` under `.Values.contexts[]`.
 - BREAKING: `Package.conditions`, `ReleasePhaseWaitConditions` (`WAIT_COND`), `--conditionCelCostLimit`,
   `--conditionCelTimeout`, and `--skipConditions` are removed, eliminating the last `Secret`/`ConfigMap` read path from
   the controller.
@@ -100,7 +102,7 @@
 - `ConfigSpec` duration fields are converted to `v1alpha1.Duration`, all duration fields add ratcheted CEL validation
   (`optionalOldSelf`) preserving finalizer removal on pre-`v0.6.0` invalid objects (`Release.spec.moduleOverrides`
   accepts at most `128` entries whose `timeout` and `interval` must use `ms`, `s`, `m`, or `h` units), and
-  `Contract`/`ClusterContract` status patches use UID and `ResourceVersion` preconditions.
+  `ClusterContract` status patches use UID and `ResourceVersion` preconditions.
 - Untrusted OCI package archives stage privately (`0700`), validate `original.yaml`/`status.yaml` and every module
   `Chart.yaml` `(name, version)` before creating `HelmRepository`, rebuild `index.yaml` locally with strictly relative
   local chart filenames in `index.yaml` `urls` and SHA-256 digests, serve strictly `/hr/<ns>/<release>/<digest>/` while
@@ -118,7 +120,7 @@
   `html`, `js`, `urlquery`, and regular expressions (at most `2048` compiled instructions), and `Release.status.usage`
   and `printDescription` are bounded in size. `RoleStore` lookups cost `O(1)` in the requester namespace and
   `O(|trustedRoleNamespaces|)` across namespaces, `Context` parent graphs fail fatally on cycles and are bounded to a
-  depth of `32` and `256` nodes (recoverable errors), and `Contract`/`ClusterContract` schemas and CEL expressions are
+  depth of `32` and `256` nodes (recoverable errors), and `ClusterContract` schemas and CEL expressions are
   cached.
 - `kubocd-wh` sets `automountServiceAccountToken: false` by default on both `ServiceAccount` and `Deployment` (enabling
   it only when `webhook.metrics.enabled && webhook.metrics.secured`), fixes `cert-manager.io/inject-ca-from` to
@@ -169,6 +171,11 @@
 - Added `SECURITY.md`, `docs/security/trust-model.md` (including mandatory Flux lockdown flags, an operator egress
   `NetworkPolicy` sample, and a native Kubernetes `ValidatingAdmissionPolicy` recipe), `docs/security/rbac-matrix.md`,
   and `docs/security/anssi-compliance.md`.
+- Schema defaulting honors object-level `default` values with deep copies after recursion depth and node-count guards,
+  applying the object-level default instead of child property defaults when an entire object property is omitted (`#39`),
+  removed package modules delete orphaned child `HelmRelease`s cleanly (`#40`), and `Package.extensions` plus
+  `kubocd package --config` / `--configMediaType` / `--artifactType` are supported with `0600` file permissions and a
+  `1 MiB` regular-file config limit (`#41`).
 
 ## Upgrading from v0.5.0
 
@@ -215,9 +222,9 @@ Follow these steps **in order** before upgrading `kubocd-ctrl` to `v0.6.0`:
      `kubectl -n <ns> patch deployment <name> --type=json -p='[{"op":"replace","path":"/spec/strategy","value":{"type":"Recreate"}}]'`
      beforehand because Kubernetes SSA ignores `null` on non-atomic struct fields.
    - If you maintain custom controller RBAC, move `kubocd.kubotal.io/configs` (`get`, `list`, `watch`) from the
-     `ClusterRole` into a namespaced `Role` in the installation namespace (`<clusterRoleName>-config`), and omit
-     `connections*`, `claims*`, `contracts*`, and `clustercontracts*` unless
-     `controller.featureGates.connections: true`.
+     `ClusterRole` into a namespaced `Role` in the installation namespace (`<clusterRoleName>-config`), remove any
+     namespaced `Contract` resources (converting them to `ClusterContract`), and omit `connections*`, `claims*`, and
+     `clustercontracts*` unless `controller.featureGates.connections: true`.
    - If you previously ran with `connections: true` and are switching to `connections: false`, drain or delete
      Release-owned `Connection` and `Claim` resources beforehand.
    - On shared multi-tenant clusters, list approved package repositories in `config.content.allowedPackageSources` and
@@ -241,9 +248,10 @@ Follow these steps **in order** before upgrading `kubocd-ctrl` to `v0.6.0`:
      and retains any prior `podSecurityContext` or `metrics.secured` overrides.
    - Pre-existing `Connection` objects lack `status.observedGeneration` prior to their first `v0.6.0` reconciliation, so
      consuming `Release`s briefly enter `WAIT_ICNX` until `ConnectionReconciler` rewrites `status.observedGeneration`.
-8. **Delete the removed CRDs** once zero legacy objects remain:
+8. **Delete the removed CRDs** once zero legacy objects remain (note that any `Connection` previously referencing a
+   namespaced `Contract` now binds by name to a `ClusterContract` or enters `ERROR` until one exists):
    ```bash
-   kubectl delete crd replications.kubocd.kubotal.io clusterconnections.kubocd.kubotal.io
+   kubectl delete crd replications.kubocd.kubotal.io clusterconnections.kubocd.kubotal.io contracts.kubocd.kubotal.io
    ```
 
 # v0.5.0
