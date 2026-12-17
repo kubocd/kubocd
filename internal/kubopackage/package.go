@@ -33,6 +33,17 @@ import (
 	"k8s.io/apimachinery/pkg/util/validation"
 )
 
+const (
+	// MaxTemplateHeaderBytes caps Package.templateHeader size to prevent AST duplication blowups.
+	MaxTemplateHeaderBytes = 64 << 10
+	// MaxPackageUsageEntries caps the number of entries in Package.usage.
+	MaxPackageUsageEntries = 64
+	// MaxPackageModules caps the number of modules in Package.modules.
+	MaxPackageModules = 128
+	// MaxPackageParsedTemplateBytes caps cumulative parsed template bytes (including header expansion) per package.
+	MaxPackageParsedTemplateBytes = 4 << 20
+)
+
 // ErrNamespaceBoundary identifies a package or HelmRelease spec violating namespace or chart-source boundaries.
 var ErrNamespaceBoundary = errors.New("namespace boundary violation")
 
@@ -108,7 +119,10 @@ type Package struct {
 	// Data owned by other tools, keyed by their domain. Carried in the package, never read by KuboCD.
 	Extensions map[string]interface{} `json:"extensions,omitempty"`
 	// ------------------- Private part
-	templates *packageTemplates
+	templates           *packageTemplates
+	paramSchema         *kuboschema.Schema
+	contextSchema       *kuboschema.Schema
+	parsedTemplateBytes int
 }
 
 type ChartRef struct {
@@ -151,23 +165,49 @@ func (pck *Package) Groom(configSore configstore.ConfigStore, functions tmpl.Fun
 	if !misc.ValidateK8sName(pck.Name) {
 		return fmt.Errorf("invalid 'name'. Must contain only alphanumeric characters, dashes and underscores")
 	}
+	if len(pck.TemplateHeader) > MaxTemplateHeaderBytes {
+		return fmt.Errorf("'templateHeader' exceeds maximum size of %d bytes", MaxTemplateHeaderBytes)
+	}
+	if len(pck.Usage) > MaxPackageUsageEntries {
+		return fmt.Errorf("'usage' exceeds maximum of %d entries", MaxPackageUsageEntries)
+	}
+	if len(pck.Modules) > MaxPackageModules {
+		return fmt.Errorf("'modules' exceeds maximum of %d entries", MaxPackageModules)
+	}
 	var err error
+	pck.paramSchema = nil
+	pck.contextSchema = nil
+	pck.parsedTemplateBytes = 0
 	if pck.Schema == nil {
 		pck.Schema = &PackageSchema{}
 	}
 	if pck.Schema.Parameters != nil {
-		pck.Schema.Parameters, err = kuboschema.Kubo2openAPI(pck.Schema.Parameters, false)
+		pck.paramSchema, err = kuboschema.Kubo2openAPISchema(pck.Schema.Parameters, false)
 		if err != nil {
 			return fmt.Errorf("invalid 'schema.parameters': %w", err)
 		}
+		if pck.paramSchema != nil {
+			pck.Schema.Parameters = pck.paramSchema.Decoded()
+		} else {
+			pck.Schema.Parameters = nil
+		}
 	} else {
-		pck.Schema.Parameters = noParamSchema
+		pck.paramSchema, err = kuboschema.CompileSchema(noParamSchema)
+		if err != nil {
+			return fmt.Errorf("invalid default 'schema.parameters': %w", err)
+		}
+		pck.Schema.Parameters = pck.paramSchema.Decoded()
 	}
 
 	if pck.Schema.Context != nil {
-		pck.Schema.Context, err = kuboschema.Kubo2openAPI(pck.Schema.Context, true)
+		pck.contextSchema, err = kuboschema.Kubo2openAPISchema(pck.Schema.Context, true)
 		if err != nil {
 			return fmt.Errorf("invalid 'schema.context': %w", err)
+		}
+		if pck.contextSchema != nil {
+			pck.Schema.Context = pck.contextSchema.Decoded()
+		} else {
+			pck.Schema.Context = nil
 		}
 	}
 	if pck.Modules == nil || len(pck.Modules) == 0 {
@@ -205,43 +245,64 @@ func (pck *Package) Groom(configSore configstore.ConfigStore, functions tmpl.Fun
 		}
 	}
 	pck.templates = &packageTemplates{}
-	pck.templates.description, err = tmpl.New("", string(pck.Description), pck.TemplateHeader, functions)
-	if err != nil {
-		return fmt.Errorf("could not parse 'description' template: %w", err)
+	if pck.templates.description, err = pck.parseTextTemplate("description", string(pck.Description), functions); err != nil {
+		return err
 	}
-	pck.templates.roles, err = tmpl.NewFromAny("", pck.Roles, pck.TemplateHeader, functions)
-	if err != nil {
-		return fmt.Errorf("could not parse 'roles' template: %w", err)
+	if pck.templates.roles, err = pck.parseAnyTemplate("roles", pck.Roles, functions); err != nil {
+		return err
 	}
-	pck.templates.dependencies, err = tmpl.NewFromAny("", pck.Dependencies, pck.TemplateHeader, functions)
-	if err != nil {
-		return fmt.Errorf("could not parse 'dependencies' template: %w", err)
+	if pck.templates.dependencies, err = pck.parseAnyTemplate("dependencies", pck.Dependencies, functions); err != nil {
+		return err
 	}
 	pck.templates.usage = make(map[string]tmpl.Tmpl)
 	for _, key := range slices.Sorted(maps.Keys(pck.Usage)) {
-		pck.templates.usage[key], err = tmpl.New("", string(pck.Usage[key]), pck.TemplateHeader, functions)
+		pck.templates.usage[key], err = pck.parseTextTemplate(fmt.Sprintf("usage[%s]", key), string(pck.Usage[key]), functions)
 		if err != nil {
-			return fmt.Errorf("could not parse 'usage[%s]' template: %w", key, err)
+			return err
 		}
 	}
-
-	pck.templates.inputs, err = tmpl.NewFromAny("", pck.Inputs, pck.TemplateHeader, functions)
-	if err != nil {
-		return fmt.Errorf("could not parse 'inputs' template: %w", err)
+	if pck.templates.inputs, err = pck.parseAnyTemplate("inputs", pck.Inputs, functions); err != nil {
+		return err
 	}
-
-	pck.templates.outputs, err = tmpl.NewFromAny("", pck.Outputs, pck.TemplateHeader, functions)
-	if err != nil {
-		return fmt.Errorf("could not parse 'outputs' template: %w", err)
+	if pck.templates.outputs, err = pck.parseAnyTemplate("outputs", pck.Outputs, functions); err != nil {
+		return err
 	}
-
-	pck.templates.provisioners, err = tmpl.NewFromAny("", pck.Provisioners, pck.TemplateHeader, functions)
-	if err != nil {
-		return fmt.Errorf("could not parse 'provisioners' template: %w", err)
+	if pck.templates.provisioners, err = pck.parseAnyTemplate("provisioners", pck.Provisioners, functions); err != nil {
+		return err
 	}
 
 	// NB We can't test intra-module dependencies here, as it is a template. Will be checked after rendering
 	return nil
+}
+
+func (pck *Package) chargeParsedTemplate(t tmpl.Tmpl) error {
+	pck.parsedTemplateBytes += tmpl.ParsedSourceBytes(t)
+	if pck.parsedTemplateBytes > MaxPackageParsedTemplateBytes {
+		return fmt.Errorf("package templates exceed maximum cumulative parsed size of %d bytes", MaxPackageParsedTemplateBytes)
+	}
+	return nil
+}
+
+func (pck *Package) parseTextTemplate(field, text string, functions tmpl.Functions) (tmpl.Tmpl, error) {
+	t, err := tmpl.New("", text, pck.TemplateHeader, functions)
+	if err != nil {
+		return nil, fmt.Errorf("could not parse '%s' template: %w", field, err)
+	}
+	if err := pck.chargeParsedTemplate(t); err != nil {
+		return nil, err
+	}
+	return t, nil
+}
+
+func (pck *Package) parseAnyTemplate(field string, value interface{}, functions tmpl.Functions) (tmpl.Tmpl, error) {
+	t, err := tmpl.NewFromAny("", value, pck.TemplateHeader, functions)
+	if err != nil {
+		return nil, fmt.Errorf("could not parse '%s' template: %w", field, err)
+	}
+	if err := pck.chargeParsedTemplate(t); err != nil {
+		return nil, err
+	}
+	return t, nil
 }
 
 type packageTemplates struct {

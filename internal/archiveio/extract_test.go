@@ -22,6 +22,7 @@ import (
 	"compress/gzip"
 	"context"
 	"os"
+	"strings"
 	"testing"
 )
 
@@ -88,5 +89,87 @@ func TestPAXGlobalHeaderArchiveAccepted(t *testing.T) {
 	md, err := ExtractChartMetadata(ctx, bytes.NewReader(raw.Bytes()))
 	if err != nil || !bytes.Equal(md, chartYAML) {
 		t.Fatalf("ExtractChartMetadata rejected PAXGlobalHeader archive: got %q (%v)", md, err)
+	}
+}
+
+func TestExtractChartMetadataEnforcesSingleTopLevelDirectory(t *testing.T) {
+	buildArchive := func(t *testing.T, entries []struct {
+		name string
+		dir  bool
+		body string
+	}) []byte {
+		t.Helper()
+		var raw bytes.Buffer
+		gz := gzip.NewWriter(&raw)
+		tw := tar.NewWriter(gz)
+		for _, e := range entries {
+			tf := byte(tar.TypeReg)
+			mode := int64(0o644)
+			size := int64(len(e.body))
+			if e.dir {
+				tf = tar.TypeDir
+				mode = 0o755
+				size = 0
+			}
+			if err := tw.WriteHeader(&tar.Header{Typeflag: tf, Name: e.name, Mode: mode, Size: size}); err != nil {
+				t.Fatal(err)
+			}
+			if !e.dir {
+				if _, err := tw.Write([]byte(e.body)); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		if err := tw.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if err := gz.Close(); err != nil {
+			t.Fatal(err)
+		}
+		return raw.Bytes()
+	}
+
+	ctx := context.Background()
+
+	// Valid single-root archive with explicit top-level directory entry succeeds.
+	valid := buildArchive(t, []struct {
+		name string
+		dir  bool
+		body string
+	}{
+		{name: "mychart/", dir: true},
+		{name: "mychart/Chart.yaml", body: "apiVersion: v2\nname: mychart\nversion: 1.0.0\n"},
+		{name: "mychart/templates/cm.yaml", body: "kind: ConfigMap\n"},
+	})
+	if _, err := ExtractChartMetadata(ctx, bytes.NewReader(valid)); err != nil {
+		t.Fatalf("single-root chart rejected: %v", err)
+	}
+
+	// Multi-root chart archive (a/Chart.yaml + zzz/templates/hidden.yaml) is rejected.
+	multiRoot := buildArchive(t, []struct {
+		name string
+		dir  bool
+		body string
+	}{
+		{name: "a/Chart.yaml", body: "apiVersion: v2\nname: a\nversion: 1.0.0\n"},
+		{name: "zzz/templates/hidden.yaml", body: "kind: ClusterRoleBinding\n"},
+	})
+	if _, err := ExtractChartMetadata(ctx, bytes.NewReader(multiRoot)); err == nil ||
+		!strings.Contains(err.Error(), "multiple top-level directories") {
+		t.Fatalf("expected multi-root chart archive to fail, got %v", err)
+	}
+
+	// Root-level stray file alongside top-level chart directory is rejected.
+	rootFile := buildArchive(t, []struct {
+		name string
+		dir  bool
+		body string
+	}{
+		{name: "a/Chart.yaml", body: "apiVersion: v2\nname: a\nversion: 1.0.0\n"},
+		{name: "Chart.yaml", body: "apiVersion: v2\nname: root\nversion: 1.0.0\n"},
+	})
+	if _, err := ExtractChartMetadata(ctx, bytes.NewReader(rootFile)); err == nil ||
+		!strings.Contains(err.Error(), "top-level chart directory") {
+		t.Fatalf("expected root-level file in chart archive to fail, got %v", err)
 	}
 }

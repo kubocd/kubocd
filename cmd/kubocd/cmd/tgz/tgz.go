@@ -20,11 +20,11 @@ import (
 	"archive/tar"
 	"bytes"
 	"context"
-	"fmt"
 	"io"
 	"kubocd/internal/archiveio"
 	"kubocd/internal/misc"
 	"os"
+	"time"
 )
 
 func UnmarshalDataFromTgz(tgzPath string, fileName string, data interface{},
@@ -123,38 +123,6 @@ func ExtractDataFromTgz(tgzPath string, fileName string, limits ...*archiveio.Li
 	return bb.Bytes(), nil
 }
 
-func AddToArchive(tw *tar.Writer, filePath string, inArchiveName string) error {
-	f, err := os.Open(filePath)
-	if err != nil {
-		return fmt.Errorf("failed to open file '%s': %w", filePath, err)
-	}
-	defer f.Close()
-
-	// Get FileInfo about our file providing file size, mode, etc.
-	info, err := f.Stat()
-	if err != nil {
-		return fmt.Errorf("failed to stat file '%s': %w", filePath, err)
-	}
-	// Create a tar Header from the FileInfo data
-	header, err := tar.FileInfoHeader(info, info.Name())
-	if err != nil {
-		return fmt.Errorf("failed to create header for file '%s': %w", filePath, err)
-	}
-	// https://golang.org/src/archive/tar/common.go?#L626
-	header.Name = inArchiveName
-	// Write file header to the tar archive
-	err = tw.WriteHeader(header)
-	if err != nil {
-		return fmt.Errorf("failed to write tar header for file '%s': %w", filePath, err)
-	}
-	// Copy file content to tar archive
-	_, err = io.Copy(tw, f)
-	if err != nil {
-		return fmt.Errorf("failed to copy file %s to archive: %w", filePath, err)
-	}
-	return nil
-}
-
 func ExtractDataAt(source misc.RootedDir, name, fileName string, limits ...*archiveio.Limits) ([]byte, error) {
 	f, err := source.OpenRegular(name)
 	if err != nil {
@@ -192,6 +160,12 @@ func AddToArchiveAt(tw *tar.Writer, source misc.RootedDir, name, inArchiveName s
 		return err
 	}
 	header.Name = inArchiveName
+	header.Mode = 0o644
+	header.Uid = 0
+	header.Gid = 0
+	header.Uname = ""
+	header.Gname = ""
+	header.ModTime = time.Time{}
 	if err := tw.WriteHeader(header); err != nil {
 		return err
 	}

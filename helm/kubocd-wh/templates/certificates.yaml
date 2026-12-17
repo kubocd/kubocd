@@ -38,14 +38,14 @@ spec:
     name: {{ include "kubocd.webhook.certificateSelfSignedIssuerName" . }}
 {{- else }}
     kind: ClusterIssuer
-    name: {{ .Values.webhook.certificateClusterIssuer }}
+    name: {{ .Values.webhook.certificateClusterIssuer | quote }}
 {{- end }}
   secretName: {{ include "kubocd.webhook.secretName" . }}
 
 
 
 {{- $metrics := .Values.webhook.metrics | default dict }}
-{{ if $metrics.enabled }}
+{{ if and $metrics.enabled $metrics.secured }}
 
 {{ if not $metrics.certificateClusterIssuer }}
 ---
@@ -86,7 +86,7 @@ spec:
     name: {{ include "kubocd.webhook.metrics.certificateSelfSignedIssuerName" . }}
 {{- else }}
     kind: ClusterIssuer
-    name: {{ $metrics.certificateClusterIssuer }}
+    name: {{ $metrics.certificateClusterIssuer | quote }}
 {{- end }}
   secretName: {{ include "kubocd.webhook.metrics.secretName" . }}
 

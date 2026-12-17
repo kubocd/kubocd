@@ -38,6 +38,8 @@ import (
 func init() {
 	dumpOciCmd.PersistentFlags().BoolVar(&ociParams.allowInsecureCredentials,
 		"allowInsecureCredentials", false, oci.CredentialHelp)
+	dumpHrCmd.PersistentFlags().BoolVar(&dumpHrParams.allowInsecureCredentials,
+		"allowInsecureCredentials", false, oci.CredentialHelp)
 	dumpPackageCmd.PersistentFlags().BoolVar(&dumpPackageParams.sourceOptions.AllowInsecureCredentials,
 		"allowInsecureCredentials", false, oci.CredentialHelp)
 	ociParams.archiveLimits = registerArchiveFlags(dumpOciCmd)
@@ -134,9 +136,10 @@ var dumpOciCmd = &cobra.Command{
 // --------------------------------------------------------------------------- dump helmRepo
 
 var dumpHrParams struct {
-	archiveLimits *archiveio.Limits
-	output        string
-	chart         bool
+	allowInsecureCredentials bool
+	archiveLimits            *archiveio.Limits
+	output                   string
+	chart                    bool
 }
 
 func init() {
@@ -167,11 +170,12 @@ var dumpHrCmd = &cobra.Command{
 				return fmt.Errorf("--output is required when --charts is specified")
 			}
 			op := &helmrepo.Operation{
-				ArchiveLimits: dumpHrParams.archiveLimits,
-				WorkDir:       dumpParams.workDir,
-				RepoUrl:       args[0],
-				Output:        dumpHrParams.output,
-				Chart:         dumpHrParams.chart,
+				AllowInsecureCredentials: dumpHrParams.allowInsecureCredentials,
+				ArchiveLimits:            dumpHrParams.archiveLimits,
+				WorkDir:                  dumpParams.workDir,
+				RepoUrl:                  args[0],
+				Output:                   dumpHrParams.output,
+				Chart:                    dumpHrParams.chart,
 			}
 			if len(args) > 1 {
 				op.ChartName = args[1]

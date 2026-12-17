@@ -804,8 +804,8 @@ spec:
               allowedNamespaces:
                 description: |-
                   Namespaces explicitly allowed to read this Context across namespaces (as a Release context or parent Context).
-                  Private to the Context's own namespace when omitted or empty. Automatic injection via Config.spec.defaultContexts
-                  is exempted, whereas explicit Release.spec.contexts entries still require allowedNamespaces.
+                  Private to the Context's own namespace when omitted or empty. Platform-configured Config.spec.defaultContexts
+                  entries are exempted on both automatic injection and explicit Release.spec.contexts references.
                 items:
                   maxLength: 63
                   minLength: 1

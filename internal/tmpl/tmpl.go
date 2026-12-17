@@ -49,8 +49,10 @@ const (
 	// across one Package render pass.
 	maxPackageTicks = 50000
 	// maxPackageRetainedBytes caps cumulative bytes retained by container builders
-	// and string repeat across one Package render pass.
+	// and allocating functions across one Package render pass.
 	maxPackageRetainedBytes = 32 << 20
+	// maxPackageDNSLookups caps total resolveDNS calls across one Package render pass.
+	maxPackageDNSLookups = 16
 	// defaultPackageTimeout is the retryable wall-clock deadline for one Package
 	// render pass.
 	defaultPackageTimeout = 5 * time.Second
@@ -79,8 +81,18 @@ type tmpl struct {
 	tier         templateTier
 	allowDNS     bool
 	header       string
+	sourceBytes  int
 	hasMutator   bool
 	operandCount int
+}
+
+// ParsedSourceBytes returns the total byte length (including templateHeader) parsed
+// into t's Go template AST, or 0 for a zero no-op template.
+func ParsedSourceBytes(t Tmpl) int {
+	if tt, ok := t.(*tmpl); ok && tt != nil {
+		return tt.sourceBytes
+	}
+	return 0
 }
 
 // ReleaseState holds the shared cumulative budgets for rendering all Tier 1
@@ -139,6 +151,7 @@ func (s *ReleaseState) chargeOperands(n int) error {
 type PackageState struct {
 	ticks         int
 	retainedBytes int
+	dnsLookups    int
 	deadline      time.Time
 }
 
@@ -183,6 +196,20 @@ func (s *PackageState) chargeRetained(name string, n int) error {
 		return &limitError{msg: fmt.Sprintf("%s: template execution exceeded the memory budget of %d bytes", name, maxPackageRetainedBytes)}
 	}
 	s.retainedBytes += n
+	return nil
+}
+
+func (s *PackageState) chargeDNSLookup() error {
+	if s == nil {
+		return nil
+	}
+	if err := s.checkDeadline(); err != nil {
+		return err
+	}
+	s.dnsLookups++
+	if s.dnsLookups > maxPackageDNSLookups {
+		return &limitError{msg: fmt.Sprintf("resolveDNS: template execution exceeded the maximum of %d DNS lookups", maxPackageDNSLookups)}
+	}
 	return nil
 }
 
@@ -292,6 +319,7 @@ func New(templateName string, tempText string, header string, functions Function
 	tt := &tmpl{header: header, baseFuncs: functions.funcs, tier: functions.tier, allowDNS: functions.allowDNS}
 	tt.template = template.New(templateName).Option("missingkey=zero").Funcs(functions.funcs)
 	tempText = fmt.Sprintf("%s%s", header, tempText)
+	tt.sourceBytes = len(tempText)
 	tt.template, err = tt.template.Parse(tempText)
 	if err != nil {
 		if place := headerPlace(err, header); place != "" {

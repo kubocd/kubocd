@@ -47,8 +47,8 @@ type ContextSpec struct {
 	Protected bool `json:"protected,omitempty"`
 
 	// Namespaces explicitly allowed to read this Context across namespaces (as a Release context or parent Context).
-	// Private to the Context's own namespace when omitted or empty. Automatic injection via Config.spec.defaultContexts
-	// is exempted, whereas explicit Release.spec.contexts entries still require allowedNamespaces.
+	// Private to the Context's own namespace when omitted or empty. Platform-configured Config.spec.defaultContexts
+	// entries are exempted on both automatic injection and explicit Release.spec.contexts references.
 	// +kubebuilder:validation:Optional
 	AllowedNamespaces AllowedNamespaces `json:"allowedNamespaces,omitempty"`
 

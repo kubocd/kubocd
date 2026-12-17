@@ -206,6 +206,7 @@ func ExtractChartMetadataWithStats(ctx context.Context, input io.Reader, options
 	seenFiles := make(map[string]struct{})
 	seenDirs := make(map[string]struct{})
 	var buf bytes.Buffer
+	topDir := ""
 	found := false
 	for {
 		header, err := reader.Next()
@@ -219,6 +220,9 @@ func ExtractChartMetadataWithStats(ctx context.Context, input io.Reader, options
 		if err != nil {
 			return nil, reader.Stats(), err
 		}
+		if clean == "." {
+			continue
+		}
 		if header.Typeflag == tar.TypeReg &&
 			strings.Count(clean, "/") == 1 && path.Base(clean) == "Chart.yaml" {
 			if found {
@@ -228,6 +232,15 @@ func ExtractChartMetadataWithStats(ctx context.Context, input io.Reader, options
 				return nil, reader.Stats(), err
 			}
 			found = true
+		}
+		first, _, hasSlash := strings.Cut(clean, "/")
+		if !hasSlash && header.Typeflag != tar.TypeDir {
+			return nil, reader.Stats(), fmt.Errorf("chart archive entry %q must be inside a top-level chart directory", clean)
+		}
+		if topDir == "" {
+			topDir = first
+		} else if first != topDir {
+			return nil, reader.Stats(), fmt.Errorf("chart archive contains multiple top-level directories (%q and %q)", topDir, first)
 		}
 	}
 	if !found {

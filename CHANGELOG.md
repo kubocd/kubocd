@@ -62,11 +62,13 @@
   every derived string is capped at `1 MiB`. One state per Release bounds all leaves and connection reference defaults
   (`4 MiB` output, `1024` evaluations, `1024` non-literal function and comparison operands, `16 MiB` allocated and
   `16 MiB` scanned bytes). `actionsAsWritten` fallback parsing is removed.
-- BREAKING: Package templates reject `define`, `template`, `block`, `break`, and `continue`. Each render is capped at
-  `50,000` steps (every action and `range` iteration counts) and `32 MiB` of retained bytes (`set`, `dict`, `list`,
-  `append`, `prepend`, `concat`, `repeat`), a `5s` wall-clock deadline (enforced both during evaluation, including a
-  `3s`-capped lookup context in `resolveDNS`, and immediately after execution) returns a retryable timeout, and every
-  output action is size-checked before formatting.
+- BREAKING: Package templates reject `define`, `template`, `block`, `break`, and `continue`, enforce package bounds
+  (`templateHeader <= 64 KiB`, `usage <= 64`, `modules <= 128`, and cumulative parsed template source `<= 4 MiB`), and
+  run `trimAll` and `uniq` in linear time. Each render is capped at `50,000`
+  steps (every action and `range` iteration counts) and `32 MiB` of retained bytes across all allocating Tier 2 string,
+  formatting, parsing, and container functions, a `5s` wall-clock deadline (enforced both during evaluation, including a
+  `3s`-capped lookup context in `resolveDNS` with RFC-1123 host validation and `<= 16` lookups per render, and
+  immediately after execution) returns a retryable timeout, and every output action is size-checked before formatting.
 - BREAKING: `Release.spec.debug.dumpContext` and `Release.spec.debug.dumpParameters` are disabled by default and require
   platform opt-in (`--allowDebugDumps=true`). When disabled, requesting debug dumps emits a `DebugDumpsDisabled` warning
   event, stale `Status.Context` and `Status.Parameters` dumps are scrubbed at the start of reconciliation, and verbatim
@@ -85,8 +87,12 @@
 - BREAKING: JSON Schemas compile through a closed loader. Local `$ref` values starting with `#/` are supported (resolved
   with the validator's JSON Reference semantics, including percent-encoded pointers, within `1024` expansions and
   `10000` expanded nodes). Cyclic references (including `$ref: "#"`), external `$ref`, `$recursiveRef`, `$dynamicRef`,
-  unknown `$schema` URIs, re-anchoring `$id`/`id` values, and KuboCD markers on or under a `$ref`-bearing schema object
-  or inside a referenced subtree are rejected.
+  unknown `$schema` URIs, re-anchoring `$id`/`id` values, `format: "regex"`, `pattern` / `patternProperties` regular
+  expressions exceeding `4096` bytes or `2048` compiled instructions (maximum `128` regexes per schema), and KuboCD
+  markers on or under a `$ref`-bearing schema object or inside a referenced subtree are rejected. YAML manifest and
+  `Chart.yaml` decoding fail closed on alias amplification, excessive nesting depth, and node limits, and chart `.tgz`
+  archives must share a single top-level chart directory. Generated Flux `OCIRepository`, `HelmRepository`, and
+  `HelmRelease` reconcile intervals enforce a `30s` minimum floor.
 - Added the optional package source allowlist: `--restrictPackageSources` (chart value
   `controller.security.restrictPackageSources`, default `false`, and `kubocd render --restrictPackageSources`) limits
   Release packages to `Config.spec.allowedPackageSources` entries (at most `256`, each an exact ASCII

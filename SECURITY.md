@@ -68,12 +68,13 @@ see:
 
 ## Verifying Release Artifacts
 
-Every `v0.6.x` release publishes Cosign signatures for OCI server images, Helm charts, and `checksums.txt`, plus SPDX
-(`spdx-json`) SBOMs. Verify artifacts before deployment (using `cosign.pub` attached to private releases, or Sigstore
-OIDC identity constraints on public releases):
+Every final `v0.6.x` release publishes Cosign signatures for OCI server images (index and per-arch digests), Helm charts, and
+`checksums.txt`, plus SPDX (`spdx-json`) SBOMs. Verify artifacts before deployment. For private key-signed releases,
+obtain or pin `cosign.pub` (or its SHA-256 fingerprint) out-of-band rather than trusting an unverified key downloaded
+from the same release page. On public releases, enforce Sigstore OIDC identity constraints:
 
 ```bash
-# Private key-signed release (using cosign.pub and checksums.txt.sigstore.json from the GitHub Release):
+# Private key-signed release (using an out-of-band pinned cosign.pub and checksums.txt.sigstore.json):
 cosign verify --insecure-ignore-tlog=true --key cosign.pub <registry>/exec/kubocd@<sha256-digest>
 cosign verify-blob --insecure-ignore-tlog=true --new-bundle-format=false --key cosign.pub --bundle checksums.txt.sigstore.json checksums.txt
 # Public keyless release (Sigstore OIDC + Rekor, matching main workflow_run or tag-dispatched reruns):

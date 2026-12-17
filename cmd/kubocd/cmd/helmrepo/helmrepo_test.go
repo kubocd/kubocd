@@ -70,3 +70,49 @@ func TestHelmContentCacheStaysInWorkDirectory(t *testing.T) {
 			concrete.Settings.ContentCache, expected)
 	}
 }
+
+func TestHelmRepoURLCredentialRedactionAndTLSGate(t *testing.T) {
+	work := t.TempDir()
+
+	// 1. Plain HTTP with embedded userinfo is refused unless AllowInsecureCredentials is true.
+	_, _, err := SetupHelmRepo(&Operation{
+		WorkDir: work,
+		RepoUrl: "http://alice:s3cr3tPass@charts.example.test/repo",
+	}, "plain-http")
+	if err == nil || strings.Contains(err.Error(), "s3cr3tPass") ||
+		!strings.Contains(err.Error(), "--allowInsecureCredentials") {
+		t.Fatalf("expected redacted HTTP credential refusal, got %v", err)
+	}
+
+	// 2. Malformed URL containing unencoded password secret never echoes the secret in errors.
+	_, _, err = SetupHelmRepo(&Operation{
+		WorkDir: work,
+		RepoUrl: "https://alice:s3cr3t%ZZPass@charts.example.test/repo",
+	}, "malformed")
+	if err == nil || strings.Contains(err.Error(), "s3cr3t") {
+		t.Fatalf("malformed URL leaked secret in error: %v", err)
+	}
+
+	// 3. Valid HTTPS URL strips userinfo into origin-bound credentials without leaking into cleanURL.
+	clean, creds, err := sanitizeHelmRepoURL("https://alice:s3cr3tPass@Charts.Example.Test:8443/helm", false)
+	if err != nil {
+		t.Fatalf("sanitizeHelmRepoURL failed: %v", err)
+	}
+	if clean != "https://Charts.Example.Test:8443/helm" || strings.Contains(clean, "s3cr3tPass") {
+		t.Fatalf("clean URL = %q, expected stripped userinfo", clean)
+	}
+	if creds == nil || creds.origin != "https://charts.example.test:8443" ||
+		creds.username != "alice" || creds.password != "s3cr3tPass" {
+		t.Fatalf("unexpected credentials struct: %+v", creds)
+	}
+
+	// 4. Default ports (:443 for https, :80 for http) normalize to identical origins.
+	_, creds443, err := sanitizeHelmRepoURL("https://alice:s3cr3tPass@charts.example.test:443/helm", false)
+	if err != nil || creds443 == nil || creds443.origin != "https://charts.example.test" {
+		t.Fatalf("expected :443 to normalize to https://charts.example.test, got %+v (err=%v)", creds443, err)
+	}
+	_, creds80, err := sanitizeHelmRepoURL("http://alice:s3cr3tPass@charts.example.test:80/helm", true)
+	if err != nil || creds80 == nil || creds80.origin != "http://charts.example.test" {
+		t.Fatalf("expected :80 to normalize to http://charts.example.test, got %+v (err=%v)", creds80, err)
+	}
+}

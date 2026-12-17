@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Unified Cosign signing, SPDX SBOM attestation, checksum bundle signing, and
-# immediate verification for private (keyed, no public Rekor upload) and public
-# (keyless Sigstore OIDC + Rekor) release pipelines.
+# immediate verification for freshly built artifacts in private (keyed, no
+# public Rekor upload) and public (keyless Sigstore OIDC + Rekor) pipelines.
 set -euo pipefail
 
 mode="${MODE:-}"
@@ -11,11 +11,15 @@ ctrl_chart_repo="${CTRL_CHART_REPO:?CTRL_CHART_REPO is required}"
 ctrl_chart_digest="${CTRL_CHART_DIGEST:?CTRL_CHART_DIGEST is required}"
 wh_chart_repo="${WH_CHART_REPO:?WH_CHART_REPO is required}"
 wh_chart_digest="${WH_CHART_DIGEST:?WH_CHART_DIGEST is required}"
-arch_sboms="${ARCH_SBOMS:?ARCH_SBOMS is required}"
+arch_sboms="${ARCH_SBOMS:-}"
 checksums_file="${CHECKSUMS_FILE:-dist/checksums.txt}"
 checksums_bundle="${CHECKSUMS_BUNDLE:-dist/checksums.txt.sigstore.json}"
-skip_sign_blob="${SKIP_SIGN_BLOB:-false}"
 public_key_out="${PUBLIC_KEY_OUT:-dist/cosign.pub}"
+
+if [[ -z "$arch_sboms" ]]; then
+    echo "ERROR: ARCH_SBOMS is required" >&2
+    exit 1
+fi
 
 oci_flags=()
 if [[ -n "${COSIGN_OCI_FLAGS:-}" ]]; then
@@ -64,14 +68,7 @@ case "$mode" in
             --certificate-oidc-issuer="$expected_issuer"
             --certificate-identity="$expected_identity"
         )
-        if [[ "$skip_sign_blob" == "true" && -n "${EXPECTED_BLOB_IDENTITY_REGEXP:-}" ]]; then
-            blob_verify_flags=(
-                --certificate-oidc-issuer="$expected_issuer"
-                --certificate-identity-regexp="${EXPECTED_BLOB_IDENTITY_REGEXP}"
-            )
-        else
-            blob_verify_flags=("${verify_flags[@]}")
-        fi
+        blob_verify_flags=("${verify_flags[@]}")
         ;;
 
     *)
@@ -93,13 +90,13 @@ while IFS= read -r entry; do
         echo "ERROR: invalid ARCH_SBOMS entry: $entry" >&2
         exit 1
     fi
+    cosign sign "${oci_flags[@]+"${oci_flags[@]}"}" "${sign_flags[@]}" "${img_repo}@${arch_digest}"
+    cosign verify "${oci_flags[@]+"${oci_flags[@]}"}" "${verify_flags[@]}" "${img_repo}@${arch_digest}" >/dev/null
     cosign attest "${oci_flags[@]+"${oci_flags[@]}"}" "${sign_flags[@]}" \
         --type spdxjson --predicate "$sbom_path" "${img_repo}@${arch_digest}"
     cosign verify-attestation "${oci_flags[@]+"${oci_flags[@]}"}" "${verify_flags[@]}" \
         --type spdxjson "${img_repo}@${arch_digest}" >/dev/null
 done <<< "$arch_sboms"
 
-if [[ "$skip_sign_blob" != "true" ]]; then
-    cosign sign-blob "${sign_flags[@]}" --bundle "$checksums_bundle" "$checksums_file"
-fi
+cosign sign-blob "${sign_flags[@]}" --bundle "$checksums_bundle" "$checksums_file"
 cosign verify-blob "${blob_verify_flags[@]}" --bundle "$checksums_bundle" "$checksums_file" >/dev/null

@@ -69,8 +69,8 @@ This design rests on a strict separation of responsibilities:
   `automountServiceAccountToken: true` on the controller `Deployment` PodSpec.
 - `kubocd-wh` (`/kubocd-webhook`) runs as a standalone TLS 1.2+ server (`--webhookBindAddress`, default `:9443`) with
   live `certwatcher` hot-reload, bounded request body (`4 MiB`) and HTTP read/write/idle timeouts (`5s/15s/15s/60s`),
-  and `automountServiceAccountToken: false` by default (calling `GetConfigOrDie()` and mounting a token only when
-  `webhook.metrics.enabled && webhook.metrics.secured`).
+  and `automountServiceAccountToken: false` on its `ServiceAccount` (mounting a token on the `Deployment` PodSpec and
+  calling `ctrl.GetConfig()` only when `webhook.metrics.enabled && webhook.metrics.secured`).
 - **Scope clarification**: Zero Secrets RBAC means KuboCD controllers hold no direct Kubernetes API access to `Secret`
   or `ConfigMap` resources. It does **not** make inline `Connection.spec.values`, `Release.status`, rendered
   `HelmRelease.spec.values`, or OCI package artifacts confidential. Runtime credentials must be stored in same-namespace
@@ -171,11 +171,14 @@ This design rests on a strict separation of responsibilities:
 
 - `Release.spec.targetNamespace` (defaulted to `Release.metadata.namespace`) is passed through to
   `HelmRelease.spec.targetNamespace`.
-- Helm deployment fields in `specPatch` (`storageNamespace`, `serviceAccountName`, `dependsOn`, `kubeConfig` including
-  `secretRef` and `configMapRef`, `valuesFrom`, `postRenderers`, and `install.createNamespace`) are passed through to
-  Flux (or future Argo CD drivers).
+- Helm deployment fields in `specPatch` (`releaseName`, `storageNamespace`, `serviceAccountName`, `dependsOn`,
+  `kubeConfig` including `secretRef` and `configMapRef`, `valuesFrom`, `postRenderers`, and `install.createNamespace`)
+  are passed through to Flux (or future Argo CD drivers), while generated `OCIRepository`, `HelmRepository`, and
+  `HelmRelease` reconcile intervals enforce a `30s` minimum floor.
 - `kubocd-wh` remains a stateless `DELETE`-only validating webhook (protecting `Release` and `Context` deletion without
-  blocking `CREATE`/`UPDATE` operations or finalizer cleanup).
+  blocking `CREATE`/`UPDATE` operations or finalizer cleanup). If a tenant sets `spec.protected: true` (or points a
+  `Release` at an unloadable package before initial protection calculation), an administrator decommissioning the
+  namespace can patch `spec.protected: false` on the blocking resource before deleting it.
 
 ### 2.8 Verified Chart Publishing, Bounded Rendering, and Diagnostic Hygiene
 
@@ -218,15 +221,19 @@ This design rests on a strict separation of responsibilities:
     capped at `1 MiB`. One state per Release bounds all leaves and connection reference defaults together: `4 MiB` of
     output, `1024` evaluations, `1024` non-literal function and comparison operands, and `16 MiB` each of allocated and
     scanned bytes. Leaf keys are never templated, and rendered leaves are never parsed again as YAML or JSON.
-  - **Package templates (packager input)**: Each render is capped at `50,000` steps, counting every action and every
-    `range` iteration (fatal). A `5s` wall-clock deadline returns a retryable timeout, so CPU throttling cannot fail a
-    Release permanently. When enabled, `resolveDNS` runs with a deadline-bounded lookup context (`3s` cap within the
-    `5s` render deadline), and a post-execution deadline check ensures trailing slow actions cannot succeed past the
-    `5s` deadline. `set`, `dict`, `list`, `append`, `prepend`, `concat`, and `repeat` share a `32 MiB` retained-bytes
-    budget per render, and every output action is size-checked for cycles, shared subtrees, depth, and the `4 MiB`
-    output limit before Go formats the value. Intrinsic caps apply to `repeat`, `until`, `seq`, `indent`, `set`,
-    `toYaml`, `toJson`, `html`, `js`, `urlquery`, and regular expressions (at most `2048` compiled instructions).
-    Packages remain trusted packager input: shared clusters must restrict them to approved sources (Section 2.9).
+  - **Package templates (packager input)**: Each package enforces `templateHeader <= 64 KiB`, `usage <= 64` entries,
+    `modules <= 128` entries, and cumulative parsed template size `<= 4 MiB`. Each render is capped at `50,000` steps, counting every action and every `range` iteration (fatal). A `5s`
+    wall-clock deadline returns a retryable timeout, so CPU throttling cannot fail a Release permanently. When enabled
+    via `--allowDNSLookups=true`, `resolveDNS` validates RFC-1123 hostnames or IP literals (`<= 253` bytes), caps lookups to
+    `16` per render pass within a `3s` lookup timeout and the `5s` render deadline, and carries a post-execution deadline
+    check (note that enabling `--allowDNSLookups=true` permits packager templates to query CoreDNS, including
+    cross-namespace service names or external domains if egress is open). All allocating Tier 2 string, formatting,
+    parsing, and container functions share a `32 MiB` retained-bytes budget per render, and every output action is
+    size-checked for cycles, shared subtrees, depth, and the `4 MiB` output limit before Go formats the value. Intrinsic
+    caps apply to `repeat`, `until`, `seq`, `indent`, `set`, `uniq`, `toYaml`, `toJson`, `html`, `js`, `urlquery`, and
+    regular expressions in both templates and JSON Schemas (at most `4096` bytes and `2048` compiled instructions, with
+    `format: "regex"` rejected). Packages remain trusted packager input: shared clusters must restrict them to approved
+    sources (Section 2.9).
 - **Ordered orphan cleanup and disabled-by-default debug dumps**: Removed and disabled package modules are uninstalled
   in reverse `dependsOn` order under strict controller ownership (`IsControlledBy` + UID preconditions). Status debug
   dumps (`Release.spec.debug.dumpContext` and `dumpParameters`) are disabled unless the platform enables
@@ -507,3 +514,7 @@ controller:
     turning `connections` off on a cluster where Releases previously created managed `Connection` or `Claim` objects,
     drain or delete those objects first (or allow Kubernetes owner-reference garbage collection to remove them when the
     owning `Release` is deleted).
+10. **Shared `/works` Storage Budget in `v0.6.x`**: Until Stage 2 removes `/works` and `:9090`, `--maxServerPublishedBytes`
+    (`120 MiB` default) is shared across all namespaces to prevent controller pod eviction. On shared multi-tenant
+    clusters, operators should pair `controller.security.restrictPackageSources: true` with per-namespace Kubernetes
+    `ResourceQuota` limits on `count/releases.kubocd.kubotal.io`.

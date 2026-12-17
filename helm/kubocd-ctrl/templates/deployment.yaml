@@ -60,7 +60,7 @@ spec:
       containers:
         - name: controller
           image: {{ include "kubocd.controller.image" . | quote }}
-          imagePullPolicy: {{ $img.pullPolicy | default "IfNotPresent" }}
+          imagePullPolicy: {{ $img.pullPolicy | default "IfNotPresent" | quote }}
           command:
             - /kubocd-controller
           args:
@@ -69,8 +69,8 @@ spec:
             - --rootDataFolder=/works
             - --helmRepoAdvAddr={{ include "kubocd.controller.helm-repository.serviceName" . }}.{{.Release.Namespace}}.svc
             - --helmRepoBindAddr=:9090
-            - --logMode={{ .Values.controller.logger.mode}}
-            - --logLevel={{ .Values.controller.logger.level}}
+            - {{ printf "--logMode=%v" .Values.controller.logger.mode | quote }}
+            - {{ printf "--logLevel=%v" .Values.controller.logger.level | quote }}
             {{- if $metrics.enabled }}
             - --metricsBindAddress=:8443
               {{- if $metrics.secured }}
@@ -98,7 +98,7 @@ spec:
             {{- end }}
             - --maxServerPublishedBytes={{ include "kubocd.controller.maxServerPublishedBytes" . }}
           {{-  range .Values.controller.additionalArgs }}
-            - {{ . }}
+            - {{ . | quote }}
           {{- end }}
           env:
           {{- with .Values.controller.extraEnv }}
@@ -137,7 +137,7 @@ spec:
           securityContext:
             {{- toYaml .Values.controller.containerSecurityContext | nindent 12 }}
           volumeMounts:
-            {{- if $metrics.enabled }}
+            {{- if and $metrics.enabled $metrics.secured }}
             - mountPath: /tmp/k8s-metrics-server/metrics-certs
               name: metrics-certs
               readOnly: true
@@ -148,8 +148,8 @@ spec:
               name: tmp
           {{- if .Values.controller.extraVolumes }}
           {{- range .Values.controller.extraVolumes }}
-            - name: {{ .name }}
-              mountPath: {{ .mountPath }}
+            - name: {{ .name | quote }}
+              mountPath: {{ .mountPath | quote }}
           {{- end }}
           {{- end }}
       automountServiceAccountToken: true
@@ -158,7 +158,7 @@ spec:
       serviceAccountName: {{ include "kubocd.controller.serviceAccountName" . }}
       terminationGracePeriodSeconds: 10
       volumes:
-        {{- if $metrics.enabled }}
+        {{- if and $metrics.enabled $metrics.secured }}
         - name: metrics-certs
           secret:
             items:
@@ -173,15 +173,15 @@ spec:
         {{- end }}
         - name: works
           emptyDir:
-            sizeLimit: {{ .Values.controller.volumeSize.works }}
+            sizeLimit: {{ .Values.controller.volumeSize.works | quote }}
         - name: tmp
           emptyDir:
-            sizeLimit: {{ .Values.controller.volumeSize.tmp }}
+            sizeLimit: {{ .Values.controller.volumeSize.tmp | quote }}
       {{- if .Values.controller.extraVolumes }}
       {{- range .Values.controller.extraVolumes }}
-        - name: {{ .name }}
+        - name: {{ .name | quote }}
           persistentVolumeClaim:
-            claimName: {{ .claimName }}
+            claimName: {{ .claimName | quote }}
       {{- end }}
       {{- end }}
 {{ end }}

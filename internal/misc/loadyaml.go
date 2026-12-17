@@ -45,8 +45,12 @@ func LoadYaml(fileName string, targets ...interface{}) error {
 // fields, and map keys that are the same once converted to strings or that
 // cannot be converted.
 func YamlDecode(content string, target interface{}) error {
-	if err := CheckYAMLKeys([]byte(content)); errors.Is(err, ErrYAMLKeysCollide) || errors.Is(err, ErrYAMLKeyUnsupported) {
-		return fmt.Errorf("the YAML document %w", err)
+	if err := CheckYAMLKeys([]byte(content)); err != nil {
+		if errors.Is(err, ErrYAMLKeysCollide) || errors.Is(err, ErrYAMLKeyUnsupported) ||
+			errors.Is(err, ErrYAMLTooDeep) || errors.Is(err, ErrYAMLTooManyNodes) {
+			return fmt.Errorf("the YAML document %w", err)
+		}
+		return err
 	}
 	err := yaml.UnmarshalStrict([]byte(content), target)
 	if err != nil {

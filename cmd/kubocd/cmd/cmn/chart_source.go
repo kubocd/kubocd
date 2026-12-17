@@ -222,6 +222,9 @@ func walkDependencyFiles(root *os.Root, dir string, visit func(string, dependenc
 		if err != nil {
 			return err
 		}
+		if err := misc.CheckYAMLKeys(content); err != nil {
+			return fmt.Errorf("read chart dependencies %q: %w", name, err)
+		}
 		var data dependencyManifest
 		if err := yaml.Unmarshal(content, &data); err != nil {
 			return fmt.Errorf("read chart dependencies %q: %w", name, err)

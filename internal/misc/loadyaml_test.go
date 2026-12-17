@@ -17,10 +17,12 @@ limitations under the License.
 package misc
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -95,5 +97,32 @@ func TestYamlDecodeRejectsKeysThatAreTheSameAsStrings(t *testing.T) {
 				t.Fatalf("got outcomes %v, want 200 times %q", outcomes, c.want)
 			}
 		})
+	}
+}
+
+func TestYamlDecodeFailsClosedOnAliasAmplificationAndExcessDepth(t *testing.T) {
+	var b strings.Builder
+	b.WriteString("anchor: &a ")
+	b.WriteString(strings.Repeat("x", 16<<10))
+	b.WriteString("\nitems:\n")
+	for range 600 {
+		b.WriteString("  - *a\n")
+	}
+	target := map[string]interface{}{}
+	err := YamlDecode(b.String(), &target)
+	if !errors.Is(err, ErrYAMLTooManyNodes) {
+		t.Fatalf("expected ErrYAMLTooManyNodes on flat alias scalar amplification, got %v", err)
+	}
+
+	var deep strings.Builder
+	for i := range 70 {
+		deep.WriteString(strings.Repeat("  ", i))
+		deep.WriteString("k:\n")
+	}
+	deep.WriteString(strings.Repeat("  ", 70))
+	deep.WriteString("v: 1\n")
+	err = YamlDecode(deep.String(), &target)
+	if !errors.Is(err, ErrYAMLTooDeep) {
+		t.Fatalf("expected ErrYAMLTooDeep on deep YAML nesting, got %v", err)
 	}
 }

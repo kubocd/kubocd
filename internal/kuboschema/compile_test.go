@@ -19,6 +19,7 @@ package kuboschema
 
 import (
 	"fmt"
+	"strings"
 	"testing"
 )
 
@@ -392,6 +393,57 @@ func TestCompileSchemaBansDynamicRefsMarkersWithRefAndKuboPassthrough(t *testing
 		}
 		if _, err := CompileSchema(validDeps); err != nil {
 			t.Fatalf("valid string-array dependencies rejected: %v", err)
+		}
+	})
+
+	t.Run("enforces regex complexity bounds on pattern, patternProperties, and format regex", func(t *testing.T) {
+		const draft07 = "http://json-schema.org/draft-07/schema#"
+		hugeRepeat := strings.Repeat("a{0,1000}", 50)
+		for name, sch := range map[string]map[string]interface{}{
+			"unbounded pattern": {
+				"$schema": draft07,
+				"type":    "object",
+				"properties": map[string]interface{}{
+					"s": map[string]interface{}{"type": "string", "pattern": hugeRepeat},
+				},
+			},
+			"unbounded patternProperties key": {
+				"$schema": draft07,
+				"type":    "object",
+				"patternProperties": map[string]interface{}{
+					hugeRepeat: map[string]interface{}{"type": "string"},
+				},
+			},
+			"format regex": {
+				"$schema": draft07,
+				"type":    "object",
+				"properties": map[string]interface{}{
+					"r": map[string]interface{}{"type": "string", "format": "regex"},
+				},
+			},
+		} {
+			t.Run(name, func(t *testing.T) {
+				if _, err := CompileSchema(sch); err == nil {
+					t.Fatalf("expected %s to be rejected", name)
+				}
+			})
+		}
+
+		validPattern := map[string]interface{}{
+			"$schema": draft07,
+			"type":    "object",
+			"properties": map[string]interface{}{
+				"dns": map[string]interface{}{
+					"type":    "string",
+					"pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$",
+				},
+			},
+			"patternProperties": map[string]interface{}{
+				"^x-": map[string]interface{}{"type": "string"},
+			},
+		}
+		if _, err := CompileSchema(validPattern); err != nil {
+			t.Fatalf("valid bounded pattern schema rejected: %v", err)
 		}
 	})
 }

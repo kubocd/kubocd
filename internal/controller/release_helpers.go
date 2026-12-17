@@ -30,6 +30,7 @@ import (
 	"kubocd/internal/misc"
 	"kubocd/internal/tmpl"
 	"slices"
+	"time"
 
 	"github.com/go-logr/logr"
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
@@ -179,6 +180,25 @@ func buildConditionStatusByType(conditions []metav1.Condition, repoKind string, 
 	return statusByType
 }
 
+// MinReconcileInterval is the minimum interval applied to generated Flux OCIRepository,
+// HelmRepository, and HelmRelease objects so tenant durations such as 1ms cannot trigger
+// continuous polling storms against shared Flux workers or upstream registries.
+const MinReconcileInterval = 30 * time.Second
+
+func clampMinInterval(d metav1.Duration) metav1.Duration {
+	if d.Duration < MinReconcileInterval {
+		return metav1.Duration{Duration: MinReconcileInterval}
+	}
+	return d
+}
+
+func clampPositiveInterval(d metav1.Duration) metav1.Duration {
+	if d.Duration > 0 && d.Duration < MinReconcileInterval {
+		return metav1.Duration{Duration: MinReconcileInterval}
+	}
+	return d
+}
+
 // GroomRelease is aimed to be called by this reconciler, but also by the render CLI command
 func GroomRelease(release *kv1alpha1.Release, logger logr.Logger, configStore configstore.ConfigStore) {
 	if release.Spec.TargetNamespace == "" {
@@ -202,6 +222,8 @@ func GroomRelease(release *kv1alpha1.Release, logger logr.Logger, configStore co
 	}
 	if misc.IsZero(release.Spec.Package.Interval) {
 		release.Spec.Package.Interval = kv1alpha1.NewDuration(configStore.GetDefaultPackageInterval())
+	} else if release.Spec.Package.Interval.Duration < MinReconcileInterval {
+		release.Spec.Package.Interval = kv1alpha1.NewDuration(MinReconcileInterval)
 	}
 	for i := range release.Spec.Contexts {
 		kCtx := &release.Spec.Contexts[i]

@@ -11,7 +11,8 @@ on:
   # whose CI passed.
   workflow_dispatch:
 
-# Required protected environment configuration (Settings > Environments > release, restricted to branch main and v* release tags):
+# Required protected environment configuration (Settings > Environments > release, restricted to branch main and v* release tags,
+# coupled with a Repository Tag Protection Ruleset restricting refs/tags/v* creation, update, and deletion to repository admins):
 #   - Variable REGISTRY            e.g. quay.io/kubocd   (becomes $(REGISTRY))
 #   - Secrets  REGISTRY_USERNAME, REGISTRY_PASSWORD      (push to that registry)
 #   - Private-repo signing secret: COSIGN_PRIVATE_KEY (optional COSIGN_PASSWORD and Variable COSIGN_PUBLIC_KEY)
@@ -47,6 +48,25 @@ jobs:
       github.event.workflow_run.head_repository.full_name == github.repository)
     runs-on: ubuntu-latest
     steps:
+      # On manual dispatches, verify ref policy and ci.yml completion inline
+      # BEFORE checking out or executing any repository script.
+      - name: Check that the CI passed on this commit
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_REF" != "refs/heads/main" && "$GITHUB_REF" != refs/tags/v* ]]; then
+            echo "::error::workflow_dispatch is restricted to refs/heads/main or refs/tags/v* (got $GITHUB_REF)" >&2
+            exit 1
+          fi
+          runs=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow ci.yml --commit "$GITHUB_SHA" \
+            --event push --branch main --status success --json databaseId --jq length)
+          if [[ ! $runs =~ ^[0-9]+$ ]] || ((runs == 0)); then
+            echo "::error::The CI did not pass on a push of $GITHUB_SHA to main, so it is not published" >&2
+            exit 1
+          fi
+
       # Under workflow_run, github.sha is the head of main, not the commit that
       # the CI tested.
       - name: Checkout
@@ -54,14 +74,6 @@ jobs:
         with:
           ref: ${{ github.event.workflow_run.head_sha || github.sha }}
           fetch-depth: 0          # goreleaser needs tags + full history
-
-      # A run started by hand publishes a commit whose CI passed on a push to
-      # main, as the workflow_run trigger does.
-      - name: Check that the CI passed on this commit
-        if: github.event_name == 'workflow_dispatch'
-        run: bash hack/ci-passed.sh "$GITHUB_SHA"
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
       # The tag is derived from APP_VERSION in the Makefile. A snapshot version
       # moves its tag to this commit, so that goreleaser releases it (it
@@ -72,6 +84,24 @@ jobs:
         run: |
           APP_VERSION=$(grep -m1 '^APP_VERSION' Makefile | awk '{print $3}')
           bash hack/release-tag.sh "$APP_VERSION" >> "$GITHUB_OUTPUT"
+          git config --local --unset-all http.https://github.com/.extraheader || true
+
+      # Publish GitHub Release (gh release edit --draft=false) at the very end
+      # is the single atomic commit point for a final release (published final
+      # GitHub Releases act as the immutable publication lock and must never be
+      # deleted). Check upfront whether the final release is already published:
+      # if published, the job finishes cleanly as a terminal no-op without
+      # logging in, rebuilding, overwriting tags, or signing remote bytes. If a
+      # prior run failed halfway, any leftover draft is deleted so the rerun
+      # rebuilds, signs, and attests all artifacts cleanly from source.
+      - name: Check published release state
+        id: release_state
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SNAPSHOT: ${{ steps.tag.outputs.snapshot }}
+        run: |
+          APP_VERSION=$(grep -m1 '^APP_VERSION' Makefile | awk '{print $3}')
+          bash hack/prepare-cli-release.sh "$APP_VERSION" "$SNAPSHOT" >> "$GITHUB_OUTPUT"
 
       # Under workflow_run, GitHub's OIDC token binds GITHUB_SHA (the current
       # HEAD of main) rather than workflow_run.head_sha. Guard public OIDC
@@ -79,7 +109,9 @@ jobs:
       # minting Fulcio certificates if main advanced.
       - name: Verify OIDC commit matches checked-out commit for SLSA provenance
         id: slsa_guard
-        if: github.event.repository.visibility == 'public'
+        if: >-
+          github.event.repository.visibility == 'public' &&
+          steps.release_state.outputs.release_published != 'true'
         env:
           SNAPSHOT: ${{ steps.tag.outputs.snapshot }}
         run: |
@@ -98,29 +130,33 @@ jobs:
           echo "attest_ok=true" >> "$GITHUB_OUTPUT"
 
       - name: Set up Go
+        if: steps.release_state.outputs.release_published != 'true'
         uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
           go-version-file: go.mod
 
       # Cross-platform emulation for the linux/arm64 + linux/amd64 build.
       - name: Set up QEMU
+        if: steps.release_state.outputs.release_published != 'true'
         uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
         with:
           image: tonistiigi/binfmt:latest@sha256:400a4873b838d1b89194d982c45e5fb3cda4593fbfd7e08a02e76b03b21166f0
 
       - name: Install goreleaser
+        if: steps.release_state.outputs.release_published != 'true'
         uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7.3.0
         with:
           version: v2.16.0
           install-only: true
 
       - name: Install cosign
+        if: steps.release_state.outputs.release_published != 'true'
         uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
         with:
           cosign-release: v3.1.6
 
       - name: Log in to Docker Hub
-        if: ${{ vars.DOCKERHUB_USERNAME != '' }}
+        if: steps.release_state.outputs.release_published != 'true' && vars.DOCKERHUB_USERNAME != ''
         uses: docker/login-action@81c6f93d4bc991e510b342a00b419b3bb4efc5c6 # v4.7.0
         with:
           username: ${{ vars.DOCKERHUB_USERNAME }}
@@ -128,9 +164,11 @@ jobs:
 
       - name: Resolve registry host
         id: reg
+        if: steps.release_state.outputs.release_published != 'true'
         run: echo "host=${REGISTRY%%/*}" >> "$GITHUB_OUTPUT"
 
       - name: Log in to the container registry
+        if: steps.release_state.outputs.release_published != 'true'
         uses: docker/login-action@81c6f93d4bc991e510b342a00b419b3bb4efc5c6 # v4.7.0
         with:
           registry: ${{ steps.reg.outputs.host }}
@@ -142,20 +180,19 @@ jobs:
       # GitHub Release. While non-public, BuildKit provenance stays disabled so
       # private repository Git metadata is never embedded into pushed manifests.
       - name: make docker-buildx
+        if: steps.release_state.outputs.release_published != 'true'
         env:
-          SNAPSHOT: ${{ steps.tag.outputs.snapshot }}
           VISIBILITY: ${{ github.event.repository.visibility }}
         run: |
-          IMMUTABLE="true"
           PROVENANCE="false"
-          if [ "$SNAPSHOT" = "true" ]; then IMMUTABLE="false"; fi
           if [ "$VISIBILITY" = "public" ]; then PROVENANCE="mode=max"; fi
-          make docker-buildx REGISTRY="${REGISTRY}" IMMUTABLE_TAG="$IMMUTABLE" BUILDX_PROVENANCE="$PROVENANCE"
+          make docker-buildx REGISTRY="${REGISTRY}" BUILDX_PROVENANCE="$PROVENANCE"
 
-      # Pull each published platform digest, export to a local tarball, and run
-      # Syft offline (--network=none, zero Docker credential mount) so each SPDX
-      # SBOM measures the exact image digest that Cosign attests.
+      # Pull each newly published platform digest, export to a local tarball, and
+      # run Syft offline (--network=none, zero Docker credential mount) so each
+      # SPDX SBOM measures the exact image digest that Cosign attests.
       - name: Generate per-arch SPDX SBOMs from published image digests
+        if: steps.release_state.outputs.release_published != 'true'
         run: |
           set -euo pipefail
           mkdir -p tmp/sbom
@@ -181,17 +218,14 @@ jobs:
           done
 
       - name: make charts
-        env:
-          SNAPSHOT: ${{ steps.tag.outputs.snapshot }}
+        if: steps.release_state.outputs.release_published != 'true'
         run: |
-          IMMUTABLE="true"
-          if [ "$SNAPSHOT" = "true" ]; then IMMUTABLE="false"; fi
-          make charts REGISTRY="${REGISTRY}" IMMUTABLE_TAG="$IMMUTABLE"
+          make charts REGISTRY="${REGISTRY}"
 
       # A snapshot reuses its tag across runs, so delete any previous release
       # first. Final published releases are never deleted or overwritten (F19).
       - name: Delete previous release
-        if: steps.tag.outputs.snapshot == 'true'
+        if: steps.release_state.outputs.release_published != 'true' && steps.tag.outputs.snapshot == 'true'
         run: |
           APP_VERSION=$(grep -m1 '^APP_VERSION' Makefile | awk '{print $3}')
           gh release delete "$APP_VERSION" --yes || true
@@ -200,33 +234,28 @@ jobs:
 
       - name: make cli-release
         id: cli_release
+        if: steps.release_state.outputs.release_published != 'true'
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          SNAPSHOT: ${{ steps.tag.outputs.snapshot }}
-          VISIBILITY: ${{ github.event.repository.visibility }}
         run: |
-          APP_VERSION=$(grep -m1 '^APP_VERSION' Makefile | awk '{print $3}')
-          bash hack/prepare-cli-release.sh "$APP_VERSION" "$SNAPSHOT" "$VISIBILITY" >> "$GITHUB_OUTPUT"
+          make cli-release
 
       # Non-public repository signing: dedicated key + --tlog-upload=false so
       # zero metadata leaks to the public Rekor transparency log.
       - name: Sign, attest, and verify artifacts (private repository)
-        if: github.event.repository.visibility != 'public'
+        if: >-
+          github.event.repository.visibility != 'public' &&
+          steps.release_state.outputs.release_published != 'true'
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           COSIGN_PRIVATE_KEY: ${{ secrets.COSIGN_PRIVATE_KEY }}
           COSIGN_PASSWORD: ${{ secrets.COSIGN_PASSWORD }}
           COSIGN_PUBLIC_KEY: ${{ vars.COSIGN_PUBLIC_KEY }}
-          RELEASE_PUBLISHED: ${{ steps.cli_release.outputs.release_published }}
         run: |
           set -euo pipefail
           APP_VERSION=$(grep -m1 '^APP_VERSION' Makefile | awk '{print $3}')
-          EFFECTIVE_PUBKEY="${COSIGN_PUBLIC_KEY:-}"
-          if [ -z "$EFFECTIVE_PUBKEY" ] && [ -f dist/cosign.pub ]; then
-            EFFECTIVE_PUBKEY="dist/cosign.pub"
-          fi
           MODE=private \
-          COSIGN_PUBLIC_KEY="$EFFECTIVE_PUBKEY" \
+          COSIGN_PUBLIC_KEY="${COSIGN_PUBLIC_KEY:-}" \
           IMG_REPO="${REGISTRY}/exec/kubocd" \
           IMG_DIGEST="$(cat tmp/image.digest)" \
           CTRL_CHART_REPO="${REGISTRY}/charts/kubocd-ctrl" \
@@ -234,25 +263,22 @@ jobs:
           WH_CHART_REPO="${REGISTRY}/charts/kubocd-wh" \
           WH_CHART_DIGEST="$(cat tmp/chart-wh.digest)" \
           ARCH_SBOMS="$(cat tmp/arch-sboms.txt)" \
-          SKIP_SIGN_BLOB="${RELEASE_PUBLISHED}" \
           PUBLIC_KEY_OUT="dist/cosign.pub" \
             bash hack/sign-artifacts.sh
-          if [ "${RELEASE_PUBLISHED}" != "true" ]; then
-            gh release upload "$APP_VERSION" dist/checksums.txt.sigstore.json dist/cosign.pub --clobber
-          fi
+          gh release upload "$APP_VERSION" dist/checksums.txt.sigstore.json dist/cosign.pub --clobber
 
       # Public repository signing: keyless Sigstore OIDC + Rekor + strict
       # issuer/workflow identity verification.
       - name: Sign, attest, and verify artifacts (public repository)
-        if: github.event.repository.visibility == 'public'
+        if: >-
+          github.event.repository.visibility == 'public' &&
+          steps.release_state.outputs.release_published != 'true' &&
+          steps.slsa_guard.outputs.attest_ok == 'true'
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          RELEASE_PUBLISHED: ${{ steps.cli_release.outputs.release_published }}
         run: |
           set -euo pipefail
           APP_VERSION=$(grep -m1 '^APP_VERSION' Makefile | awk '{print $3}')
-          REPO_RE="${GITHUB_REPOSITORY//./\\.}"
-          TAG_RE="${APP_VERSION//./\\.}"
           MODE=public \
           IMG_REPO="${REGISTRY}/exec/kubocd" \
           IMG_DIGEST="$(cat tmp/image.digest)" \
@@ -261,31 +287,36 @@ jobs:
           WH_CHART_REPO="${REGISTRY}/charts/kubocd-wh" \
           WH_CHART_DIGEST="$(cat tmp/chart-wh.digest)" \
           ARCH_SBOMS="$(cat tmp/arch-sboms.txt)" \
-          SKIP_SIGN_BLOB="${RELEASE_PUBLISHED}" \
           EXPECTED_ISSUER="https://token.actions.githubusercontent.com" \
           EXPECTED_IDENTITY="https://github.com/${GITHUB_REPOSITORY}/.github/workflows/build-artifacts.yml@${GITHUB_REF}" \
-          EXPECTED_BLOB_IDENTITY_REGEXP="^https://github\.com/${REPO_RE}/\.github/workflows/build-artifacts\.yml@refs/(heads/main|tags/${TAG_RE})$" \
             bash hack/sign-artifacts.sh
-          if [ "${RELEASE_PUBLISHED}" != "true" ]; then
-            gh release upload "$APP_VERSION" dist/checksums.txt.sigstore.json --clobber
-          fi
+          gh release upload "$APP_VERSION" dist/checksums.txt.sigstore.json --clobber
 
       - name: Attest CLI release build provenance (SLSA)
-        if: github.event.repository.visibility == 'public' && steps.slsa_guard.outputs.attest_ok == 'true'
+        if: >-
+          github.event.repository.visibility == 'public' &&
+          steps.release_state.outputs.release_published != 'true' &&
+          steps.slsa_guard.outputs.attest_ok == 'true'
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-checksums: dist/checksums.txt
 
       - name: Prepare OCI provenance subjects
         id: oci_subjects
-        if: github.event.repository.visibility == 'public' && steps.slsa_guard.outputs.attest_ok == 'true'
+        if: >-
+          github.event.repository.visibility == 'public' &&
+          steps.release_state.outputs.release_published != 'true' &&
+          steps.slsa_guard.outputs.attest_ok == 'true'
         run: |
           echo "image_digest=$(cat tmp/image.digest)" >> "$GITHUB_OUTPUT"
           echo "ctrl_chart_digest=$(cat tmp/chart-ctrl.digest)" >> "$GITHUB_OUTPUT"
           echo "wh_chart_digest=$(cat tmp/chart-wh.digest)" >> "$GITHUB_OUTPUT"
 
       - name: Attest server image build provenance (SLSA)
-        if: github.event.repository.visibility == 'public' && steps.slsa_guard.outputs.attest_ok == 'true'
+        if: >-
+          github.event.repository.visibility == 'public' &&
+          steps.release_state.outputs.release_published != 'true' &&
+          steps.slsa_guard.outputs.attest_ok == 'true'
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-name: ${{ env.REGISTRY }}/exec/kubocd
@@ -293,7 +324,10 @@ jobs:
           push-to-registry: true
 
       - name: Attest controller chart build provenance (SLSA)
-        if: github.event.repository.visibility == 'public' && steps.slsa_guard.outputs.attest_ok == 'true'
+        if: >-
+          github.event.repository.visibility == 'public' &&
+          steps.release_state.outputs.release_published != 'true' &&
+          steps.slsa_guard.outputs.attest_ok == 'true'
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-name: ${{ env.REGISTRY }}/charts/kubocd-ctrl
@@ -301,7 +335,10 @@ jobs:
           push-to-registry: true
 
       - name: Attest webhook chart build provenance (SLSA)
-        if: github.event.repository.visibility == 'public' && steps.slsa_guard.outputs.attest_ok == 'true'
+        if: >-
+          github.event.repository.visibility == 'public' &&
+          steps.release_state.outputs.release_published != 'true' &&
+          steps.slsa_guard.outputs.attest_ok == 'true'
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-name: ${{ env.REGISTRY }}/charts/kubocd-wh
@@ -309,7 +346,7 @@ jobs:
           push-to-registry: true
 
       - name: Publish GitHub Release
-        if: steps.cli_release.outputs.release_published != 'true'
+        if: steps.release_state.outputs.release_published != 'true'
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |

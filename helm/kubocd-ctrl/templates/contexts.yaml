@@ -3,14 +3,14 @@
 apiVersion: kubocd.kubotal.io/v1alpha1
 kind: Context
 metadata:
-  name: {{ required "name must be defined" .name }}
-  namespace: {{ required "namespace must be defined" .namespace  }}
+  name: {{ required "name must be defined" .name | quote }}
+  namespace: {{ required "namespace must be defined" .namespace | quote }}
 spec:
   {{- with .description }}
-  description: {{ . }}
+  description: {{ . | quote }}
   {{- end }}
   {{- with .protected }}
-  protected: {{ . }}
+  protected: {{ not (not .) }}
   {{- end }}
   {{- with .allowedNamespaces }}
   allowedNamespaces:

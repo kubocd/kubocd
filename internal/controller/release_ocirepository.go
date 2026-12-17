@@ -204,7 +204,7 @@ func PopulateOciRepository(
 		ociRepository.Spec.ServiceAccountName = packageRedirectSpec.ServiceAccountName
 		ociRepository.Spec.CertSecretRef = packageRedirectSpec.CertSecretRef
 		ociRepository.Spec.ProxySecretRef = packageRedirectSpec.ProxySecretRef
-		ociRepository.Spec.Interval = packageRedirectSpec.Interval.MetaV1()
+		ociRepository.Spec.Interval = clampPositiveInterval(packageRedirectSpec.Interval.MetaV1())
 		ociRepository.Spec.Timeout = packageRedirectSpec.Timeout.MetaV1Ptr()
 		ociRepository.Spec.Ignore = packageRedirectSpec.Ignore
 		ociRepository.Spec.Insecure = packageRedirectSpec.Insecure
@@ -223,7 +223,7 @@ func PopulateOciRepository(
 		ociRepository.Spec.ServiceAccountName = release.Spec.Package.ServiceAccountName
 		ociRepository.Spec.CertSecretRef = release.Spec.Package.CertSecretRef
 		ociRepository.Spec.ProxySecretRef = release.Spec.Package.ProxySecretRef
-		ociRepository.Spec.Interval = release.Spec.Package.Interval.MetaV1()
+		ociRepository.Spec.Interval = clampMinInterval(release.Spec.Package.Interval.MetaV1())
 		ociRepository.Spec.Timeout = release.Spec.Package.Timeout.MetaV1Ptr()
 		ociRepository.Spec.Ignore = release.Spec.Package.Ignore
 		ociRepository.Spec.Insecure = release.Spec.Package.Insecure

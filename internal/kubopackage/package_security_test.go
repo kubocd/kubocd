@@ -293,3 +293,59 @@ func TestRenderInputsNamespaceBoundariesAndConnectionRefFormat(t *testing.T) {
 		}
 	})
 }
+
+func TestPackageGroomEnforcesTemplateHeaderAndExpansionCaps(t *testing.T) {
+	newMinimal := func() *Package {
+		pck := &Package{}
+		const raw = "apiVersion: v1alpha1\nname: demo\ntag: 0.1.0\nmodules:\n  - name: main\n    source:\n      helmRepository:\n        url: https://example.com/charts\n        chart: demo\n        version: 1.0.0\n"
+		if err := yaml.Unmarshal([]byte(raw), pck); err != nil {
+			t.Fatal(err)
+		}
+		return pck
+	}
+
+	t.Run("oversized templateHeader is rejected", func(t *testing.T) {
+		pck := newMinimal()
+		pck.TemplateHeader = strings.Repeat(" ", MaxTemplateHeaderBytes+1)
+		if err := pck.Groom(nil, tmpl.PackageFunctions(false)); err == nil ||
+			!strings.Contains(err.Error(), "templateHeader") {
+			t.Fatalf("expected oversized templateHeader rejection, got %v", err)
+		}
+	})
+
+	t.Run("excessive usage entries are rejected", func(t *testing.T) {
+		pck := newMinimal()
+		pck.Usage = make(map[string]KcdTemplateString, MaxPackageUsageEntries+1)
+		for i := range MaxPackageUsageEntries + 1 {
+			pck.Usage[strings.Repeat("k", 1)+string(rune('a'+(i%26)))+strings.Repeat("x", i/26)] = "ok"
+		}
+		if err := pck.Groom(nil, tmpl.PackageFunctions(false)); err == nil ||
+			!strings.Contains(err.Error(), "usage") {
+			t.Fatalf("expected excessive usage count rejection, got %v", err)
+		}
+	})
+
+	t.Run("cumulative parsed template expansion is capped and accounted in CacheWeight", func(t *testing.T) {
+		pck := newMinimal()
+		pck.TemplateHeader = "{{- $x := \"" + strings.Repeat("a", 60<<10) + "\" -}}"
+		pck.Usage = make(map[string]KcdTemplateString, 64)
+		for i := range 64 {
+			pck.Usage["u"+strings.Repeat("a", i/26)+string(rune('a'+(i%26)))] = "{{ $x }}"
+		}
+		// 64 usage + 7 package + 9 module templates = 80 * 60 KiB > 4 MiB cap
+		if err := pck.Groom(nil, tmpl.PackageFunctions(false)); err == nil ||
+			!strings.Contains(err.Error(), "cumulative parsed size") {
+			t.Fatalf("expected cumulative parsed size rejection, got %v", err)
+		}
+
+		bounded := newMinimal()
+		bounded.TemplateHeader = "{{- $x := \"" + strings.Repeat("a", 16<<10) + "\" -}}"
+		container := &PckContainer{}
+		if err := container.SetPackage(bounded, &Status{}, "0.1.0@sha256:0123456789abcdef", nil, tmpl.PackageFunctions(false)); err != nil {
+			t.Fatalf("valid bounded package rejected: %v", err)
+		}
+		if got := container.CacheWeight(1024); got <= 16<<10 {
+			t.Fatalf("expected CacheWeight to account expanded templateHeader ASTs, got %d", got)
+		}
+	})
+}

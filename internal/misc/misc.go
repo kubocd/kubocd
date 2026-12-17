@@ -19,9 +19,7 @@ package misc
 import (
 	"bytes"
 	"encoding/json"
-	"io"
 	kv1alpha1 "kubocd/api/v1alpha1"
-	"os"
 	"reflect"
 	"regexp"
 	"slices"
@@ -131,26 +129,6 @@ func RemoveDuplicates(elements []string) []string {
 //}
 
 // ------------------------------------------
-
-func CopyFile(src, dest string) error {
-	in, err := os.Open(src)
-	if err != nil {
-		return err
-	}
-	defer func(in *os.File) { _ = in.Close() }(in)
-	out, err := os.Create(dest)
-	if err != nil {
-		return err
-	}
-	defer func(out *os.File) { _ = out.Close() }(out)
-	_, err = io.Copy(out, in)
-	if err != nil {
-		return err
-	}
-	return out.Close()
-}
-
-// -----------------------------------------------
 
 func FlattenNamespacedNames(nsa []kv1alpha1.NamespacedName) string {
 	ctxs := make([]string, len(nsa))

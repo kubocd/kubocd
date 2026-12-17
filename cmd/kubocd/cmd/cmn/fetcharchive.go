@@ -96,10 +96,11 @@ func FetchArchivesAt(printPrefix string, pck *kubopackage.Package, assembly, wor
 				}
 			} else if module.Source.HelmRepository != nil {
 				op := &helmrepo.Operation{
-					WorkDir:      workDir,
-					RepoUrl:      module.Source.HelmRepository.Url,
-					ChartName:    module.Source.HelmRepository.Chart,
-					ChartVersion: module.Source.HelmRepository.Version,
+					AllowInsecureCredentials: sourceOptions(sourceOpts).AllowInsecureCredentials,
+					WorkDir:                  workDir,
+					RepoUrl:                  module.Source.HelmRepository.Url,
+					ChartName:                module.Source.HelmRepository.Chart,
+					ChartVersion:             module.Source.HelmRepository.Version,
 				}
 				_, helmClient, err := helmrepo.SetupHelmRepo(op, module.Name)
 				if err != nil {
@@ -374,6 +375,9 @@ func extractChartInfoAt(source misc.RootedDir, name string, limits ...*archiveio
 	ba, err := tgz.ExtractChartMetadataAt(source, name, limits...)
 	if err != nil {
 		return "", "", err
+	}
+	if err := misc.CheckYAMLKeys(ba); err != nil {
+		return "", "", fmt.Errorf("invalid Chart.yaml: %w", err)
 	}
 	var metadata chart.Metadata
 	if err := yaml.Unmarshal(ba, &metadata); err != nil {

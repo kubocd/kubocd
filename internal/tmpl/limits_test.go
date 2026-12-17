@@ -17,9 +17,12 @@ limitations under the License.
 package tmpl
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"math"
+	"net"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -674,5 +677,138 @@ func TestTemplateSequenceLimits(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+func TestTrimAllLinearUnicodeAndReleaseBudgets(t *testing.T) {
+	cutset := strings.Repeat("à", 20000) + "a"
+	source := strings.Repeat("a", 20000) + "ok" + strings.Repeat("à", 1000)
+	for set, functions := range amplifierFunctionSets {
+		t.Run(set, func(t *testing.T) {
+			tt, err := New("", "{{ trimAll .cut .src }}", "", functions)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := tt.RenderToText(map[string]interface{}{"cut": cutset, "src": source})
+			if err != nil || got != "ok" {
+				t.Fatalf("trimAll failed: got %q (%v)", got, err)
+			}
+		})
+	}
+
+	// Tier 1 charges scan budget on cutset + source and rejects oversized cutset.
+	oversizedCut := strings.Repeat("à", (maxReleaseDerivedString/2)+10)
+	tt, err := New("", "{{ trimAll .cut \"abc\" }}", "", ReleaseFunctions())
+	if err != nil {
+		t.Fatal(err)
+	}
+	pm, err := PrepareModel(map[string]interface{}{"cut": oversizedCut})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tt.RenderPrepared(pm, NewReleaseState(true)); !errors.Is(err, ErrLimit) {
+		t.Fatalf("expected ErrLimit on oversized Tier 1 trimAll cutset, got %v", err)
+	}
+}
+
+func TestUniqLinearAndComplexCap(t *testing.T) {
+	items := make([]string, 5000)
+	for i := range items {
+		items[i] = fmt.Sprintf("k-%d", i%500)
+	}
+	tt, err := New("", "{{ uniq .items | len }}", "", PackageFunctions(false))
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := NewPackageRenderer()
+	got, err := r.RenderToText(tt, map[string]interface{}{"items": items})
+	if err != nil || got != "500" {
+		t.Fatalf("expected 500 unique strings, got %q (%v)", got, err)
+	}
+
+	complexItems := make([]interface{}, maxUniqComplexItems+1)
+	for i := range complexItems {
+		complexItems[i] = map[string]interface{}{"id": i}
+	}
+	if _, err := r.RenderToText(tt, map[string]interface{}{"items": complexItems}); !errors.Is(err, ErrLimit) {
+		t.Fatalf("expected ErrLimit when non-comparable uniq items exceed %d, got %v", maxUniqComplexItems, err)
+	}
+}
+
+func TestPackageVariableRetentionChargedAcrossAllocatingFunctions(t *testing.T) {
+	var sb strings.Builder
+	sb.WriteString(`{{- $s := printf "%1000000s%1000000s" "" "" -}}`)
+	for i := range 20 {
+		fmt.Fprintf(&sb, "{{- $v%d := indent 1 $s -}}", i)
+	}
+	sb.WriteString("ok")
+	tt, err := New("", sb.String(), "", PackageFunctions(false))
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := NewPackageRenderer()
+	if _, err := r.RenderToText(tt, map[string]interface{}{}); !errors.Is(err, ErrLimit) {
+		t.Fatalf("expected ErrLimit when silent variable retention exceeds 32 MiB, got %v", err)
+	}
+}
+
+func TestAllAllocatingPackageFunctionsAreRetainedWrapped(t *testing.T) {
+	// Passthrough/read-only helpers that return an existing input value or a
+	// short static reflect.Kind name without allocating user-proportional heap,
+	// plus fail which always returns an error.
+	exemptUnwrapped := make(map[string]bool)
+	for _, fn := range strings.Fields("coalesce default dig fail first get kindOf last required ternary") {
+		exemptUnwrapped[fn] = true
+	}
+
+	wrapped := packageFuncs(packageBaseFuncs, NewPackageState(), true)
+	for name, baseFn := range packageBaseFuncs {
+		wrappedFn, ok := wrapped[name]
+		if !ok {
+			t.Fatalf("packageFuncs dropped base function %q", name)
+		}
+		if reflect.ValueOf(wrappedFn).Pointer() != reflect.ValueOf(baseFn).Pointer() {
+			continue
+		}
+		fnType := reflect.TypeOf(baseFn)
+		if fnType.NumOut() == 0 {
+			continue
+		}
+		switch fnType.Out(0).Kind() {
+		case reflect.Bool, reflect.Int, reflect.Int64, reflect.Float64:
+			continue
+		}
+		if !exemptUnwrapped[name] {
+			t.Errorf("Tier 2 function %q (returns %s) is not wrapped with PackageState.chargeRetained", name, fnType.Out(0))
+		}
+	}
+}
+
+func TestResolveDNSHostValidationAndPerRenderCap(t *testing.T) {
+	origLookup := lookupIPAddr
+	t.Cleanup(func() { lookupIPAddr = origLookup })
+	lookupIPAddr = func(_ context.Context, _ string) ([]net.IPAddr, error) {
+		return []net.IPAddr{{IP: net.ParseIP("10.0.0.1")}}, nil
+	}
+
+	badHosts := []string{
+		"", "bad host.local", "host:53", "https://example.com", "-leading.local", strings.Repeat("a.", 130) + "com",
+	}
+	for _, badHost := range badHosts {
+		tt, err := New("", "{{ resolveDNS .h }}", "", PackageFunctions(true))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := NewPackageRenderer().RenderToText(tt, map[string]interface{}{"h": badHost}); err == nil {
+			t.Fatalf("expected invalid DNS host %q to be rejected", badHost)
+		}
+	}
+
+	ttLoop, err := New("", "{{ range until 20 }}{{ $ip := resolveDNS \"svc.ns.svc.cluster.local\" }}{{ end }}ok", "", PackageFunctions(true))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := NewPackageRenderer().RenderToText(ttLoop, map[string]interface{}{}); !errors.Is(err, ErrLimit) {
+		t.Fatalf("expected ErrLimit after %d resolveDNS calls, got %v", maxPackageDNSLookups, err)
 	}
 }

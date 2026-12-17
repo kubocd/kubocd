@@ -24,13 +24,16 @@ import (
 type KuboSchema map[string]interface{}
 
 func Kubo2openAPI(schema KuboSchema, additionalProperties bool) (map[string]interface{}, error) {
-	if schema == nil {
-		return nil, nil
+	compiled, err := Kubo2openAPISchema(schema, additionalProperties)
+	if err != nil || compiled == nil {
+		return nil, err
 	}
-	//schema, ok := sch.(map[string]interface{})
-	//if !ok {
-	//	return nil, fmt.Errorf("base object is not a map (type: %T)", sch)
-	//}
+	return compiled.Decoded(), nil
+}
+
+// Kubo2openAPISchema converts a KuboCD or JSON Schema definition into a
+// validated, compiled *Schema in a single compilation pass.
+func Kubo2openAPISchema(schema KuboSchema, additionalProperties bool) (*Schema, error) {
 	if len(schema) == 0 {
 		return nil, nil
 	}
@@ -39,11 +42,7 @@ func Kubo2openAPI(schema KuboSchema, additionalProperties bool) (map[string]inte
 		// It is already an openAPI schema: shape claims first, then compile through
 		// the single Schema facade so every consumer sees the validated decoded tree.
 		shapeClaims(schema)
-		compiled, err := CompileSchema(schema)
-		if err != nil {
-			return nil, err
-		}
-		return compiled.Decoded(), nil
+		return CompileSchema(schema)
 	}
 	nodes := 0
 	node, _, err := handleNode("", schema, additionalProperties, 0, &nodes)
@@ -51,11 +50,7 @@ func Kubo2openAPI(schema KuboSchema, additionalProperties bool) (map[string]inte
 		return nil, err
 	}
 	node["$schema"] = "http://json-schema.org/schema#"
-	compiled, err := CompileSchema(node)
-	if err != nil {
-		return nil, err
-	}
-	return compiled.Decoded(), nil
+	return CompileSchema(node)
 }
 
 func handleNode(path string, node2 map[string]interface{}, additionalProperties bool, depth int, nodes *int) (openAPI map[string]interface{}, required bool, err error) {

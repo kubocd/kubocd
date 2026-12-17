@@ -17,11 +17,43 @@ limitations under the License.
 package misc
 
 import (
+	"fmt"
 	"io"
 	"kubocd/internal/archiveio"
 	"os"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 )
+
+func sanitizeTarListingName(name string) string {
+	clean := utf8.ValidString(name)
+	if clean {
+		for _, r := range name {
+			if !unicode.IsPrint(r) {
+				clean = false
+				break
+			}
+		}
+	}
+	if clean {
+		return name
+	}
+	var b strings.Builder
+	b.Grow(len(name) + 8)
+	for i := 0; i < len(name); {
+		r, width := utf8.DecodeRuneInString(name[i:])
+		if (r != utf8.RuneError || width != 1) && unicode.IsPrint(r) {
+			b.WriteString(name[i : i+width])
+		} else {
+			for j := 0; j < width; j++ {
+				_, _ = fmt.Fprintf(&b, "\\x%02x", name[i+j])
+			}
+		}
+		i += width
+	}
+	return b.String()
+}
 
 func ListTarGzContents(filename string, limits ...*archiveio.Limits) (string, error) {
 	// Open the tar.gz file
@@ -60,10 +92,11 @@ func ListTarGzContentsReader(input io.Reader, limits ...*archiveio.Limits) (stri
 		if err != nil {
 			return "", err
 		}
-		if err := reader.ReserveListing(int64(len(header.Name)) + 1); err != nil {
+		safeName := sanitizeTarListingName(header.Name)
+		if err := reader.ReserveListing(int64(len(safeName)) + 1); err != nil {
 			return "", err
 		}
-		sb.WriteString(header.Name)
+		sb.WriteString(safeName)
 		sb.WriteByte('\n')
 	}
 }

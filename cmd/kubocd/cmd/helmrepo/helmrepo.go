@@ -26,6 +26,7 @@ import (
 	"kubocd/internal/archiveio"
 	"kubocd/internal/misc"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -47,6 +48,13 @@ import (
 const (
 	helmRepoTimeout          = 5 * time.Minute
 	maxHelmRepoResponseBytes = 256 << 20 // 256 MiB
+	schemeHTTP               = "http"
+	schemeHTTPS              = "https"
+)
+
+var errInsecureHelmRepoCredentials = errors.New(
+	"refusing to send helmRepository credentials over non-HTTPS URL, " +
+		"use --allowInsecureCredentials to allow authentication over HTTP",
 )
 
 func redactURL(raw string) string {
@@ -59,19 +67,101 @@ func redactURL(raw string) string {
 	return u.String()
 }
 
+type helmRepoCredentials struct {
+	origin   string
+	username string
+	password string
+}
+
+func urlOrigin(u *url.URL) string {
+	scheme := strings.ToLower(u.Scheme)
+	host := strings.ToLower(u.Hostname())
+	port := u.Port()
+	if (scheme == schemeHTTPS && port == "443") || (scheme == schemeHTTP && port == "80") {
+		port = ""
+	}
+	if port != "" {
+		return scheme + "://" + net.JoinHostPort(host, port)
+	}
+	if strings.Contains(host, ":") {
+		return scheme + "://[" + host + "]"
+	}
+	return scheme + "://" + host
+}
+
+func sanitizeHelmRepoURL(raw string, allowInsecure bool) (string, *helmRepoCredentials, error) {
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme == "" || (u.Host == "" && u.Opaque == "") {
+		return "", nil, errors.New("invalid helmRepository URL")
+	}
+	if u.User == nil {
+		return raw, nil, nil
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != schemeHTTPS && (!allowInsecure || scheme != schemeHTTP) {
+		return "", nil, errInsecureHelmRepoCredentials
+	}
+	username := u.User.Username()
+	password, _ := u.User.Password()
+	creds := &helmRepoCredentials{
+		origin:   urlOrigin(u),
+		username: username,
+		password: password,
+	}
+	u.User = nil
+	return u.String(), creds, nil
+}
+
 type boundedHTTPGetter struct {
-	timeout  time.Duration
-	maxBytes int64
+	timeout       time.Duration
+	maxBytes      int64
+	creds         *helmRepoCredentials
+	allowInsecure bool
 }
 
 func (g *boundedHTTPGetter) Get(href string, _ ...getter.Option) (*bytes.Buffer, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), g.timeout)
 	defer cancel()
+	parsedHref, err := url.Parse(href)
+	if err != nil {
+		return nil, errors.New("failed to prepare request for <redacted-url>")
+	}
+	if parsedHref.User != nil {
+		scheme := strings.ToLower(parsedHref.Scheme)
+		if scheme != schemeHTTPS && (!g.allowInsecure || scheme != schemeHTTP) {
+			return nil, errInsecureHelmRepoCredentials
+		}
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, href, nil)
 	if err != nil {
 		return nil, fmt.Errorf("failed to prepare request for %s", redactURL(href))
 	}
-	client := &http.Client{Timeout: g.timeout}
+	sentAuth := parsedHref.User != nil
+	if g.creds != nil && urlOrigin(parsedHref) == g.creds.origin {
+		req.SetBasicAuth(g.creds.username, g.creds.password)
+		sentAuth = true
+	}
+	client := &http.Client{
+		Timeout: g.timeout,
+		CheckRedirect: func(next *http.Request, via []*http.Request) error {
+			if len(via) >= 10 {
+				return errors.New("stopped after 10 redirects")
+			}
+			if !sentAuth {
+				return nil
+			}
+			prev := via[len(via)-1].URL
+			if strings.EqualFold(prev.Scheme, schemeHTTPS) &&
+				!strings.EqualFold(next.URL.Scheme, schemeHTTPS) && !g.allowInsecure {
+				next.Header.Del("Authorization")
+				return errors.New("refusing HTTPS to HTTP redirect on authenticated helmRepository request")
+			}
+			if urlOrigin(next.URL) != urlOrigin(via[0].URL) {
+				next.Header.Del("Authorization")
+			}
+			return nil
+		},
+	}
 	resp, err := client.Do(req)
 	if err != nil {
 		var urlErr *url.Error
@@ -186,12 +276,17 @@ func newBoundedOCIGetter(maxBytes int64, options ...getter.Option) (getter.Gette
 	return &boundedOCIGetter{inner: inner, maxBytes: maxBytes}, nil
 }
 
-func helmRepoProviders() getter.Providers {
+func helmRepoProviders(creds *helmRepoCredentials, allowInsecure bool) getter.Providers {
 	return getter.Providers{
 		{
-			Schemes: []string{"http", "https"},
+			Schemes: []string{schemeHTTP, schemeHTTPS},
 			New: func(_ ...getter.Option) (getter.Getter, error) {
-				return &boundedHTTPGetter{timeout: helmRepoTimeout, maxBytes: maxHelmRepoResponseBytes}, nil
+				return &boundedHTTPGetter{
+					timeout:       helmRepoTimeout,
+					maxBytes:      maxHelmRepoResponseBytes,
+					creds:         creds,
+					allowInsecure: allowInsecure,
+				}, nil
 			},
 		},
 		{
@@ -204,13 +299,15 @@ func helmRepoProviders() getter.Providers {
 }
 
 type Operation struct {
-	ArchiveLimits *archiveio.Limits
-	WorkDir       string
-	RepoUrl       string
-	ChartName     string
-	ChartVersion  string
-	Output        string
-	Chart         bool
+	AllowInsecureCredentials bool
+	ArchiveLimits            *archiveio.Limits
+	WorkDir                  string
+	RepoUrl                  string
+	ChartName                string
+	ChartVersion             string
+	Output                   string
+	Chart                    bool
+	creds                    *helmRepoCredentials
 }
 
 func DumpHelmRepo(op *Operation) error {
@@ -316,16 +413,24 @@ func SetupHelmRepo(op *Operation, repoName string) (loc string, helmClient helmc
 	if !ok {
 		return loc, nil, fmt.Errorf("unexpected helm client type %T: cannot install bounded providers", helmClient)
 	}
-	concrete.Providers = helmRepoProviders()
+	cleanURL, creds, urlErr := sanitizeHelmRepoURL(op.RepoUrl, op.AllowInsecureCredentials)
+	if urlErr != nil {
+		return loc, helmClient, urlErr
+	}
+	op.RepoUrl = cleanURL
+	op.creds = creds
+	concrete.Providers = helmRepoProviders(creds, op.AllowInsecureCredentials)
 
 	chartRepo := repo.Entry{
 		Name: repoName,
-		URL:  op.RepoUrl,
+		URL:  cleanURL,
 	}
 	//fmt.Printf("Loading helm chart repository...\n")
 	// Add a chart-repository to the client.
-	if err := helmClient.AddOrUpdateChartRepo(chartRepo); err != nil {
-		return loc, helmClient, err
+	addErr := helmClient.AddOrUpdateChartRepo(chartRepo)
+	_ = os.Chmod(opt.RepositoryConfig, 0o600)
+	if addErr != nil {
+		return loc, helmClient, addErr
 	}
 	return loc, helmClient, nil
 }
@@ -377,7 +482,7 @@ func GetChartArchiveFromHelmRepo(
 	}
 	dl := downloader.ChartDownloader{
 		Out:              io.Discard,
-		Getters:          helmRepoProviders(),
+		Getters:          helmRepoProviders(op.creds, op.AllowInsecureCredentials),
 		Options:          []getter.Option{getter.WithTimeout(helmRepoTimeout)},
 		RepositoryConfig: settings.RepositoryConfig,
 		RepositoryCache:  settings.RepositoryCache,
@@ -458,10 +563,14 @@ func readDumpChartMetadata(work misc.RootedDir, name string, limits *archiveio.L
 		if err := reader.CopyMetadata(&data); err != nil {
 			return nil, err
 		}
+		trimmedYAML := bytes.TrimPrefix(data.Bytes(), []byte{0xef, 0xbb, 0xbf})
+		if err := misc.CheckYAMLKeys(trimmedYAML); err != nil {
+			return nil, fmt.Errorf("invalid Chart.yaml: %w", err)
+		}
 		if metadata == nil {
 			metadata = &chart.Metadata{}
 		}
-		if err := yaml.Unmarshal(bytes.TrimPrefix(data.Bytes(), []byte{0xef, 0xbb, 0xbf}), metadata); err != nil {
+		if err := yaml.Unmarshal(trimmedYAML, metadata); err != nil {
 			return nil, err
 		}
 	}

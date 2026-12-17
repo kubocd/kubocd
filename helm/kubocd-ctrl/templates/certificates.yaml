@@ -1,6 +1,6 @@
 
 {{- $metrics := .Values.controller.metrics | default dict }}
-{{ if and .Values.controller.enabled $metrics.enabled }}
+{{ if and .Values.controller.enabled $metrics.enabled $metrics.secured }}
 
 {{ if not $metrics.certificateClusterIssuer }}
 ---
@@ -41,7 +41,7 @@ spec:
     name: {{ include "kubocd.controller.metrics.certificateSelfSignedIssuerName" . }}
 {{- else }}
     kind: ClusterIssuer
-    name: {{ $metrics.certificateClusterIssuer }}
+    name: {{ $metrics.certificateClusterIssuer | quote }}
 {{- end }}
   secretName: {{ include "kubocd.controller.metrics.secretName" . }}
 

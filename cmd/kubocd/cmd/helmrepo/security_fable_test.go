@@ -43,7 +43,7 @@ func TestBoundedHTTPGetterRedactsCredentialsInErrors(t *testing.T) {
 	u.Path = "/index.yaml"
 	u.RawQuery = "token=query-secret"
 
-	g := &boundedHTTPGetter{timeout: 5 * time.Second, maxBytes: 1024}
+	g := &boundedHTTPGetter{timeout: 5 * time.Second, maxBytes: 1024, allowInsecure: true}
 	_, err = g.Get(u.String())
 	if err == nil {
 		t.Fatal("expected HTTP 401 error")

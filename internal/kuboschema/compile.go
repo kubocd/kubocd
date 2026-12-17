@@ -20,6 +20,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"kubocd/internal/misc"
 	"reflect"
 	"strconv"
 	"strings"
@@ -36,6 +37,8 @@ const (
 	MaxSchemaNodes = 10000
 	// MaxRefExpansions bounds total local $ref traversals to prevent diamond $ref fanout bombs.
 	MaxRefExpansions = 1024
+	// MaxSchemaRegexes bounds total regular expressions (pattern and patternProperties) per schema.
+	MaxSchemaRegexes = 128
 	// maxSchemaJSONBytes caps the marshaled JSON representation of one schema.
 	maxSchemaJSONBytes = 4 << 20
 )
@@ -63,6 +66,7 @@ var allowedMetaSchemas = map[string]bool{
 type Schema struct {
 	compiled *gojsonschema.Schema
 	decoded  map[string]interface{}
+	weight   int64
 }
 
 // Decoded returns the JSON-decoded schema map tree validated by CompileSchema.
@@ -71,6 +75,14 @@ func (s *Schema) Decoded() map[string]interface{} {
 		return nil
 	}
 	return s.decoded
+}
+
+// Weight returns the estimated compiled regex NFA byte expansion beyond the raw schema text.
+func (s *Schema) Weight() int64 {
+	if s == nil {
+		return 0
+	}
+	return s.weight
 }
 
 // Validate validates document against the compiled schema.
@@ -140,14 +152,16 @@ func CompileSchema(rawSchema map[string]interface{}) (*Schema, error) {
 	if err := json.Unmarshal(rawBytes, &decodedRoot); err != nil || decodedRoot == nil {
 		return nil, errors.New("invalid JSON schema")
 	}
-	if err := validateDecodedSchema(decodedRoot); err != nil {
+	regexInsts, err := validateDecodedSchemaWithWeight(decodedRoot)
+	if err != nil {
 		return nil, err
 	}
 	compiled, err := compileClosedSchema(rawBytes)
 	if err != nil {
 		return nil, errors.New("invalid JSON schema")
 	}
-	return &Schema{compiled: compiled, decoded: decodedRoot}, nil
+	weight := int64(regexInsts) * 64
+	return &Schema{compiled: compiled, decoded: decodedRoot, weight: weight}, nil
 }
 
 func compileClosedSchema(rawBytes []byte) (compiled *gojsonschema.Schema, err error) {
@@ -292,28 +306,59 @@ func ValidateSchemaAST(root map[string]interface{}) error {
 }
 
 func validateDecodedSchema(root map[string]interface{}) error {
+	_, err := validateDecodedSchemaWithWeight(root)
+	return err
+}
+
+type schemaRegexBudget struct {
+	count int
+	insts int
+}
+
+func (b *schemaRegexBudget) check(label, pattern string) error {
+	if b != nil {
+		b.count++
+		if b.count > MaxSchemaRegexes {
+			return fmt.Errorf("schema exceeds maximum of %d regular expressions", MaxSchemaRegexes)
+		}
+	}
+	insts, err := misc.ValidateBoundedRegex(label, pattern, misc.DefaultMaxRegexPatternLen, misc.DefaultMaxRegexProgInst)
+	if err != nil {
+		return fmt.Errorf("invalid %s: %w", label, err)
+	}
+	if b != nil {
+		b.insts += insts
+	}
+	return nil
+}
+
+func validateDecodedSchemaWithWeight(root map[string]interface{}) (int, error) {
 	nodes := 0
-	if err := validateSchemaNode(root, nodeSchemaObject, 0, &nodes); err != nil {
-		return err
+	var regexes schemaRegexBudget
+	if err := validateSchemaNode(root, nodeSchemaObject, 0, &nodes, &regexes); err != nil {
+		return 0, err
 	}
 	rootRef, err := gojsonreference.NewJsonReference("#")
 	if err != nil {
-		return errors.New("invalid root schema reference")
+		return 0, errors.New("invalid root schema reference")
 	}
 	idNodes := 0
 	if err := scanSchemaPoolIDs(root, rootRef, false, false, 0, &idNodes); err != nil {
-		return err
+		return 0, err
 	}
 	expansions := 0
 	expandedNodes := 0
-	return checkRefGraph(
+	if err := checkRefGraph(
 		root, root, nodeSchemaObject, 0,
 		make(map[string]bool), make(map[uintptr]bool),
 		&expansions, &expandedNodes, false,
-	)
+	); err != nil {
+		return 0, err
+	}
+	return regexes.insts, nil
 }
 
-func validateSchemaNode(node interface{}, kind schemaNodeKind, depth int, nodes *int) error {
+func validateSchemaNode(node interface{}, kind schemaNodeKind, depth int, nodes *int, regexes *schemaRegexBudget) error {
 	if depth > MaxSchemaDepth {
 		return fmt.Errorf("schema exceeds maximum nesting depth of %d", MaxSchemaDepth)
 	}
@@ -324,13 +369,13 @@ func validateSchemaNode(node interface{}, kind schemaNodeKind, depth int, nodes 
 	switch v := node.(type) {
 	case map[string]interface{}:
 		if kind == nodeSchemaObject {
-			if err := validateSchemaObjectKeywords(v); err != nil {
+			if err := validateSchemaObjectKeywords(v, regexes); err != nil {
 				return err
 			}
 		}
 		for k, child := range v {
 			childKind := nextChildKind(kind, k, child)
-			if err := validateSchemaNode(child, childKind, depth+1, nodes); err != nil {
+			if err := validateSchemaNode(child, childKind, depth+1, nodes, regexes); err != nil {
 				return err
 			}
 		}
@@ -340,7 +385,7 @@ func validateSchemaNode(node interface{}, kind schemaNodeKind, depth int, nodes 
 			itemKind = nodeLiteralData
 		}
 		for _, item := range v {
-			if err := validateSchemaNode(item, itemKind, depth+1, nodes); err != nil {
+			if err := validateSchemaNode(item, itemKind, depth+1, nodes, regexes); err != nil {
 				return err
 			}
 		}
@@ -373,7 +418,7 @@ func hasKuboCDMarker(v map[string]interface{}) bool {
 	return false
 }
 
-func validateSchemaObjectKeywords(v map[string]interface{}) error {
+func validateSchemaObjectKeywords(v map[string]interface{}, regexes *schemaRegexBudget) error {
 	if rawSchema, ok := v["$schema"]; ok {
 		uri, isStr := rawSchema.(string)
 		if !isStr || !allowedMetaSchemas[uri] {
@@ -394,6 +439,35 @@ func validateSchemaObjectKeywords(v map[string]interface{}) error {
 	if rawDefs, ok := v["definitions"]; ok {
 		if _, isMap := rawDefs.(map[string]interface{}); !isMap {
 			return errors.New("schema definitions must be an object")
+		}
+	}
+	if rawPat, ok := v["pattern"]; ok {
+		pat, isStr := rawPat.(string)
+		if !isStr {
+			return errors.New("schema pattern must be a string")
+		}
+		if err := regexes.check("schema pattern", pat); err != nil {
+			return err
+		}
+	}
+	if rawPatProps, ok := v[schemaKeyPatternProperties]; ok {
+		patMap, isMap := rawPatProps.(map[string]interface{})
+		if !isMap {
+			return errors.New("schema patternProperties must be an object")
+		}
+		for pat := range patMap {
+			if err := regexes.check("schema patternProperties", pat); err != nil {
+				return err
+			}
+		}
+	}
+	if rawFmt, ok := v["format"]; ok {
+		fmtStr, isStr := rawFmt.(string)
+		if !isStr {
+			return errors.New("schema format must be a string")
+		}
+		if fmtStr == "regex" {
+			return errors.New("schema format \"regex\" is not allowed")
 		}
 	}
 	if rawType, ok := v["type"]; ok {
@@ -545,7 +619,7 @@ func checkRefGraph(
 		childInRef := inRefTarget
 		if kind == nodeSchemaObject {
 			if inRefTarget {
-				if err := validateSchemaObjectKeywords(v); err != nil {
+				if err := validateSchemaObjectKeywords(v, nil); err != nil {
 					return err
 				}
 				if hasKuboCDMarker(v) {

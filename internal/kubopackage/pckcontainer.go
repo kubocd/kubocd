@@ -83,19 +83,13 @@ func (p *PckContainer) SetPackage(pck *Package, status *Status, revision string,
 	}
 	if pck.Schema != nil {
 		var paramTree, contextTree map[string]interface{}
-		if len(pck.Schema.Parameters) > 0 {
-			p.ParameterSchema, err = kuboschema.CompileSchema(pck.Schema.Parameters)
-			if err != nil {
-				return fmt.Errorf("parameterSchema: %w", err)
-			}
+		if pck.paramSchema != nil {
+			p.ParameterSchema = pck.paramSchema
 			paramTree = p.ParameterSchema.Decoded()
 			pck.Schema.Parameters = paramTree
 		}
-		if len(pck.Schema.Context) > 0 {
-			p.ContextSchema, err = kuboschema.CompileSchema(pck.Schema.Context)
-			if err != nil {
-				return fmt.Errorf("contextSchema: %w", err)
-			}
+		if pck.contextSchema != nil {
+			p.ContextSchema = pck.contextSchema
 			contextTree = p.ContextSchema.Decoded()
 			pck.Schema.Context = contextTree
 		}
@@ -127,6 +121,26 @@ func (p *PckContainer) SetPackage(pck *Package, status *Status, revision string,
 		p.DefaultContext = map[string]interface{}{}
 	}
 	return nil
+}
+
+// CacheWeight returns the effective memory weight of the compiled package container
+// for PackageCache accounting, preventing small YAML manifests with expanded
+// TemplateHeader ASTs or compiled regexes from under-reporting their footprint.
+func (p *PckContainer) CacheWeight(rawManifestBytes int64) int64 {
+	if p == nil || p.Package == nil {
+		return rawManifestBytes
+	}
+	weight := rawManifestBytes
+	if p.Package.TemplateHeader != "" {
+		weight += int64(p.Package.parsedTemplateBytes) * 2
+	}
+	if p.ParameterSchema != nil {
+		weight += p.ParameterSchema.Weight()
+	}
+	if p.ContextSchema != nil {
+		weight += p.ContextSchema.Weight()
+	}
+	return weight
 }
 
 func (p *PckContainer) ValidateParameters(params map[string]interface{}) error {

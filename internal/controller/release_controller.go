@@ -207,6 +207,9 @@ func (r *ReleaseReconciler) reconcile2(ctx context.Context, req ctrl.Request, lo
 	release := &kv1alpha1.Release{}
 	err := r.Get(ctx, req.NamespacedName, release)
 	if err != nil {
+		if apierrors.IsNotFound(err) && r.RoleStore != nil {
+			r.RoleStore.UnRegisterRelease(req.NamespacedName)
+		}
 		logger.V(1).Info("Unable to fetch resource. Seems deleted")
 		// we'll ignore not-found errors, since they can't be fixed by an immediate requeue
 		// (we'll need to wait for a new notification), and we can get them on deleted requests.
@@ -345,7 +348,7 @@ func (r *ReleaseReconciler) reconcile2(ctx context.Context, req ctrl.Request, lo
 		}
 		op.pckContainer = stagedContainer
 		if r.ConfigStore.Version() == configVersion {
-			r.PackageCache.Set(packageKey, op.pckContainer, metaSize)
+			r.PackageCache.Set(packageKey, op.pckContainer, op.pckContainer.CacheWeight(metaSize))
 		}
 	} else {
 		logger.V(1).Info("Use already existing published package artifact")
@@ -395,7 +398,7 @@ func (r *ReleaseReconciler) reconcile2(ctx context.Context, req ctrl.Request, lo
 			}
 			// A package loaded while the Configs changed can hold two configurations
 			if r.ConfigStore.Version() == configVersion {
-				r.PackageCache.Set(packageKey, op.pckContainer, originalSize+statusSize)
+				r.PackageCache.Set(packageKey, op.pckContainer, op.pckContainer.CacheWeight(originalSize+statusSize))
 			}
 		}
 	}

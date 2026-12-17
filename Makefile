@@ -66,9 +66,6 @@ endif
 CONTAINER_TOOL ?= docker
 BUILDX ?= $(shell if $(CONTAINER_TOOL) buildx version >/dev/null 2>&1; then echo "$(CONTAINER_TOOL) buildx"; else echo "docker-buildx"; fi)
 
-# When IMMUTABLE_TAG=true (final SemVer releases), docker-buildx and chart-* skip
-# overwriting an already-published tag and record its existing sha256 digest (F19).
-IMMUTABLE_TAG ?= false
 BUILDX_PROVENANCE ?= false
 
 ##@ General
@@ -209,10 +206,10 @@ build-webhook: ## Build kubocd-webhook server binary.
 
 
 .PHONY: cli-release
-cli-release: display  ## Upload a release of kubocd cli client (uses pinned SYFT_IMAGE shim if syft is not on PATH)
+cli-release: display  ## Upload a release of kubocd cli client (always uses pinned SYFT_IMAGE shim unless USE_HOST_SYFT=true)
 	@set -eu; \
 	shimdir=""; \
-	if ! command -v syft >/dev/null 2>&1; then \
+	if [ "$${USE_HOST_SYFT:-false}" != "true" ]; then \
 		shimdir="$$(mktemp -d)"; \
 		trap 'rm -rf "$$shimdir"' EXIT; \
 		printf '#!/usr/bin/env bash\nexec %s run --rm --network=none --tmpfs /tmp:rw,mode=1777 --user "$$(id -u):$$(id -g)" -e HOME=/tmp -e SYFT_CHECK_FOR_APP_UPDATE=false -v "$$PWD:/work" -w /work %s "$$@"\n' "$(CONTAINER_TOOL)" "$(SYFT_IMAGE)" > "$$shimdir/syft"; \
@@ -251,22 +248,14 @@ REGISTRY_IMAGE ?= docker.io/library/registry:2.8.3@sha256:a3d8aaa63ed8681a604f1d
 docker-buildx: check-registry display  ## Build and push multi-arch server image (records digest in tmp/image.digest)
 	@set -euo pipefail; \
 	mkdir -p tmp; \
-	tag_state="absent"; \
-	if [ "$(IMMUTABLE_TAG)" = "true" ]; then \
-		tag_state="$$(BUILDX="$(BUILDX)" bash hack/oci-tag-digest.sh "$(IMG_REPO):$(APP_VERSION)" tmp/image.digest)"; \
-	fi; \
-	if [ "$$tag_state" = "present" ]; then \
-		echo "Immutable image $(IMG_REPO):$(APP_VERSION) already published ($$(cat tmp/image.digest)), skipping rebuild."; \
-	else \
-		rm -f tmp/buildx-metadata.json tmp/image.digest; \
-		$(BUILDX) create --name kubocd-builder --driver=docker-container --driver-opt image=$(BUILDKIT_IMAGE) || true; \
-		status=0; \
-		$(BUILDX) build --builder kubocd-builder --push --platform=$(PLATFORMS) --provenance=$(BUILDX_PROVENANCE) --metadata-file tmp/buildx-metadata.json --build-arg VERSION=$(APP_VERSION) --build-arg BUILD_TS=$(BUILD_TS) --tag $(IMG_REPO):$(APP_VERSION) -f Dockerfile . || status=$$?; \
-		$(BUILDX) rm kubocd-builder || true; \
-		[ "$$status" -eq 0 ] || exit "$$status"; \
-		sed -nE 's/.*"containerimage\.digest"[[:space:]]*:[[:space:]]*"(sha256:[0-9a-f]{64})".*/\1/p' tmp/buildx-metadata.json > tmp/image.digest; \
-		grep -Eq '^sha256:[0-9a-f]{64}$$' tmp/image.digest; \
-	fi
+	rm -f tmp/buildx-metadata.json tmp/image.digest; \
+	$(BUILDX) create --name kubocd-builder --driver=docker-container --driver-opt image=$(BUILDKIT_IMAGE) || true; \
+	status=0; \
+	$(BUILDX) build --builder kubocd-builder --push --platform=$(PLATFORMS) --provenance=$(BUILDX_PROVENANCE) --metadata-file tmp/buildx-metadata.json --build-arg VERSION=$(APP_VERSION) --build-arg BUILD_TS=$(BUILD_TS) --tag $(IMG_REPO):$(APP_VERSION) -f Dockerfile . || status=$$?; \
+	$(BUILDX) rm kubocd-builder || true; \
+	[ "$$status" -eq 0 ] || exit "$$status"; \
+	sed -nE 's/.*"containerimage\.digest"[[:space:]]*:[[:space:]]*"(sha256:[0-9a-f]{64})".*/\1/p' tmp/buildx-metadata.json > tmp/image.digest; \
+	grep -Eq '^sha256:[0-9a-f]{64}$$' tmp/image.digest
 
 
 ##@ Helm
@@ -297,18 +286,10 @@ chart-ctrl-yaml: check-registry ## Generate the helm/kubocd-ctrl/Chart.yaml
 chart-ctrl: chart-ctrl-yaml ## Build and push controller helm chart (records digest in tmp/chart-ctrl.digest)
 	@set -euo pipefail; \
 	mkdir -p tmp; \
-	tag_state="absent"; \
-	if [ "$(IMMUTABLE_TAG)" = "true" ]; then \
-		tag_state="$$(BUILDX="$(BUILDX)" bash hack/oci-tag-digest.sh "$(HELM_DOCKER_REPO)/kubocd-ctrl:$(HELM_VERSION)" tmp/chart-ctrl.digest)"; \
-	fi; \
-	if [ "$$tag_state" = "present" ]; then \
-		echo "Immutable chart $(HELM_DOCKER_REPO)/kubocd-ctrl:$(HELM_VERSION) already published ($$(cat tmp/chart-ctrl.digest)), skipping push."; \
-	else \
-		rm -f tmp/chart-ctrl.digest; \
-		(cd ./helm && helm package -d ./../tmp kubocd-ctrl && helm push ./../tmp/kubocd-ctrl-${HELM_VERSION}.tgz oci://${HELM_DOCKER_REPO}) 2>&1 | tee tmp/chart-ctrl-push.log; \
-		awk '/^Digest:[[:space:]]*sha256:/ {print $$2}' tmp/chart-ctrl-push.log > tmp/chart-ctrl.digest; \
-		grep -Eq '^sha256:[0-9a-f]{64}$$' tmp/chart-ctrl.digest; \
-	fi
+	rm -f tmp/chart-ctrl.digest; \
+	(cd ./helm && helm package -d ./../tmp kubocd-ctrl && helm push ./../tmp/kubocd-ctrl-${HELM_VERSION}.tgz oci://${HELM_DOCKER_REPO}) 2>&1 | tee tmp/chart-ctrl-push.log; \
+	awk '/^Digest:[[:space:]]*sha256:/ {print $$2}' tmp/chart-ctrl-push.log > tmp/chart-ctrl.digest; \
+	grep -Eq '^sha256:[0-9a-f]{64}$$' tmp/chart-ctrl.digest
 
 
 define CHART_WH_YAML
@@ -333,18 +314,10 @@ chart-wh-yaml: check-registry ## Generate the helm/kubocd-wh/Chart.yaml
 chart-wh: chart-wh-yaml ## Build and push webhook helm chart (records digest in tmp/chart-wh.digest)
 	@set -euo pipefail; \
 	mkdir -p tmp; \
-	tag_state="absent"; \
-	if [ "$(IMMUTABLE_TAG)" = "true" ]; then \
-		tag_state="$$(BUILDX="$(BUILDX)" bash hack/oci-tag-digest.sh "$(HELM_DOCKER_REPO)/kubocd-wh:$(HELM_VERSION)" tmp/chart-wh.digest)"; \
-	fi; \
-	if [ "$$tag_state" = "present" ]; then \
-		echo "Immutable chart $(HELM_DOCKER_REPO)/kubocd-wh:$(HELM_VERSION) already published ($$(cat tmp/chart-wh.digest)), skipping push."; \
-	else \
-		rm -f tmp/chart-wh.digest; \
-		(cd ./helm && helm package -d ./../tmp kubocd-wh && helm push ./../tmp/kubocd-wh-${HELM_VERSION}.tgz oci://${HELM_DOCKER_REPO}) 2>&1 | tee tmp/chart-wh-push.log; \
-		awk '/^Digest:[[:space:]]*sha256:/ {print $$2}' tmp/chart-wh-push.log > tmp/chart-wh.digest; \
-		grep -Eq '^sha256:[0-9a-f]{64}$$' tmp/chart-wh.digest; \
-	fi
+	rm -f tmp/chart-wh.digest; \
+	(cd ./helm && helm package -d ./../tmp kubocd-wh && helm push ./../tmp/kubocd-wh-${HELM_VERSION}.tgz oci://${HELM_DOCKER_REPO}) 2>&1 | tee tmp/chart-wh-push.log; \
+	awk '/^Digest:[[:space:]]*sha256:/ {print $$2}' tmp/chart-wh-push.log > tmp/chart-wh.digest; \
+	grep -Eq '^sha256:[0-9a-f]{64}$$' tmp/chart-wh.digest
 
 .PHONY: charts
 charts: display chart-ctrl chart-wh ## Build and push both charts

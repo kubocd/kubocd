@@ -26,6 +26,7 @@ import (
 	"io"
 	"kubocd/internal/archiveio"
 	"kubocd/internal/kubopackage"
+	"kubocd/internal/misc"
 	"kubocd/internal/tmpl"
 	"maps"
 	"net/url"
@@ -484,7 +485,7 @@ func (r *ReleaseReconciler) verifyStagedChartArchive(
 		return nil, "", 0, stats, NewReconcileError(fmt.Errorf("invalid chart archive '%s': %w", tgzName, metaErr), true, "OCIImage")
 	}
 	var md chartMetadata
-	if err := yaml.Unmarshal(chartYAML, &md); err != nil {
+	if err := misc.CheckYAMLKeys(chartYAML); err != nil || yaml.Unmarshal(chartYAML, &md) != nil {
 		return nil, "", 0, stats, NewReconcileError(fmt.Errorf("invalid Chart.yaml in '%s'", tgzName), true, "OCIImage")
 	}
 	if md.Name != expected.Name || md.Version != expected.Version {

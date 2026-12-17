@@ -29,7 +29,6 @@ import (
 	"net/url"
 	"reflect"
 	"regexp"
-	"regexp/syntax"
 	"slices"
 	"strconv"
 	"strings"
@@ -42,18 +41,27 @@ import (
 )
 
 const (
-	maxRegexPatternLen     = 4096
-	maxRegexProgInst       = 2048
+	maxRegexPatternLen     = misc.DefaultMaxRegexPatternLen
+	maxRegexProgInst       = misc.DefaultMaxRegexProgInst
 	maxSemverConstraintLen = 4096
 	maxSemverVersionLen    = 256
+	maxUniqComplexItems    = 256
 )
+
+var (
+	sprigIdentityStringFuncs = []string{"camelcase", "lower", "nospace", "title", "trim", "upper"}
+	sprigDoubleStringFuncs   = []string{"kebabcase", "snakecase"}
+	sprigTrimAffixFuncs      = []string{"trimPrefix", "trimSuffix"}
+)
+
+const fnToJSON = "toJson"
 
 // releaseSprigFunctions lists the scalar and read-only sprig functions allowed
 // in Tier 1 Release parameter templates.
 var releaseSprigFunctions = []string{
 	// Strings
 	"camelcase", "contains", "hasPrefix", "hasSuffix", "kebabcase", "lower", "nospace", "snakecase",
-	"substr", "title", "trim", "trimAll", "trimPrefix", "trimSuffix", "trunc", "upper",
+	"substr", "title", "trim", "trimPrefix", "trimSuffix", "trunc", "upper",
 	// Lists (read-only O(1))
 	"first", "last",
 	// Dictionaries (read-only O(1))
@@ -87,8 +95,9 @@ var releaseKubocdFunctions = template.FuncMap{
 	"repeat":        repeat,
 	"replace":       replace,
 	"required":      required,
-	"toJson":        toJSON,
+	fnToJSON:        toJSON,
 	"toYaml":        toYAML,
+	"trimAll":       trimAllBounded,
 	"urlParse":      urlParse,
 }
 
@@ -185,8 +194,9 @@ var (
 )
 
 func init() {
-	// Verify all Tier 1 sprig wrapper signatures fail fast at package init.
+	// Verify all Tier 1 and Tier 2 wrapper signatures fail fast at package init.
 	_ = releaseFuncs(releaseFunctions.funcs, NewReleaseState(false))
+	_ = packageFuncs(packageBaseFuncs, NewPackageState(), false)
 }
 
 // ReleaseFunctions returns the container-free, loop-free Tier 1 function set
@@ -317,7 +327,7 @@ func releaseFuncs(base template.FuncMap, state *ReleaseState) template.FuncMap {
 	funcs["toYaml"] = func(v interface{}) (string, error) {
 		return toYAMLWithLimit(v, maxReleaseDerivedString, state)
 	}
-	funcs["toJson"] = func(v interface{}) (string, error) {
+	funcs[fnToJSON] = func(v interface{}) (string, error) {
 		return toJSONWithLimit(v, maxReleaseDerivedString, state)
 	}
 	funcs["keys"] = func(dicts ...map[string]interface{}) ([]string, error) {
@@ -355,24 +365,39 @@ func bindReleaseStringFuncs(base, funcs template.FuncMap, state *ReleaseState) {
 			return res, nil
 		}
 	}
-	for _, name := range []string{"camelcase", "lower", "nospace", "title", "trim", "upper"} {
+	for _, name := range sprigIdentityStringFuncs {
 		bindStr1(name, 1)
 	}
-	for _, name := range []string{"kebabcase", "snakecase"} {
+	for _, name := range sprigDoubleStringFuncs {
 		bindStr1(name, 2)
 	}
-	for _, name := range []string{"trimAll", "trimPrefix", "trimSuffix"} {
+	for _, name := range sprigTrimAffixFuncs {
 		orig := mustFunc[func(string, string) string](base, name)
 		fnName := name
 		funcs[fnName] = func(a, s string) (string, error) {
-			if len(s) > maxReleaseDerivedString {
+			if len(a) > maxReleaseDerivedString || len(s) > maxReleaseDerivedString {
 				return "", textResultLimitFor(fnName, maxReleaseDerivedString)
+			}
+			if err := state.chargeScan(fnName, min(len(a), len(s))+1); err != nil {
+				return "", err
 			}
 			if err := state.chargeAlloc(fnName, len(s)); err != nil {
 				return "", err
 			}
 			return orig(a, s), nil
 		}
+	}
+	funcs["trimAll"] = func(a, s string) (string, error) {
+		if len(a) > maxReleaseDerivedString || len(s) > maxReleaseDerivedString {
+			return "", textResultLimitFor("trimAll", maxReleaseDerivedString)
+		}
+		if err := state.chargeScan("trimAll", len(a)+len(s)); err != nil {
+			return "", err
+		}
+		if err := state.chargeAlloc("trimAll", len(s)); err != nil {
+			return "", err
+		}
+		return trimAllLinear(a, s), nil
 	}
 	origTrunc := mustFunc[func(int, string) string](base, "trunc")
 	funcs["trunc"] = func(c int, s string) (string, error) {
@@ -530,8 +555,8 @@ func bindReleaseMathFuncs(base, funcs template.FuncMap, state *ReleaseState) {
 }
 
 // packageFuncs binds Tier 2 instrumentation hooks (__kcdTick, __kcdOut),
-// deadline-aware resolveDNS when enabled, and the lightweight retained-bytes
-// counter on container builders and repeat.
+// deadline-aware resolveDNS when enabled, and the shared retained-bytes
+// budget across all allocating Tier 2 functions.
 func packageFuncs(base template.FuncMap, state *PackageState, allowDNS bool) template.FuncMap {
 	funcs := make(template.FuncMap, len(base)+2)
 	for k, v := range base {
@@ -587,7 +612,221 @@ func packageFuncs(base template.FuncMap, state *PackageState, allowDNS bool) tem
 	funcs["repeat"] = func(count int, s string) (string, error) {
 		return repeatWithLimit(count, s, maxRenderedText, nil, state)
 	}
+	funcs["uniq"] = func(list interface{}) ([]interface{}, error) {
+		return uniqListWithState(state, list)
+	}
+	bindPackageRetainedSprigStringFuncs(base, funcs, state)
+	bindPackageRetainedKubocdFuncs(base, funcs, state)
 	return funcs
+}
+
+func bindPackageRetainedSprigStringFuncs(base, funcs template.FuncMap, state *PackageState) {
+	bindSprig1 := func(name string, factor int) {
+		orig := mustFunc[func(string) string](base, name)
+		funcs[name] = func(s string) (string, error) {
+			if err := state.checkDeadline(); err != nil {
+				return "", err
+			}
+			if boundMultiply(len(s), factor) > maxRenderedText {
+				return "", textResultLimit(name)
+			}
+			res := orig(s)
+			if len(res) > maxRenderedText {
+				return "", textResultLimit(name)
+			}
+			return res, state.chargeRetained(name, len(res))
+		}
+	}
+	for _, name := range sprigIdentityStringFuncs {
+		bindSprig1(name, 1)
+	}
+	bindSprig1("sha256sum", 1)
+	for _, name := range sprigDoubleStringFuncs {
+		bindSprig1(name, 2)
+	}
+	for _, name := range sprigTrimAffixFuncs {
+		orig := mustFunc[func(string, string) string](base, name)
+		fnName := name
+		funcs[fnName] = func(a, s string) (string, error) {
+			if err := state.checkDeadline(); err != nil {
+				return "", err
+			}
+			if len(a) > maxRenderedText || len(s) > maxRenderedText {
+				return "", textResultLimit(fnName)
+			}
+			res := orig(a, s)
+			return res, state.chargeRetained(fnName, len(res))
+		}
+	}
+	origTrunc := mustFunc[func(int, string) string](base, "trunc")
+	funcs["trunc"] = func(c int, s string) (string, error) {
+		if err := state.checkDeadline(); err != nil {
+			return "", err
+		}
+		n := len(s)
+		if c >= 0 && c < n {
+			n = c
+		}
+		if n > maxRenderedText {
+			return "", textResultLimit("trunc")
+		}
+		res := origTrunc(c, s)
+		return res, state.chargeRetained("trunc", len(res))
+	}
+	origSubstr := mustFunc[func(int, int, string) string](base, "substr")
+	funcs["substr"] = func(start, end int, s string) (string, error) {
+		if err := state.checkDeadline(); err != nil {
+			return "", err
+		}
+		n := len(s)
+		if start >= 0 && end > start && end <= n {
+			n = end - start
+		}
+		if n > maxRenderedText {
+			return "", textResultLimit("substr")
+		}
+		res := origSubstr(start, end, s)
+		if len(res) > maxRenderedText {
+			return "", textResultLimit("substr")
+		}
+		return res, state.chargeRetained("substr", len(res))
+	}
+}
+
+func chargePackageResult(state *PackageState, name string, v interface{}) error {
+	switch val := v.(type) {
+	case string:
+		return state.chargeRetained(name, len(val))
+	case []string:
+		bytes := len(val) * 16
+		for _, item := range val {
+			bytes += len(item)
+		}
+		return state.chargeRetained(name, bytes)
+	case []int:
+		return state.chargeRetained(name, len(val)*8)
+	case map[string]string:
+		bytes := len(val) * 48
+		for k, item := range val {
+			bytes += len(k) + len(item)
+		}
+		return state.chargeRetained(name, bytes)
+	default:
+		size, err := checkContainerValueSize(name, v, 0, 0, maxRenderedText)
+		if err != nil {
+			return err
+		}
+		return state.chargeRetained(name, size+64)
+	}
+}
+
+func wrapPkg1[A, R any](base, funcs template.FuncMap, state *PackageState, names ...string) {
+	for _, name := range names {
+		orig, fnName := mustFunc[func(A) (R, error)](base, name), name
+		funcs[fnName] = func(a A) (R, error) {
+			var zero R
+			if err := state.checkDeadline(); err != nil {
+				return zero, err
+			}
+			res, err := orig(a)
+			if err != nil {
+				return zero, err
+			}
+			return res, chargePackageResult(state, fnName, res)
+		}
+	}
+}
+
+func wrapPkg2[A, B, R any](base, funcs template.FuncMap, state *PackageState, names ...string) {
+	for _, name := range names {
+		orig, fnName := mustFunc[func(A, B) (R, error)](base, name), name
+		funcs[fnName] = func(a A, b B) (R, error) {
+			var zero R
+			if err := state.checkDeadline(); err != nil {
+				return zero, err
+			}
+			res, err := orig(a, b)
+			if err != nil {
+				return zero, err
+			}
+			return res, chargePackageResult(state, fnName, res)
+		}
+	}
+}
+
+func wrapPkg3[A, B, C, R any](base, funcs template.FuncMap, state *PackageState, names ...string) {
+	for _, name := range names {
+		orig, fnName := mustFunc[func(A, B, C) (R, error)](base, name), name
+		funcs[fnName] = func(a A, b B, c C) (R, error) {
+			var zero R
+			if err := state.checkDeadline(); err != nil {
+				return zero, err
+			}
+			res, err := orig(a, b, c)
+			if err != nil {
+				return zero, err
+			}
+			return res, chargePackageResult(state, fnName, res)
+		}
+	}
+}
+
+func wrapPkgVar[A, R any](base, funcs template.FuncMap, state *PackageState, names ...string) {
+	for _, name := range names {
+		orig, fnName := mustFunc[func(...A) (R, error)](base, name), name
+		funcs[fnName] = func(args ...A) (R, error) {
+			var zero R
+			if err := state.checkDeadline(); err != nil {
+				return zero, err
+			}
+			res, err := orig(args...)
+			if err != nil {
+				return zero, err
+			}
+			return res, chargePackageResult(state, fnName, res)
+		}
+	}
+}
+
+func wrapPkgLeadVar[A, B, R any](base, funcs template.FuncMap, state *PackageState, names ...string) {
+	for _, name := range names {
+		orig, fnName := mustFunc[func(A, ...B) (R, error)](base, name), name
+		funcs[fnName] = func(first A, rest ...B) (R, error) {
+			var zero R
+			if err := state.checkDeadline(); err != nil {
+				return zero, err
+			}
+			res, err := orig(first, rest...)
+			if err != nil {
+				return zero, err
+			}
+			return res, chargePackageResult(state, fnName, res)
+		}
+	}
+}
+
+func bindPackageRetainedKubocdFuncs(base, funcs template.FuncMap, state *PackageState) {
+	wrapPkg1[string, string](base, funcs, state, "b64enc", "b64dec")
+	wrapPkg1[interface{}, string](base, funcs, state, "toYaml", fnToJSON)
+	wrapPkg1[string, map[string]interface{}](base, funcs, state, "fromYaml", "fromJson", "urlParse")
+	wrapPkg1[interface{}, []string](base, funcs, state, "sortAlpha")
+	wrapPkg1[int, []int](base, funcs, state, "until")
+	wrapPkg1[interface{}, []interface{}](base, funcs, state, "compact")
+	wrapPkg2[string, string, string](base, funcs, state, "trimAll")
+	wrapPkg2[int, string, string](base, funcs, state, "indent", "nindent")
+	wrapPkg2[string, interface{}, string](base, funcs, state, "join")
+	wrapPkg2[string, map[string]interface{}, map[string]interface{}](base, funcs, state, "imageRedirect")
+	wrapPkg2[string, string, map[string]string](base, funcs, state, "split")
+	wrapPkg2[string, string, []string](base, funcs, state, "splitList")
+	wrapPkg3[string, string, string, string](base, funcs, state, "replace", "regexReplaceAll")
+	wrapPkg3[string, int, string, map[string]string](base, funcs, state, "splitn")
+	wrapPkg3[int, int, int, []int](base, funcs, state, "untilStep")
+	wrapPkgVar[interface{}, string](base, funcs, state, fnPrint, fnPrintln, "quote", "html", "js", "urlquery")
+	wrapPkgVar[int, string](base, funcs, state, "seq")
+	wrapPkgVar[map[string]interface{}, []string](base, funcs, state, "keys")
+	wrapPkgLeadVar[string, interface{}, string](base, funcs, state, "printf")
+	wrapPkgLeadVar[map[string]interface{}, string, map[string]interface{}](base, funcs, state, "omit")
+	wrapPkgLeadVar[interface{}, interface{}, []interface{}](base, funcs, state, "without")
 }
 
 // shownError is an error message that render errors keep as written: a
@@ -820,7 +1059,6 @@ var (
 	sprigSplitList     = sprig.TxtFuncMap()["splitList"].(func(string, string) []string)
 	sprigSplitn        = sprig.TxtFuncMap()["splitn"].(func(string, int, string) map[string]string)
 	sprigCompact       = sprig.TxtFuncMap()["compact"].(func(interface{}) []interface{})
-	sprigUniq          = sprig.TxtFuncMap()["uniq"].(func(interface{}) []interface{})
 	sprigOmit          = sprig.TxtFuncMap()["omit"].(func(map[string]interface{}, ...string) map[string]interface{})
 	sprigSemverCompare = sprig.TxtFuncMap()["semverCompare"].(func(string, string) (bool, error))
 )
@@ -1176,11 +1414,86 @@ func compactList(list interface{}) ([]interface{}, error) {
 	return sprigCompact(list), nil
 }
 
+func trimAllLinear(cutset, s string) string {
+	if s == "" || cutset == "" {
+		return s
+	}
+	for i := 0; i < len(cutset); i++ {
+		if cutset[i] >= utf8.RuneSelf {
+			set := make(map[rune]struct{}, 16)
+			for _, r := range cutset {
+				set[r] = struct{}{}
+			}
+			return strings.TrimFunc(s, func(r rune) bool {
+				_, ok := set[r]
+				return ok
+			})
+		}
+	}
+	return strings.Trim(s, cutset)
+}
+
+func trimAllBounded(a, s string) (string, error) {
+	if len(a) > maxRenderedText || len(s) > maxRenderedText {
+		return "", textResultLimit("trimAll")
+	}
+	return trimAllLinear(a, s), nil
+}
+
 func uniqList(list interface{}) ([]interface{}, error) {
-	if n, ok := sliceLen(list); ok && n > maxContainerEntries {
+	return uniqListWithState(nil, list)
+}
+
+func uniqListWithState(pkg *PackageState, list interface{}) ([]interface{}, error) {
+	if err := pkg.checkDeadline(); err != nil {
+		return nil, err
+	}
+	if list == nil {
+		return nil, nil
+	}
+	rv := reflect.ValueOf(list)
+	if rv.Kind() != reflect.Slice && rv.Kind() != reflect.Array {
+		return nil, shownf("uniq: the input must be a list")
+	}
+	if rv.Len() > maxContainerEntries {
 		return nil, &limitError{msg: fmt.Sprintf("uniq: exceeds the maximum of %d items", maxContainerEntries)}
 	}
-	return sprigUniq(list), nil
+	seen := make(map[interface{}]struct{})
+	var complexSeen []interface{}
+	out := make([]interface{}, 0, rv.Len())
+	for i := 0; i < rv.Len(); i++ {
+		if i&255 == 0 {
+			if err := pkg.checkDeadline(); err != nil {
+				return nil, err
+			}
+		}
+		item := rv.Index(i).Interface()
+		iv := reflect.ValueOf(item)
+		if item == nil || (iv.IsValid() && iv.Comparable()) {
+			if _, ok := seen[item]; ok {
+				continue
+			}
+			seen[item] = struct{}{}
+			out = append(out, item)
+			continue
+		}
+		if slices.ContainsFunc(complexSeen, func(prev interface{}) bool { return reflect.DeepEqual(item, prev) }) {
+			continue
+		}
+		if len(complexSeen) >= maxUniqComplexItems {
+			return nil, &limitError{msg: fmt.Sprintf("uniq: exceeds the maximum of %d non-comparable items", maxUniqComplexItems)}
+		}
+		complexSeen = append(complexSeen, item)
+		out = append(out, item)
+	}
+	valBytes, err := checkContainerValueSize("uniq", out, 0, 0, maxRenderedText)
+	if err != nil {
+		return nil, err
+	}
+	if err := pkg.chargeRetained("uniq", len(out)*32+valBytes); err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 func omitDict(d map[string]interface{}, keys ...string) (map[string]interface{}, error) {
@@ -1337,85 +1650,19 @@ func join(separator string, value interface{}) (string, error) {
 	return sprigJoin(separator, value), nil
 }
 
-// estimateSyntaxInst bounds the compiled program size of an unsimplified
-// regexp/syntax AST before Simplify() expands bounded repetitions such as a{0,1000}.
-func estimateSyntaxInst(re *syntax.Regexp, limit int) int {
-	if re == nil || limit <= 0 {
-		return limit + 1
-	}
-	switch re.Op {
-	case syntax.OpRepeat:
-		child := estimateSyntaxInst(re.Sub[0], limit)
-		if child > limit {
-			return limit + 1
-		}
-		count := re.Max
-		if count < 0 {
-			count = re.Min + 1
-		}
-		if count < re.Min {
-			count = re.Min
-		}
-		if count == 0 {
-			return 1
-		}
-		perCopy := child + 1
-		if count > limit/perCopy {
-			return limit + 1
-		}
-		return count * perCopy
-	case syntax.OpStar, syntax.OpPlus, syntax.OpQuest, syntax.OpCapture:
-		return 2 + estimateSyntaxInst(re.Sub[0], limit)
-	case syntax.OpConcat, syntax.OpAlternate:
-		total := 1
-		for _, sub := range re.Sub {
-			c := estimateSyntaxInst(sub, limit-total)
-			if c > limit-total {
-				return limit + 1
-			}
-			total += c + 1
-		}
-		return total
-	case syntax.OpLiteral:
-		return max(len(re.Rune), 1)
-	default:
-		return 1
-	}
-}
-
 // compileBoundedRegex parses and validates pattern with regexp/syntax before
 // compiling, enforcing source length and compiled instruction caps.
 func compileBoundedRegex(name, pattern string) (*regexp.Regexp, error) {
-	if len(pattern) > maxRegexPatternLen {
-		return nil, &limitError{
-			msg: fmt.Sprintf("%s: pattern exceeds the maximum length of %d bytes", name, maxRegexPatternLen),
-		}
-	}
-	parsed, err := syntax.Parse(pattern, syntax.Perl)
+	re, err := misc.CompileBoundedRegex(name, pattern, maxRegexPatternLen, maxRegexProgInst)
 	if err != nil {
-		var synErr *syntax.Error
-		if errors.As(err, &synErr) && synErr.Code == syntax.ErrLarge {
+		if errors.Is(err, misc.ErrRegexLimit) {
 			return nil, &limitError{
-				msg: fmt.Sprintf("%s: compiled pattern exceeds the maximum of %d instructions", name, maxRegexProgInst),
+				msg: strings.TrimPrefix(err.Error(), misc.ErrRegexLimit.Error()+": "),
 			}
 		}
 		return nil, err
 	}
-	if estimateSyntaxInst(parsed, maxRegexProgInst) > maxRegexProgInst {
-		return nil, &limitError{
-			msg: fmt.Sprintf("%s: compiled pattern exceeds the maximum of %d instructions", name, maxRegexProgInst),
-		}
-	}
-	prog, err := syntax.Compile(parsed.Simplify())
-	if err != nil {
-		return nil, err
-	}
-	if len(prog.Inst) > maxRegexProgInst {
-		return nil, &limitError{
-			msg: fmt.Sprintf("%s: compiled pattern exceeds the maximum of %d instructions", name, maxRegexProgInst),
-		}
-	}
-	return regexp.Compile(pattern)
+	return re, nil
 }
 
 func regexMatchBounded(pattern, s string) (bool, error) {
@@ -1758,7 +2005,40 @@ func resolveDNS(host string) (string, error) {
 	return resolveDNSWithDeadline(host, nil)
 }
 
+func validateDNSHost(host string) error {
+	trimmed := strings.TrimSuffix(host, ".")
+	if trimmed == "" || len(trimmed) > 253 {
+		return shownf("resolveDNS: invalid host name")
+	}
+	if net.ParseIP(trimmed) != nil {
+		return nil
+	}
+	for _, label := range strings.Split(trimmed, ".") {
+		if len(label) == 0 || len(label) > 63 {
+			return shownf("resolveDNS: invalid host name")
+		}
+		for i := 0; i < len(label); i++ {
+			c := label[i]
+			isAlphaNum := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+			if isAlphaNum {
+				continue
+			}
+			if c == '-' && i > 0 && i+1 < len(label) {
+				continue
+			}
+			return shownf("resolveDNS: invalid host name")
+		}
+	}
+	return nil
+}
+
 func resolveDNSWithDeadline(host string, state *PackageState) (string, error) {
+	if err := state.chargeDNSLookup(); err != nil {
+		return "", err
+	}
+	if err := validateDNSHost(host); err != nil {
+		return "", err
+	}
 	timeout := maxDNSCallTimeout
 	if state != nil && !state.deadline.IsZero() {
 		rem := time.Until(state.deadline)
@@ -1887,31 +2167,31 @@ func toJSON(v interface{}) (string, error) {
 }
 
 func toJSONWithLimit(v interface{}, limit int, state *ReleaseState) (string, error) {
-	size, err := checkContainerValueSize("toJson", v, 0, 0, limit)
+	size, err := checkContainerValueSize(fnToJSON, v, 0, 0, limit)
 	if err != nil {
 		return "", err
 	}
-	if err := state.chargeScan("toJson", size); err != nil {
+	if err := state.chargeScan(fnToJSON, size); err != nil {
 		return "", err
 	}
-	if err := state.chargeAlloc("toJson", size); err != nil {
+	if err := state.chargeAlloc(fnToJSON, size); err != nil {
 		return "", err
 	}
-	w := &limitedBytesWriter{limit: limit + 1, name: "toJson"}
+	w := &limitedBytesWriter{limit: limit + 1, name: fnToJSON}
 	enc := json.NewEncoder(w)
 	enc.SetEscapeHTML(false)
 	if err := enc.Encode(v); err != nil {
 		if errors.Is(err, ErrLimit) {
 			return "", err
 		}
-		return "", shownf("toJson: unable to marshal value")
+		return "", shownf("%s: unable to marshal value", fnToJSON)
 	}
 	out := strings.TrimSuffix(w.buf.String(), "\n")
 	if len(out) > limit {
-		return "", textResultLimitFor("toJson", limit)
+		return "", textResultLimitFor(fnToJSON, limit)
 	}
 	if extra := len(out) - size; extra > 0 {
-		if err := state.chargeAlloc("toJson", extra); err != nil {
+		if err := state.chargeAlloc(fnToJSON, extra); err != nil {
 			return "", err
 		}
 	}

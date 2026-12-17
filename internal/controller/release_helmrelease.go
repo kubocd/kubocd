@@ -315,6 +315,19 @@ func PopulateHelmRelease(
 	if err := validateHelmReleaseBoundary(current, release, helmRepositoryName, chartRef); err != nil {
 		return fmt.Errorf("module '%s': %w", module.Name, err)
 	}
+	current.Interval = clampMinInterval(current.Interval)
+	if current.Chart != nil && current.Chart.Spec.Interval != nil {
+		clamped := clampMinInterval(*current.Chart.Spec.Interval)
+		current.Chart.Spec.Interval = &clamped
+	}
+	if current.Install != nil && current.Install.Strategy != nil && current.Install.Strategy.RetryInterval != nil {
+		clamped := clampMinInterval(*current.Install.Strategy.RetryInterval)
+		current.Install.Strategy.RetryInterval = &clamped
+	}
+	if current.Upgrade != nil && current.Upgrade.Strategy != nil && current.Upgrade.Strategy.RetryInterval != nil {
+		clamped := clampMinInterval(*current.Upgrade.Strategy.RetryInterval)
+		current.Upgrade.Strategy.RetryInterval = &clamped
+	}
 	helmRelease.Spec = *current
 	return nil
 }

@@ -33,13 +33,13 @@ grep -E 'secrets|configmaps|replications|clusterconnections|(^| )contracts(/|$)|
 
 # 2. Lint and render both Helm charts and verify controller/webhook RBAC, strategy, and SA token rules
 make verify-charts
-# Expected: "verify-charts passed: helm lint, helm template, RBAC, strategy, and SA token checks succeeded."
+# Expected: exit code 0 ("==> Linting kubocd-ctrl", "==> Linting kubocd-wh", and Go chart verification tests ok)
 
 # 3. Verify live cluster authorization against the controller ServiceAccount
 # Replace 'kubocd' and 'kubocd-ctrl-controller' with your install namespace and '<release>-controller' SA.
 # Check both --all-namespaces (ClusterRoleBindings) and -n kubocd (any stray namespaced RoleBindings).
 for scope in "--all-namespaces" "-n kubocd"; do
-  for res in secrets configmaps replications.kubocd.kubotal.io clusterconnections.kubocd.kubotal.io pods namespaces endpoints endpointslices.discovery.k8s.io; do
+  for res in secrets configmaps replications.kubocd.kubotal.io clusterconnections.kubocd.kubotal.io contracts.kubocd.kubotal.io pods namespaces endpoints endpointslices.discovery.k8s.io; do
     for verb in get list watch create update patch delete; do
       printf '%-16s %-40s %-7s -> ' "$scope" "$res" "$verb"
       kubectl auth can-i "$verb" "$res" $scope \
@@ -121,9 +121,10 @@ Role name: `<webhook-clusterRoleName>` in `helm/kubocd-wh`.
 | --------- | -------- | ----------- | ------ | ------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | _(none)_  | _(none)_ | `rules: []` | 0      | Cluster | `kubocd-wh` runs stateless `DELETE`-only validation webhooks on `releases` and `contexts` with zero Kubernetes API permissions. Both its `ServiceAccount` and `Deployment` set `automountServiceAccountToken: false` by default. |
 
-When both `webhook.metrics.enabled: true` and `webhook.metrics.secured: true` are configured, `helm/kubocd-wh` sets
-`automountServiceAccountToken: true` on the webhook `ServiceAccount` and `Deployment` so the metrics server can call
-`TokenReview` and `SubjectAccessReview` using the optional `metrics-auth` role below.
+When both `webhook.metrics.enabled: true` and `webhook.metrics.secured: true` are configured, `helm/kubocd-wh` keeps
+`automountServiceAccountToken: false` on the webhook `ServiceAccount` and sets `automountServiceAccountToken: true`
+exclusively on the webhook `Deployment` PodSpec so the metrics server can call `TokenReview` and `SubjectAccessReview`
+using the optional `metrics-auth` role below.
 
 ## 5. Optional Secured Metrics RBAC (`kubocd-ctrl` and `kubocd-wh`)
 

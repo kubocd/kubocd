@@ -1093,9 +1093,9 @@ func TestWebhookChartAutomountServiceAccountToken(t *testing.T) {
 			}
 			sa := &corev1.ServiceAccount{}
 			decodeStrict(t, docs, "ServiceAccount", "kubocd-wh-webhook", sa)
-			if sa.AutomountServiceAccountToken == nil || *sa.AutomountServiceAccountToken != tc.wantAutomount {
-				t.Errorf("ServiceAccount automountServiceAccountToken = %v, want %t",
-					sa.AutomountServiceAccountToken, tc.wantAutomount)
+			if sa.AutomountServiceAccountToken == nil || *sa.AutomountServiceAccountToken {
+				t.Errorf("ServiceAccount automountServiceAccountToken = %v, want false unconditionally",
+					sa.AutomountServiceAccountToken)
 			}
 		})
 	}
@@ -1491,6 +1491,81 @@ func TestChartsReuseValuesNilSafetyAndSecurityContextOverrides(t *testing.T) {
 		})
 		if got := dep.Spec.Template.Spec.Containers[0].Image; got != "registry.local/exec/kubocd:v0.0.0" {
 			t.Errorf("image = %q, want registry.local/exec/kubocd:v0.0.0", got)
+		}
+	})
+}
+
+func TestHelmTemplatesEscapeScalarsAndOmitMetricsCertsWhenUnsecured(t *testing.T) {
+	t.Run("scalar_quoting_blocks_yaml_injection", func(t *testing.T) {
+		injectedDesc := "team: alpha\n  allowedNamespaces:\n    - attacker-ns"
+		injectedArg := "--v=1\n            - --allowDebugDumps=true"
+		docs := renderRelease(t, "kubocd-ctrl", "kubocd-ctrl", "kubocd", func(v map[string]interface{}) {
+			v["contexts"] = []interface{}{
+				map[string]interface{}{
+					"name":        "ctx-a",
+					"namespace":   "kubocd",
+					"description": injectedDesc,
+					"context":     map[string]interface{}{"env": "prod"},
+				},
+			}
+			v["extraNamespaces"] = []interface{}{
+				map[string]interface{}{"name": "ns-a"},
+			}
+			ctrl := v["controller"].(map[string]interface{})
+			ctrl["additionalArgs"] = []interface{}{injectedArg}
+		})
+		ctxRaw, ok := docs["Context/ctx-a"]
+		if !ok {
+			t.Fatalf("Context/ctx-a missing from rendered manifests: %v", slices.Sorted(maps.Keys(docs)))
+		}
+		var ctxObj map[string]interface{}
+		if err := yaml.Unmarshal([]byte(ctxRaw), &ctxObj); err != nil {
+			t.Fatalf("rendered Context failed YAML parse: %v", err)
+		}
+		spec, _ := ctxObj["spec"].(map[string]interface{})
+		if _, hasAllowed := spec["allowedNamespaces"]; hasAllowed {
+			t.Fatalf("newline in description injected spec.allowedNamespaces: %v", spec)
+		}
+		if spec["description"] != injectedDesc {
+			t.Fatalf("description = %q, want literal %q", spec["description"], injectedDesc)
+		}
+		dep := deploymentOf(t, docs)
+		args := dep.Spec.Template.Spec.Containers[0].Args
+		if slices.Contains(args, "--allowDebugDumps=true") || !slices.Contains(args, injectedArg) {
+			t.Fatalf("newline in additionalArgs injected separate CLI flag: %v", args)
+		}
+	})
+
+	t.Run("unsecured_metrics_omits_metrics_certs_secret_and_certificates", func(t *testing.T) {
+		for _, tc := range []struct {
+			chart string
+			key   string
+		}{
+			{"kubocd-ctrl", "controller"},
+			{"kubocd-wh", "webhook"},
+		} {
+			docs := renderRelease(t, tc.chart, tc.chart, "kubocd", func(v map[string]interface{}) {
+				m := v[tc.key].(map[string]interface{})["metrics"].(map[string]interface{})
+				m["enabled"] = true
+				m["secured"] = false
+			})
+			dep := deploymentOf(t, docs)
+			for _, vol := range dep.Spec.Template.Spec.Volumes {
+				if vol.Name == "metrics-certs" {
+					t.Errorf("%s mounted metrics-certs volume when metrics.secured=false", tc.chart)
+				}
+			}
+			for _, vm := range dep.Spec.Template.Spec.Containers[0].VolumeMounts {
+				if vm.Name == "metrics-certs" {
+					t.Errorf("%s mounted metrics-certs volumeMount when metrics.secured=false", tc.chart)
+				}
+			}
+			for docKey := range docs {
+				if strings.Contains(docKey, "metrics") &&
+					(strings.HasPrefix(docKey, "Certificate/") || strings.HasPrefix(docKey, "Issuer/")) {
+					t.Errorf("%s rendered %s when metrics.secured=false", tc.chart, docKey)
+				}
+			}
 		}
 	})
 }
