@@ -34,6 +34,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/validation"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/yaml"
@@ -181,6 +182,86 @@ func collectControlledHelmReleases(
 	return unwanted, present
 }
 
+// ValidateExecutionIdentity checks that identity is empty or a valid Kubernetes ServiceAccount name (DNS-1123 subdomain).
+func ValidateExecutionIdentity(identity string) error {
+	if identity == "" {
+		return nil
+	}
+	if errs := validation.IsDNS1123Subdomain(identity); len(errs) > 0 {
+		return fmt.Errorf("invalid execution identity %q: %s", identity, strings.Join(errs, ", "))
+	}
+	return nil
+}
+
+// syncOwnedHelmReleaseExecutionIdentity re-pins pre-existing controlled HelmReleases to the
+// configured execution identity and strips cross-namespace DependsOn entries before any early
+// return (invalid durations, WAIT_OCI, WAIT_HELM_REPO, or Suspended). If an existing controlled
+// HelmRelease carries a non-nil KubeConfig, it is suspended in place (so Flux stops reconciling it
+// without redirecting remote workloads onto the local cluster), sibling local-cluster HelmReleases
+// are still re-pinned, and reconciliation fails closed before advancing package sources.
+func (r *ReleaseReconciler) syncOwnedHelmReleaseExecutionIdentity(op *releaseOperation) ReconcileError {
+	execID := r.OCIRepositoryOptions.ExecutionIdentity
+	if execID == "" {
+		return nil
+	}
+	list := &fluxv2.HelmReleaseList{}
+	if err := r.List(op.ctx, list, client.InNamespace(op.release.Namespace)); err != nil {
+		if apierrors.IsNotFound(err) || absentKind(err) {
+			return nil
+		}
+		return NewReconcileError(fmt.Errorf("could not list the HelmReleases of the Release: %s", apiError(err)), false, "HelmReleaseAccess")
+	}
+	var firstBoundaryErr ReconcileError
+	for i := range list.Items {
+		hr := &list.Items[i]
+		if !metav1.IsControlledBy(hr, op.release) || !hr.DeletionTimestamp.IsZero() {
+			continue
+		}
+		if hr.Spec.KubeConfig != nil {
+			if !hr.Spec.Suspend {
+				patch := mergeFromWithUIDAndResourceVersion(hr)
+				hr.Spec.Suspend = true
+				if err := r.Patch(op.ctx, hr, patch); err != nil && !apierrors.IsNotFound(err) {
+					return NewReconcileError(fmt.Errorf("error while suspending HelmRelease '%s' with kubeConfig: %s", hr.Name, apiError(err)), false, "HelmReleasePatch")
+				}
+			}
+			if firstBoundaryErr == nil {
+				firstBoundaryErr = NewReconcileError(
+					fmt.Errorf("%w: existing HelmRelease '%s' has kubeConfig set", kubopackage.ErrNamespaceBoundary, hr.Name),
+					true,
+					"NamespaceBoundary",
+				)
+			}
+			continue
+		}
+		hasCrossNsDep := slices.ContainsFunc(hr.Spec.DependsOn, func(dep fluxv2.DependencyReference) bool {
+			return dep.Namespace != "" && dep.Namespace != op.release.Namespace
+		})
+		if hr.Spec.ServiceAccountName == execID && !hasCrossNsDep {
+			continue
+		}
+		patch := mergeFromWithUIDAndResourceVersion(hr)
+		hr.Spec.ServiceAccountName = execID
+		if hasCrossNsDep {
+			var kept []fluxv2.DependencyReference
+			for _, dep := range hr.Spec.DependsOn {
+				if dep.Namespace == "" || dep.Namespace == op.release.Namespace {
+					kept = append(kept, dep)
+				}
+			}
+			hr.Spec.DependsOn = kept
+		}
+		if err := r.Patch(op.ctx, hr, patch); err != nil {
+			if apierrors.IsNotFound(err) {
+				continue
+			}
+			return NewReconcileError(fmt.Errorf("error while patching HelmRelease '%s': %s", hr.Name, apiError(err)), false, "HelmReleasePatch")
+		}
+		op.logger.V(0).Info("Synced HelmRelease execution identity", "name", hr.Name, "serviceAccountName", execID)
+	}
+	return firstBoundaryErr
+}
+
 func helmReleaseReconcileError(err error, defaultReason string) ReconcileError {
 	if errors.Is(err, kubopackage.ErrNamespaceBoundary) {
 		return NewReconcileError(err, true, "NamespaceBoundary")
@@ -190,8 +271,16 @@ func helmReleaseReconcileError(err error, defaultReason string) ReconcileError {
 
 // validateHelmReleaseBoundary verifies post-decode that specPatch overrides did not
 // redirect the chart source away from the Release's companion HelmRepository and packaged chart,
-// and did not diverge HelmRelease.spec.targetNamespace from the Release's effective targetNamespace.
-func validateHelmReleaseBoundary(spec *fluxv2.HelmReleaseSpec, release *kv1alpha1.Release, helmRepositoryName string, chartRef kubopackage.ChartRef) error {
+// did not diverge HelmRelease.spec.targetNamespace from the Release's effective targetNamespace,
+// and, when executionIdentity is set, enforces uniform ServiceAccount execution without kubeConfig
+// or cross-namespace dependsOn escapes.
+func validateHelmReleaseBoundary(
+	spec *fluxv2.HelmReleaseSpec,
+	release *kv1alpha1.Release,
+	helmRepositoryName string,
+	chartRef kubopackage.ChartRef,
+	executionIdentity string,
+) error {
 	effectiveTargetNamespace := release.Spec.TargetNamespace
 	if effectiveTargetNamespace == "" {
 		effectiveTargetNamespace = release.Namespace
@@ -220,6 +309,19 @@ func validateHelmReleaseBoundary(spec *fluxv2.HelmReleaseSpec, release *kv1alpha
 	}
 	if spec.Chart.Spec.Chart != chartRef.Name || spec.Chart.Spec.Version != chartRef.Version {
 		return fmt.Errorf("%w: chart name and version must match the package chart", kubopackage.ErrNamespaceBoundary)
+	}
+	if executionIdentity != "" {
+		if spec.ServiceAccountName != "" && spec.ServiceAccountName != executionIdentity {
+			return fmt.Errorf("%w: helmRelease serviceAccountName must match executionIdentity %q", kubopackage.ErrNamespaceBoundary, executionIdentity)
+		}
+		if spec.KubeConfig != nil {
+			return fmt.Errorf("%w: helmRelease kubeConfig is not allowed when executionIdentity is set", kubopackage.ErrNamespaceBoundary)
+		}
+		for _, dep := range spec.DependsOn {
+			if dep.Namespace != "" && dep.Namespace != release.Namespace {
+				return fmt.Errorf("%w: helmRelease dependsOn namespace must be empty or match the Release namespace", kubopackage.ErrNamespaceBoundary)
+			}
+		}
 	}
 	return nil
 }
@@ -265,7 +367,11 @@ func PopulateHelmRelease(
 	module *kubopackage.Module,
 	helmReleaseNameByModuleName map[string]string,
 	configStore configstore.ConfigStore,
+	executionIdentity string,
 ) error {
+	if err := ValidateExecutionIdentity(executionIdentity); err != nil {
+		return err
+	}
 	// One configuration for the spec, and for the check of its specPatch
 	configuration := configStore.Current()
 	// Get chart reference for the module
@@ -312,8 +418,11 @@ func PopulateHelmRelease(
 		return fmt.Errorf("failed to unmarshal spec into HelmRelease for module '%s': the spec merged from the package, the "+
 			"configuration and the Release has %w", module.Name, err)
 	}
-	if err := validateHelmReleaseBoundary(current, release, helmRepositoryName, chartRef); err != nil {
+	if err := validateHelmReleaseBoundary(current, release, helmRepositoryName, chartRef, executionIdentity); err != nil {
 		return fmt.Errorf("module '%s': %w", module.Name, err)
+	}
+	if executionIdentity != "" {
+		current.ServiceAccountName = executionIdentity
 	}
 	current.Interval = clampMinInterval(current.Interval)
 	if current.Chart != nil && current.Chart.Spec.Interval != nil {
@@ -663,7 +772,7 @@ func (r *ReleaseReconciler) createHelmRelease(op *releaseOperation, rendered *ku
 	helmRelease := &fluxv2.HelmRelease{}
 	helmRelease.SetName(helmReleaseName)
 	helmRelease.SetNamespace(op.release.Namespace)
-	err := PopulateHelmRelease(helmRelease, op.release, op.pckContainer, rendered, op.helmRepositoryName, module, op.helmReleaseNameByModuleName, r.ConfigStore)
+	err := PopulateHelmRelease(helmRelease, op.release, op.pckContainer, rendered, op.helmRepositoryName, module, op.helmReleaseNameByModuleName, r.ConfigStore, r.OCIRepositoryOptions.ExecutionIdentity)
 	if err != nil {
 		return fmt.Errorf("failed to populate HelmRelease '%s': %w", helmReleaseName, err)
 	}
@@ -685,7 +794,7 @@ func patchHelmRelease(r *ReleaseReconciler, op *releaseOperation, helmRelease *f
 	patch := mergeFromWithUID(helmRelease)
 
 	// Populate the HelmRelease with updated configuration
-	err := PopulateHelmRelease(helmRelease, op.release, op.pckContainer, rendered, op.helmRepositoryName, module, op.helmReleaseNameByModuleName, r.ConfigStore)
+	err := PopulateHelmRelease(helmRelease, op.release, op.pckContainer, rendered, op.helmRepositoryName, module, op.helmReleaseNameByModuleName, r.ConfigStore, r.OCIRepositoryOptions.ExecutionIdentity)
 	if err != nil {
 		return false, fmt.Errorf("failed to populate HelmRelease '%s': %w", helmRelease.Name, err)
 	}

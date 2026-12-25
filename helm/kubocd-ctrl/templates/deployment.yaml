@@ -96,6 +96,10 @@ spec:
             {{- if eq (include "kubocd.controller.restrictPackageSources" .) "true" }}
             - --restrictPackageSources=true
             {{- end }}
+            {{- $executionIdentity := include "kubocd.controller.executionIdentity" . }}
+            {{- if ne $executionIdentity "" }}
+            - {{ printf "--executionIdentity=%s" $executionIdentity | quote }}
+            {{- end }}
             - --maxServerPublishedBytes={{ include "kubocd.controller.maxServerPublishedBytes" . }}
           {{-  range .Values.controller.additionalArgs }}
             - {{ . | quote }}

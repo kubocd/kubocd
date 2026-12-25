@@ -380,3 +380,178 @@ func TestAConfigurationTakenBeforeAPublicationKeepsItsAnswers(t *testing.T) {
 		}
 	}
 }
+
+//nolint:goconst // test table literals read clearer inline
+func TestGetPackageRedirectEnforcesSegmentBoundaries(t *testing.T) {
+	cases := []struct {
+		name      string
+		oldPrefix string
+		newPrefix string
+		oldURL    string
+		wantMatch bool
+		wantURL   string
+	}{
+		{
+			name:      "repo prefix without slash matches child repository path",
+			oldPrefix: "ghcr.io/okdp",
+			newPrefix: "mirror.internal/okdp",
+			oldURL:    "ghcr.io/okdp/pkg:1.0",
+			wantMatch: true,
+			wantURL:   "mirror.internal/okdp/pkg:1.0",
+		},
+		{
+			name:      "repo prefix without slash matches direct tag boundary",
+			oldPrefix: "ghcr.io/okdp",
+			newPrefix: "mirror.internal/okdp",
+			oldURL:    "ghcr.io/okdp:1.0",
+			wantMatch: true,
+			wantURL:   "mirror.internal/okdp:1.0",
+		},
+		{
+			name:      "repo prefix without slash rejects sibling look-alike org",
+			oldPrefix: "ghcr.io/okdp",
+			newPrefix: "mirror.internal/okdp",
+			oldURL:    "ghcr.io/okdp-evil/pkg:1.0",
+			wantMatch: false,
+			wantURL:   "ghcr.io/okdp-evil/pkg:1.0",
+		},
+		{
+			name:      "host prefix matches repository under host",
+			oldPrefix: "ghcr.io",
+			newPrefix: "mirror.internal",
+			oldURL:    "ghcr.io/okdp/pkg:1.0",
+			wantMatch: true,
+			wantURL:   "mirror.internal/okdp/pkg:1.0",
+		},
+		{
+			name:      "host prefix rejects look-alike domain suffix",
+			oldPrefix: "ghcr.io",
+			newPrefix: "mirror.internal",
+			oldURL:    "ghcr.io.evil.tld/pkg:1.0",
+			wantMatch: false,
+			wantURL:   "ghcr.io.evil.tld/pkg:1.0",
+		},
+		{
+			name:      "host prefix rejects explicit host:port colon boundary",
+			oldPrefix: "ghcr.io",
+			newPrefix: "mirror.internal",
+			oldURL:    "ghcr.io:5000/pkg:1.0",
+			wantMatch: false,
+			wantURL:   "ghcr.io:5000/pkg:1.0",
+		},
+		{
+			name:      "host prefix ending with colon rejects host:port",
+			oldPrefix: "ghcr.io:",
+			newPrefix: "mirror.internal:",
+			oldURL:    "ghcr.io:5000/pkg:1.0",
+			wantMatch: false,
+			wantURL:   "ghcr.io:5000/pkg:1.0",
+		},
+		{
+			name:      "repo prefix ending with colon matches tag boundary",
+			oldPrefix: "ghcr.io/okdp:",
+			newPrefix: "mirror.internal/okdp:",
+			oldURL:    "ghcr.io/okdp:1.0",
+			wantMatch: true,
+			wantURL:   "mirror.internal/okdp:1.0",
+		},
+		{
+			name:      "trailing slash prefix continues working identically",
+			oldPrefix: "quay.io/kubocd/",
+			newPrefix: "mirror.internal/kubocd/",
+			oldURL:    "quay.io/kubocd/demo:0.1.0",
+			wantMatch: true,
+			wantURL:   "mirror.internal/kubocd/demo:0.1.0",
+		},
+		{
+			name:      "trailing slash prefix does not match bare repo tag without slash",
+			oldPrefix: "quay.io/kubocd/",
+			newPrefix: "mirror.internal/kubocd/",
+			oldURL:    "quay.io/kubocd:0.1.0",
+			wantMatch: false,
+			wantURL:   "quay.io/kubocd:0.1.0",
+		},
+		{
+			name:      "exact repo and tag continues working identically",
+			oldPrefix: "quay.io/kubocd/demo:0.1.0",
+			newPrefix: "mirror.internal/kubocd/demo:0.1.0",
+			oldURL:    "quay.io/kubocd/demo:0.1.0",
+			wantMatch: true,
+			wantURL:   "mirror.internal/kubocd/demo:0.1.0",
+		},
+		{
+			name:      "exact repo and tag rejects longer tag suffix",
+			oldPrefix: "quay.io/kubocd/demo:0.1.0",
+			newPrefix: "mirror.internal/kubocd/demo:0.1.0",
+			oldURL:    "quay.io/kubocd/demo:0.1.0-rc1",
+			wantMatch: false,
+			wantURL:   "quay.io/kubocd/demo:0.1.0-rc1",
+		},
+		{
+			name:      "exact repo and tag rejects slash suffix after tag",
+			oldPrefix: "ghcr.io/okdp/pkg:1.0",
+			newPrefix: "123456.dkr.ecr.aws/approved/pkg",
+			oldURL:    "ghcr.io/okdp/pkg:1.0/other:2.0",
+			wantMatch: false,
+			wantURL:   "ghcr.io/okdp/pkg:1.0/other:2.0",
+		},
+		{
+			name:      "exact repo and tag rejects second colon suffix after tag",
+			oldPrefix: "ghcr.io/okdp/pkg:1.0",
+			newPrefix: "123456.dkr.ecr.aws/approved/pkg",
+			oldURL:    "ghcr.io/okdp/pkg:1.0:evil",
+			wantMatch: false,
+			wantURL:   "ghcr.io/okdp/pkg:1.0:evil",
+		},
+		{
+			name:      "addons-only redirect with empty NewPrefix preserves matched URL",
+			oldPrefix: "ghcr.io/okdp",
+			newPrefix: "",
+			oldURL:    "ghcr.io/okdp/pkg:1.0",
+			wantMatch: true,
+			wantURL:   "ghcr.io/okdp/pkg:1.0",
+		},
+		{
+			name:      "empty OldPrefix acts as explicit catch-all without panic",
+			oldPrefix: "",
+			newPrefix: "mirror.internal/",
+			oldURL:    "quay.io/kubocd/demo:0.1.0",
+			wantMatch: true,
+			wantURL:   "mirror.internal/quay.io/kubocd/demo:0.1.0",
+		},
+		{
+			name:      "empty OldPrefix catch-all handles empty URL safely",
+			oldPrefix: "",
+			newPrefix: "",
+			oldURL:    "",
+			wantMatch: true,
+			wantURL:   "",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			store := loadedStore(t, &v1alpha1.ConfigList{
+				Items: []v1alpha1.Config{{
+					ObjectMeta: metav1.ObjectMeta{Name: "redirect-cfg"},
+					Spec: v1alpha1.ConfigSpec{
+						PackageRedirects: []*v1alpha1.PackageRedirectSpec{{
+							OldPrefix: tc.oldPrefix,
+							NewPrefix: tc.newPrefix,
+							OciAddOn: v1alpha1.OciAddOn{
+								Provider: "aws",
+							},
+						}},
+					},
+				}},
+			})
+			spec, gotURL := store.GetPackageRedirect(tc.oldURL)
+			if (spec != nil) != tc.wantMatch {
+				t.Fatalf("GetPackageRedirect(%q) match=%v, want %v", tc.oldURL, spec != nil, tc.wantMatch)
+			}
+			if gotURL != tc.wantURL {
+				t.Fatalf("GetPackageRedirect(%q) newURL=%q, want %q", tc.oldURL, gotURL, tc.wantURL)
+			}
+		})
+	}
+}

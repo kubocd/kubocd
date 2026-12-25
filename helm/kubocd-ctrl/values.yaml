@@ -206,10 +206,16 @@ controller:
   maxServerPublishedBytes: ""
 
   security:
-    # Restrict Release package sources to Config.spec.allowedPackageSources (--restrictPackageSources). Each entry is
-    # an exact OCI repository or a prefix ending in '/', without scheme. When true and the list is empty, every
-    # package source is denied. Keep false for single-team installs. Set true on shared multi-tenant clusters.
+    # Optional catalog governance: restrict Release package sources to Config.spec.allowedPackageSources
+    # (--restrictPackageSources). Each entry is an exact OCI repository or a prefix ending in '/', without scheme.
+    # When true and the list is empty, every package source is denied.
     restrictPackageSources: false
+    # Pin a uniform ServiceAccount name on every generated HelmRelease (--executionIdentity).
+    # An empty string leaves Open Mode pass-through unchanged. Setting a DNS-1123 ServiceAccount
+    # name such as "kubocd-deployer" stamps spec.serviceAccountName uniformly on every generated
+    # HelmRelease, rejects kubeConfig and cross-namespace dependsOn, and restricts unredirected
+    # OCIRepository provider to generic.
+    executionIdentity: ""
 
   # Security Context for container
   containerSecurityContext:

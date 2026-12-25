@@ -77,7 +77,7 @@ type ReleaseReconciler struct {
 	APIReader      client.Reader
 	statusFailures statusFailures
 
-	// OCIRepositoryOptions controls the package source policy for creation and updates.
+	// OCIRepositoryOptions controls the package source policy and uniform execution identity.
 	OCIRepositoryOptions OCIRepositoryOptions
 	// MaxServerPublishedBytes overrides DefaultMaxServerPublishedBytes when positive.
 	MaxServerPublishedBytes int64
@@ -292,6 +292,10 @@ func (r *ReleaseReconciler) reconcile2(ctx context.Context, req ctrl.Request, lo
 			return ctrl.Result{}, fmt.Errorf("could not add the finalizer to the Release: %s", apiError(err))
 		}
 		return ctrl.Result{}, nil // we reschedule, to avoid an 'object has been modified' on next status update
+	}
+
+	if reconcileError := r.syncOwnedHelmReleaseExecutionIdentity(op); reconcileError != nil {
+		return r.reportError(op, reconcileError, forceUpdate)
 	}
 
 	// Validate user durations and output allowlists before grooming and reconciliation

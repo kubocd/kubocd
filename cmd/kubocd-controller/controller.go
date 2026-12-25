@@ -159,6 +159,10 @@ func init() {
 		"restrictPackageSources", false,
 		"Restrict Release OCI package repositories to Config.spec.allowedPackageSources (fail-closed when empty).")
 
+	controllerCmd.PersistentFlags().StringVar(&controllerParams.ociRepositoryOptions.ExecutionIdentity,
+		"executionIdentity", "",
+		"Uniform ServiceAccount name stamped on every generated HelmRelease (empty disables identity pinning).")
+
 	controllerCmd.PersistentFlags().StringVar(&controllerParams.logConfig.Level, "logLevel", "INFO", "Log level")
 	controllerCmd.PersistentFlags().StringVar(
 		&controllerParams.logConfig.Mode, "logMode", "dev", "Log mode: 'dev' or 'json'")
@@ -261,6 +265,10 @@ var controllerCmd = &cobra.Command{
 		controllerParams.gates, err = parseFeatureGates(controllerParams.featureGates)
 		if err != nil {
 			_, _ = fmt.Fprintf(os.Stderr, "Unable to parse feature gates: %v\n", err)
+			os.Exit(2)
+		}
+		if err := controller.ValidateExecutionIdentity(controllerParams.ociRepositoryOptions.ExecutionIdentity); err != nil {
+			_, _ = fmt.Fprintf(os.Stderr, "Invalid executionIdentity: %v\n", err)
 			os.Exit(2)
 		}
 		if err := controllerParams.packageLimits.Validate(); err != nil {

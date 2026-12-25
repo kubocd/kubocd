@@ -39,7 +39,8 @@
   the controller.
 - BREAKING: Multi-namespace packages are removed. Every module of a package must render `targetNamespace` equal to the
   Release's effective `targetNamespace` (defaulted to `Release.metadata.namespace`). `Release.spec.targetNamespace` and
-  Helm deployment fields in `specPatch` continue passing through to Flux, while `PopulateHelmRelease` locks decoded
+  Helm deployment fields in `specPatch` continue passing through to Flux (subject to `--executionIdentity` when
+  configured), while `PopulateHelmRelease` locks decoded
   `HelmRelease.spec.targetNamespace` to the Release's effective `targetNamespace` (preventing `specPatch` from splitting
   modules across namespaces) and enforces chart source integrity (`ChartRef == nil`, `Chart.Spec.SourceRef` locked to
   the Release's `HelmRepository`, and exact chart name and version).
@@ -99,7 +100,20 @@
   `host[:port][/path]` OCI repository or a prefix ending in `/`, without scheme, rejecting `://`, `..`, `//`, `@`, `\`,
   `?`, `#`, whitespace, non-ASCII characters, a leading `/`, and `:` in the path at both CRD validation and runtime,
   with a lowercase registry host comparison), denies every source when the list is empty, and suspends an already owned
-  `OCIRepository` on denial. Enable it on shared multi-tenant clusters.
+  `OCIRepository` on denial. Optional for enterprise catalog governance.
+- BREAKING: `Config.spec.packageRedirects` now enforces OCI repository and tag segment-boundary matching in all modes
+  (`/` or `:` after the repository path, and exact equality once a tag `:` is already present in `oldPrefix`). Partial
+  host, repository, or tag prefixes such as `ghcr.io` against `ghcr.io.evil.tld/...`, `ghcr.io/org` against
+  `ghcr.io/org-evil/...`, or `repo:1.` without a full tag or trailing `:` no longer match.
+- Added uniform multi-tenant execution identity pinning: `--executionIdentity` (chart value
+  `controller.security.executionIdentity`, default `""`, and `kubocd render --executionIdentity`) uniformly stamps
+  `HelmRelease.spec.serviceAccountName` across every namespace without exemption lists, enforces post-decode rejection
+  of `kubeConfig`, divergent `serviceAccountName`, and cross-namespace `dependsOn` entries on `HelmRelease`, re-pins
+  pre-existing controlled `HelmRelease`s early in reconciliation before advancing chart sources (suspending any
+  pre-existing controlled `HelmRelease` carrying `kubeConfig` in place while still re-pinning sibling local
+  `HelmRelease`s and failing closed until an administrator deletes the offending `HelmRelease` or `Release`), and
+  restricts unredirected `OCIRepository` `spec.provider` values to empty or `generic` (suspending any pre-existing owned
+  `OCIRepository` on violation, including upon redirect revocation).
 - BREAKING: `kubocd render` fails closed when a package source configures `verify` unless `--skipVerify` is explicitly
   passed. Global unscoped `KCD_OCI_USER` and `KCD_OCI_SECRET` environment variables now fail closed in favor of
   host-scoped OCI credentials (`KCD_OCI_<TAG>_HOST` / `KCD_OCI_CREDENTIAL_HOSTS`).
@@ -137,7 +151,8 @@
   `git@` user of `ssh://` URLs), enforces `.git` and `.helmignore` filtering on local charts, rejects chart
   `name-version.tgz` SHA-256 collisions, unifies archive reading on `internal/archiveio` (accepting PAX global headers),
   inserts `--` and DNS-1123 validation before `helm template` positional arguments, and uses `0700`/`0600` work/dump
-  permissions without `--debug` manifest dumps on failure. `kubocd render` accepts `--restrictPackageSources`, caps Helm
+  permissions without `--debug` manifest dumps on failure. `kubocd render` accepts `--restrictPackageSources` and
+  `--executionIdentity`, caps Helm
   output (`64 MiB` stdout, `4 MiB` stderr), and writes Helm failure output to a `0600` `helm-error.log` beside
   `manifests.yaml` instead of printing it. In `kubocd package`, `helm dependency update` runs as a local CLI subprocess
   in isolated empty `HOME` and `HELM_*` directories with a `2`-minute timeout, `4 KiB` of redacted error diagnostics on
@@ -174,9 +189,10 @@
   `make verify-supplychain`, and entitlement-gated `.github/workflows/scorecard.yml` and `.github/workflows/codeql.yml`.
 - Added `make verify-charts` to lint both charts, render templates, and assert RBAC, entrypoint, NetworkPolicy,
   strategy, replica, and SA token invariants in a temporary directory.
-- Added `SECURITY.md`, `docs/security/trust-model.md` (including mandatory Flux lockdown flags, an operator egress
-  `NetworkPolicy` sample, and a native Kubernetes `ValidatingAdmissionPolicy` recipe), `docs/security/rbac-matrix.md`,
-  and `docs/security/anssi-compliance.md`.
+- Added `SECURITY.md`, `docs/security/trust-model.md` (covering Open Mode vs `--executionIdentity` Multi-Tenant Mode,
+  per-namespace deployer `RoleBinding` prerequisites, pre-flight migration checks, defense-in-depth Flux lockdown flags,
+  and an operator egress `NetworkPolicy` sample), `docs/security/rbac-matrix.md`, and
+  `docs/security/anssi-compliance.md`.
 - Schema defaulting honors object-level `default` values with deep copies after recursion depth and node-count guards,
   applying the object-level default instead of child property defaults when an entire object property is omitted (`#39`),
   removed package modules delete orphaned child `HelmRelease`s cleanly (`#40`), and `Package.extensions` plus
@@ -214,9 +230,15 @@ Follow these steps **in order** before upgrading `kubocd-ctrl` to `v0.6.0`:
    - Vendor chart dependencies that rely on host Helm repository aliases or stored registry credentials into the chart
      `charts/` directory before running `kubocd package`, as `helm dependency update` no longer reads the host
      `repositories.yaml` or `registry.json`.
-   - On multi-tenant Flux clusters, verify Flux `helm-controller` runs with `--no-cross-namespace-refs=true` and
-     `--default-service-account=<tenant-deployer>`, and audit any legacy cross-namespace `HelmRelease`s before claiming
-     strict namespace isolation (see `docs/security/trust-model.md`).
+   - In all deployment modes, update any `Config.spec.packageRedirects` rules that relied on partial host, repository,
+     or tag prefixes (such as `repo:1.`) to match on a `/` or `:` segment boundary after the repository path (or exact
+     `repo:tag`).
+   - On shared multi-tenant clusters, configure `controller.security.executionIdentity` (for example,
+     `kubocd-deployer`), provision `<namespace>/kubocd-deployer` via a namespace-scoped `RoleBinding` in every tenant
+     namespace (and `ClusterRoleBinding` only in the platform namespace), audit and delete any pre-existing
+     `HelmRelease`s carrying `spec.kubeConfig` before enabling the flag, and optionally enable Flux
+     `--default-service-account` and `--no-cross-namespace-refs=true` as defense-in-depth (see
+     `docs/security/trust-model.md`).
 5. **Clean up Helm values and custom RBAC**:
    - Remove `controller.featureGates.replications` from your values files. Stale `replications: false` is ignored during
      upgrade, while `replications: true` fails chart rendering.
@@ -233,8 +255,9 @@ Follow these steps **in order** before upgrading `kubocd-ctrl` to `v0.6.0`:
      `clustercontracts*` unless `controller.featureGates.connections: true`.
    - If you previously ran with `connections: true` and are switching to `connections: false`, drain or delete
      Release-owned `Connection` and `Claim` resources beforehand.
-   - On shared multi-tenant clusters, list approved package repositories in `config.content.allowedPackageSources` and
-     set `controller.security.restrictPackageSources: true` (an empty list then denies every package source).
+   - Optionally, if restricting teams to an approved enterprise package catalog, list approved package repositories in
+     `config.content.allowedPackageSources` and set `controller.security.restrictPackageSources: true` (an empty list
+     then denies every package source).
    - If workloads rely on `Release.spec.debug.dumpContext`/`dumpParameters`, pass `--allowDebugDumps=true` in
      `controller.additionalArgs`. Update CLI automation to replace global `KCD_OCI_USER`/`KCD_OCI_SECRET` with
      host-scoped OCI credentials and pass `--skipVerify` to `kubocd render` when intentionally skipping `verify`.

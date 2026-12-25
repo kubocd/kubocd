@@ -4,7 +4,7 @@
 
 | Version     | Supported                     | Security Notes                                                                                                                                                                                                                                                                                                                                         |
 | ----------- | ----------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `v0.6.x`    | Yes                           | Hardened multi-tenant release: zero `Secret` and zero `ConfigMap` RBAC, zero `Secret`/`ConfigMap` read code, private-by-default `Connection` and `Context`, `Release.spec.outputAllowedNamespaces`, namespaced `RoleStore`, single-namespace packages, and chart source integrity lock.                                                                |
+| `v0.6.x`    | Yes                           | Hardened multi-tenant release: zero `Secret` and zero `ConfigMap` RBAC, zero `Secret`/`ConfigMap` read code, private-by-default `Connection` and `Context`, `Release.spec.outputAllowedNamespaces`, namespaced `RoleStore`, single-namespace packages, chart source integrity lock, and uniform `--executionIdentity` pinning.                          |
 | `v0.5.x`    | Maintenance until `v0.6.0` GA | Fixes malformed duration denial-of-service (`v0.5.0`). `Replication`, `ClusterConnection`, and `Package.conditions` remain present, and `config/rbac/role.yaml` includes `secrets` and `configmaps` rules.                                                                                                                                             |
 | `<= v0.4.3` | No (EOL)                      | End of life. Upgrade to `v0.6.x`. Versions prior to `v0.4.0` allowed template file/credential disclosure, manifest `${VAR}` environment expansion, and CLI archive path traversal (fixed in `v0.4.0`). Versions up to `v0.4.3` were vulnerable to invalid duration strings blocking Release listing (fixed in `v0.5.0`, see Legacy Remediation below). |
 
@@ -49,10 +49,19 @@ KuboCD `v0.6.0` separates control-plane isolation from workload deployment polic
 4. **Single-Target Packages and Chart Source Integrity**: Every module of a package must target the Release's effective
    `targetNamespace`, and `specPatch` cannot redirect a Flux `HelmRelease` away from the Release's managed
    `HelmRepository`, chart name, or chart version.
-5. **Clean Pass-Through to Flux and Argo CD**: `Release.spec.targetNamespace` and Helm deployment fields in `specPatch`
-   pass through to Flux (or future Argo CD drivers), where cluster-enforced tenancy controls
-   (`--no-cross-namespace-refs`, `--default-service-account`, namespace-scoped deployer `ServiceAccount`, or Argo CD
-   `AppProject`) govern deployment execution.
+5. **Clean Pass-Through to Flux and Argo CD with Optional Uniform Execution Identity Pinning**: By default
+   (`--executionIdentity=""`, Helm value `controller.security.executionIdentity: ""`, also supported in
+   `kubocd render --executionIdentity`), KuboCD runs in zero-friction Open Mode and passes Helm deployment fields
+   through unchanged (while `Config.spec.packageRedirects` enforces `/` or `:` segment-boundary prefix matching in all
+   modes). When `--executionIdentity=<sa-name>` is configured for shared multi-tenant clusters, KuboCD stamps
+   `HelmRelease.spec.serviceAccountName: <sa-name>` uniformly across every namespace without exemption lists, rejects
+   `specPatch` overrides to a different `serviceAccountName`, `kubeConfig`, or cross-namespace `dependsOn`, restricts
+   unredirected `OCIRepository` `spec.provider` to empty or `generic`, and re-pins pre-existing controlled
+   `HelmRelease`s early in reconciliation before advancing chart sources (suspending any pre-existing `HelmRelease`
+   carrying `kubeConfig` until deleted by an administrator). Placement and workload fields (`targetNamespace`,
+   `storageNamespace`, `install.createNamespace`, `install.crds`, `postRenderers`, and same-namespace `valuesFrom` /
+   `*SecretRef`) remain clean pass-throughs enforced natively by Kubernetes RBAC on `<namespace>/<sa-name>` (or Argo CD
+   `AppProject` policies).
 6. **Hardened Runtime Defaults**: `kubocd-wh` is a stateless `DELETE`-only validating webhook with an empty
    `ClusterRole` (`rules: []`). Both controller and webhook pods run non-root with `readOnlyRootFilesystem: true`,
    `allowPrivilegeEscalation: false`, all Linux capabilities dropped, and `RuntimeDefault` seccomp. Metrics default to

@@ -245,6 +245,7 @@ func TestFableS3DisabledModuleUninstalledAndZeroSteadyStateAPIReaderList(t *test
 		&kubopackage.Module{Name: "mod-b"},
 		map[string]string{"mod-a": "demo-mod-a", "mod-b": "demo-mod-b"},
 		configstore.New(),
+		"",
 	)
 	if err != nil {
 		t.Fatalf("PopulateHelmRelease failed: %v", err)

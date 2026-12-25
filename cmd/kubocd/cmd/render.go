@@ -93,6 +93,10 @@ func init() {
 		"restrictPackageSources", false,
 		"Require Release package sources (after packageRedirects) to match Config.spec.allowedPackageSources.")
 
+	renderCmd.PersistentFlags().StringVar(&renderParams.ociRepositoryOptions.ExecutionIdentity,
+		"executionIdentity", "",
+		"Uniform ServiceAccount name stamped on every generated HelmRelease (empty disables identity pinning).")
+
 	renderCmd.PersistentFlags().StringVarP(&renderParams.output, "output", "o", "./.render",
 		"Output directory; an empty value prints top-level dumps to stdout and leaves charts/, modules/ "+
 			"and connection append files in the current directory")
@@ -153,6 +157,9 @@ var renderCmd = &cobra.Command{
 	},
 	Run: func(cmd *cobra.Command, args []string) {
 		err := func() error {
+			if err := controller.ValidateExecutionIdentity(renderParams.ociRepositoryOptions.ExecutionIdentity); err != nil {
+				return err
+			}
 			renderLog.V(1).Info("Debug mode set")
 			renderLog.V(2).Info("Trace mode set")
 			output := renderParams.output
@@ -392,8 +399,8 @@ var renderCmd = &cobra.Command{
 			cmn.Dump(output, "helmRepository.yaml", helmRepository)
 
 			// ---------------------------------------------------------------------- Generate stuff by module
-			err = previewModulesAt(target, chartsDir, release, pkgContainer, rendered, helmRepositoryName, configStore, runHelm,
-				os.Stderr)
+			err = previewModulesAt(target, chartsDir, release, pkgContainer, rendered, helmRepositoryName, configStore,
+				renderParams.ociRepositoryOptions.ExecutionIdentity, runHelm, os.Stderr)
 			if err != nil {
 				return err
 			}
@@ -540,12 +547,12 @@ func previewModules(output string, chartsDir string, release *kapi.Release, pkgC
 		return err
 	}
 	return previewModulesAt(target, charts, release, pkgContainer, rendered, helmRepositoryName, configStore,
-		helm, diagnostics)
+		renderParams.ociRepositoryOptions.ExecutionIdentity, helm, diagnostics)
 }
 
 func previewModulesAt(output, chartsDir misc.RootedDir, release *kapi.Release, pkgContainer *kubopackage.PckContainer,
 	rendered *kubopackage.Rendered, helmRepositoryName string, configStore configstore.ConfigStore,
-	helm helmCommand, diagnostics io.Writer) error {
+	executionIdentity string, helm helmCommand, diagnostics io.Writer) error {
 	modules, err := output.Child("modules")
 	if err != nil {
 		return err
@@ -574,7 +581,7 @@ func previewModulesAt(output, chartsDir misc.RootedDir, release *kapi.Release, p
 			},
 		}
 		err = controller.PopulateHelmRelease(helmRelease, release, pkgContainer, rendered, helmRepositoryName, module,
-			helmReleaseNameByModuleName, configStore)
+			helmReleaseNameByModuleName, configStore, executionIdentity)
 		if err != nil {
 			return fmt.Errorf("could not build helm release for module %s: %w", module.Name, err)
 		}

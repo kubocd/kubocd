@@ -26,6 +26,7 @@ import (
 	"kubocd/internal/configstore"
 	"kubocd/internal/global"
 	"kubocd/internal/kubopackage"
+	"kubocd/internal/rolestore"
 	"reflect"
 	"slices"
 	"strings"
@@ -33,6 +34,7 @@ import (
 	"time"
 
 	fluxv2 "github.com/fluxcd/helm-controller/api/v2"
+	fluxmeta "github.com/fluxcd/pkg/apis/meta"
 	sourcev1 "github.com/fluxcd/source-controller/api/v1"
 	"github.com/go-logr/logr"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
@@ -70,7 +72,7 @@ func TestFluxHelmReleaseSpecChartAndSourceFieldsAreClassified(t *testing.T) {
 		fluxPkg + ".Upgrade.ChartNameChangeStrategy":         "non-source Helm upgrade strategy (Reinstall or InPlaceUpdate)",
 		fluxPkg + ".CrossNamespaceObjectReference.Namespace": "locked by validateHelmReleaseBoundary (must be empty or release.Namespace)",
 		fluxPkg + ".CrossNamespaceSourceReference.Namespace": "inside ChartRef which is locked to nil",
-		fluxMetaPkg + ".DependencyReference.Namespace":       "pass-through to Flux (--no-cross-namespace-refs)",
+		fluxMetaPkg + ".DependencyReference.Namespace":       "locked to empty or release.Namespace when executionIdentity is set (pass-through in open mode)",
 		fluxPkg + ".Install.CreateNamespace":                 "pass-through Helm install option (enforced by Flux SA RBAC)",
 		kustomizePkg + ".Selector.Namespace":                 "Kustomize postRenderer patch target selector on rendered manifests",
 	}
@@ -132,6 +134,104 @@ func TestFluxHelmReleaseSpecChartAndSourceFieldsAreClassified(t *testing.T) {
 	}
 }
 
+// TestFluxExecutionIdentityAndAuthFieldsAreClassified walks both Flux HelmReleaseSpec
+// and OCIRepositorySpec type graphs so a future Flux upgrade cannot introduce an
+// unclassified ServiceAccount, kubeConfig, provider, secret, impersonation, auth,
+// credential, or verification field silently.
+func TestFluxExecutionIdentityAndAuthFieldsAreClassified(t *testing.T) {
+	const (
+		fluxHelmPkg   = "github.com/fluxcd/helm-controller/api/v2"
+		fluxMetaPkg   = "github.com/fluxcd/pkg/apis/meta"
+		fluxSourcePkg = "github.com/fluxcd/source-controller/api/v1"
+	)
+	keywords := []string{
+		"serviceaccount",
+		"kubeconfig",
+		"provider",
+		"secret",
+		"impersonat",
+		"auth",
+		"cred",
+		"verify",
+	}
+	classified := map[string]string{
+		// HelmReleaseSpec identity and credential fields
+		fluxHelmPkg + ".HelmReleaseSpec.ServiceAccountName":      "locked and stamped to executionIdentity when executionIdentity is set (pass-through in open mode)",
+		fluxHelmPkg + ".HelmReleaseSpec.KubeConfig":              "forbidden (must be nil) when executionIdentity is set (pass-through in open mode)",
+		fluxMetaPkg + ".KubeConfigReference.SecretRef":           "inside HelmReleaseSpec.KubeConfig which is forbidden when executionIdentity is set",
+		fluxHelmPkg + ".HelmChartTemplateSpec.Verify":            "chart verification setting on companion HelmRepository chart",
+		fluxHelmPkg + ".HelmChartTemplateVerification.Provider":  "chart signature verification provider (cosign or notation)",
+		fluxHelmPkg + ".HelmChartTemplateVerification.SecretRef": "same-namespace Secret holding public keys for chart verification",
+		// OCIRepositorySpec identity and credential fields
+		fluxSourcePkg + ".OCIRepositorySpec.Provider":                     "restricted to empty or generic without matching packageRedirect when executionIdentity is set",
+		fluxSourcePkg + ".OCIRepositorySpec.SecretRef":                    "same-namespace pull Secret reference (open under generic or empty provider)",
+		fluxSourcePkg + ".OCIRepositorySpec.Verify":                       "OCI signature verification configuration",
+		fluxSourcePkg + ".OCIRepositorySpec.ServiceAccountName":           "same-namespace ServiceAccount for imagePullSecrets under generic provider",
+		fluxSourcePkg + ".OCIRepositorySpec.CertSecretRef":                "same-namespace TLS client/CA certificate Secret reference",
+		fluxSourcePkg + ".OCIRepositorySpec.ProxySecretRef":               "same-namespace HTTP/HTTPS proxy Secret reference",
+		fluxSourcePkg + ".OCIRepositoryVerification.Provider":             "OCI signature verification provider (cosign or notation)",
+		fluxSourcePkg + ".OCIRepositoryVerification.SecretRef":            "same-namespace Secret holding public keys for OCI verification",
+		fluxSourcePkg + ".OCIRepositoryVerification.TrustedRootSecretRef": "same-namespace Secret holding Sigstore trusted_root.json",
+	}
+
+	seenTypes := map[reflect.Type]bool{}
+	found := map[string]bool{}
+	matchesKeyword := func(s string) bool {
+		lower := strings.ToLower(s)
+		for _, kw := range keywords {
+			if strings.Contains(lower, kw) {
+				return true
+			}
+		}
+		return false
+	}
+	var walk func(typ reflect.Type)
+	walk = func(typ reflect.Type) {
+		for typ.Kind() == reflect.Pointer || typ.Kind() == reflect.Slice || typ.Kind() == reflect.Array || typ.Kind() == reflect.Map {
+			typ = typ.Elem()
+		}
+		if typ.Kind() != reflect.Struct || seenTypes[typ] {
+			return
+		}
+		seenTypes[typ] = true
+		for i := 0; i < typ.NumField(); i++ {
+			f := typ.Field(i)
+			if !f.IsExported() {
+				continue
+			}
+			tagName, _, _ := strings.Cut(f.Tag.Get("json"), ",")
+			if matchesKeyword(f.Name) || matchesKeyword(tagName) {
+				key := typ.PkgPath() + "." + typ.Name() + "." + f.Name
+				found[key] = true
+				if _, ok := classified[key]; !ok {
+					t.Errorf("unclassified execution identity or credential field %q (json:%q) in Flux spec graph", key, tagName)
+				}
+			}
+			walk(f.Type)
+		}
+	}
+
+	walk(reflect.TypeOf(fluxv2.HelmReleaseSpec{}))
+	walk(reflect.TypeOf(sourcev1.OCIRepositorySpec{}))
+
+	for key := range classified {
+		if !found[key] {
+			t.Errorf("stale unused entry %q in classified map (removed or renamed in Flux)", key)
+		}
+	}
+	for _, required := range []string{
+		fluxHelmPkg + ".HelmReleaseSpec.ServiceAccountName",
+		fluxHelmPkg + ".HelmReleaseSpec.KubeConfig",
+		fluxSourcePkg + ".OCIRepositorySpec.Provider",
+		fluxSourcePkg + ".OCIRepositorySpec.ServiceAccountName",
+		fluxSourcePkg + ".OCIRepositorySpec.SecretRef",
+	} {
+		if !found[required] {
+			t.Errorf("expected field %q was not discovered in Flux spec graph", required)
+		}
+	}
+}
+
 func TestPopulateHelmReleaseLocksChartSourceAndAllowsPassThrough(t *testing.T) {
 	baseInputs := func(specPatch map[string]interface{}, releaseTargetNS string) (*fluxv2.HelmRelease, *kv1alpha1.Release, *kubopackage.PckContainer, *kubopackage.Rendered, *kubopackage.Module) {
 		hr := &fluxv2.HelmRelease{
@@ -185,7 +285,7 @@ func TestPopulateHelmReleaseLocksChartSourceAndAllowsPassThrough(t *testing.T) {
 			},
 		}
 		hr, release, pck, rendered, mod := baseInputs(specPatch, "external-target")
-		if err := PopulateHelmRelease(hr, release, pck, rendered, "kcd-demo", mod, map[string]string{"main": "demo-main"}, store); err != nil {
+		if err := PopulateHelmRelease(hr, release, pck, rendered, "kcd-demo", mod, map[string]string{"main": "demo-main"}, store, ""); err != nil {
 			t.Fatalf("pass-through PopulateHelmRelease failed: %v", err)
 		}
 		if hr.Spec.TargetNamespace != "external-target" {
@@ -305,7 +405,7 @@ func TestPopulateHelmReleaseLocksChartSourceAndAllowsPassThrough(t *testing.T) {
 	for name, patch := range blockedPatches {
 		t.Run(name, func(t *testing.T) {
 			hr, release, pck, rendered, mod := baseInputs(patch, "tenant-a")
-			err := PopulateHelmRelease(hr, release, pck, rendered, "kcd-demo", mod, map[string]string{"main": "demo-main"}, store)
+			err := PopulateHelmRelease(hr, release, pck, rendered, "kcd-demo", mod, map[string]string{"main": "demo-main"}, store, "")
 			if !errors.Is(err, kubopackage.ErrNamespaceBoundary) {
 				t.Fatalf("expected ErrNamespaceBoundary for %s, got %v", name, err)
 			}
@@ -328,7 +428,7 @@ func TestPopulateHelmReleaseLocksChartSourceAndAllowsPassThrough(t *testing.T) {
 					t.Fatal(err)
 				}
 				hr, release, pck, rendered, mod := baseInputs(nil, "tenant-a")
-				err := PopulateHelmRelease(hr, release, pck, rendered, "kcd-demo", mod, map[string]string{"main": "demo-main"}, cfgStore)
+				err := PopulateHelmRelease(hr, release, pck, rendered, "kcd-demo", mod, map[string]string{"main": "demo-main"}, cfgStore, "")
 				if !errors.Is(err, kubopackage.ErrNamespaceBoundary) {
 					t.Fatalf("expected ErrNamespaceBoundary for %s, got %v", name, err)
 				}
@@ -338,7 +438,7 @@ func TestPopulateHelmReleaseLocksChartSourceAndAllowsPassThrough(t *testing.T) {
 
 	t.Run("null targetNamespace in specPatch rejected when Release targets another namespace", func(t *testing.T) {
 		hr, release, pck, rendered, mod := baseInputs(map[string]interface{}{"targetNamespace": nil}, "external-target")
-		err := PopulateHelmRelease(hr, release, pck, rendered, "kcd-demo", mod, map[string]string{"main": "demo-main"}, store)
+		err := PopulateHelmRelease(hr, release, pck, rendered, "kcd-demo", mod, map[string]string{"main": "demo-main"}, store, "")
 		if !errors.Is(err, kubopackage.ErrNamespaceBoundary) {
 			t.Fatalf("expected ErrNamespaceBoundary for null targetNamespace on cross-ns Release, got %v", err)
 		}
@@ -346,7 +446,7 @@ func TestPopulateHelmReleaseLocksChartSourceAndAllowsPassThrough(t *testing.T) {
 
 	t.Run("null targetNamespace in specPatch allowed when Release targets its own namespace", func(t *testing.T) {
 		hr, release, pck, rendered, mod := baseInputs(map[string]interface{}{"targetNamespace": nil}, "tenant-a")
-		if err := PopulateHelmRelease(hr, release, pck, rendered, "kcd-demo", mod, map[string]string{"main": "demo-main"}, store); err != nil {
+		if err := PopulateHelmRelease(hr, release, pck, rendered, "kcd-demo", mod, map[string]string{"main": "demo-main"}, store, ""); err != nil {
 			t.Fatalf("expected null targetNamespace on same-ns Release to succeed, got %v", err)
 		}
 	})
@@ -357,7 +457,7 @@ func TestPopulateHelmReleaseLocksChartSourceAndAllowsPassThrough(t *testing.T) {
 			Module:    "main",
 			SpecPatch: &apiextensionsv1.JSON{Raw: []byte(`{"targetNamespace":"other-ns"}`)},
 		}}
-		err := PopulateHelmRelease(hr, release, pck, rendered, "kcd-demo", mod, map[string]string{"main": "demo-main"}, store)
+		err := PopulateHelmRelease(hr, release, pck, rendered, "kcd-demo", mod, map[string]string{"main": "demo-main"}, store, "")
 		if !errors.Is(err, kubopackage.ErrNamespaceBoundary) {
 			t.Fatalf("expected ErrNamespaceBoundary for moduleOverride targetNamespace hijack, got %v", err)
 		}
@@ -1590,4 +1690,625 @@ func TestClaimHardeningRejectsInvalidTargetConnectionAndStaleConnectionAndUsesUI
 			t.Fatalf("unexpected status message: %q", got.status)
 		}
 	})
+}
+
+func TestValidateExecutionIdentity(t *testing.T) {
+	for _, valid := range []string{"", "kubocd-deployer", "deployer.tenant-a", "sa-1"} {
+		if err := ValidateExecutionIdentity(valid); err != nil {
+			t.Errorf("ValidateExecutionIdentity(%q) returned unexpected error: %v", valid, err)
+		}
+	}
+	for _, invalid := range []string{"UPPERCASE", "-leading-dash", "trailing-", "sa/slash", "sa with space", "../escape"} {
+		if err := ValidateExecutionIdentity(invalid); err == nil {
+			t.Errorf("ValidateExecutionIdentity(%q) succeeded, want DNS-1123 subdomain validation error", invalid)
+		}
+	}
+}
+
+func TestPopulateHelmReleaseEnforcesExecutionIdentityAndBlocksEscapes(t *testing.T) {
+	const execID = "kubocd-deployer"
+	baseInputs := func(specPatch map[string]interface{}, releaseTargetNS string) (*fluxv2.HelmRelease, *kv1alpha1.Release, *kubopackage.PckContainer, *kubopackage.Rendered, *kubopackage.Module) {
+		hr := &fluxv2.HelmRelease{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "tenant-a", Name: "demo-main"},
+		}
+		release := &kv1alpha1.Release{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "tenant-a", Name: "demo"},
+			Spec: kv1alpha1.ReleaseSpec{
+				TargetNamespace: releaseTargetNS,
+				Package: kv1alpha1.PackageSourceSpec{
+					Interval: kv1alpha1.NewDuration(5 * time.Minute),
+				},
+			},
+		}
+		mod := &kubopackage.Module{Name: "main"}
+		pckContainer := &kubopackage.PckContainer{
+			Status: &kubopackage.Status{
+				ChartByModule: map[string]kubopackage.ChartRef{
+					"main": {Name: "demo-chart", Version: "1.2.3"},
+				},
+			},
+		}
+		rendered := &kubopackage.Rendered{
+			ModuleRenderedByName: map[string]*kubopackage.ModuleRendered{
+				"main": {
+					Enabled:         true,
+					TargetNamespace: releaseTargetNS,
+					Timeout:         metav1.Duration{Duration: 5 * time.Minute},
+					Interval:        metav1.Duration{Duration: 5 * time.Minute},
+					SpecPatch:       specPatch,
+				},
+			},
+		}
+		return hr, release, pckContainer, rendered, mod
+	}
+
+	store := configstore.New()
+
+	t.Run("stamps executionIdentity when unset and preserves pass-through deployment fields", func(t *testing.T) {
+		specPatch := map[string]interface{}{
+			"storageNamespace": "tenant-storage",
+			"install": map[string]interface{}{
+				"createNamespace": true,
+				"crds":            "CreateReplace",
+			},
+			"postRenderers": []interface{}{
+				map[string]interface{}{
+					"kustomize": map[string]interface{}{
+						"images": []interface{}{
+							map[string]interface{}{"name": "nginx", "newTag": "1.27"},
+						},
+					},
+				},
+			},
+			"valuesFrom": []interface{}{
+				map[string]interface{}{"kind": "ConfigMap", "name": "extra-values"},
+			},
+			"dependsOn": []interface{}{
+				map[string]interface{}{"name": "local-empty-ns"},
+				map[string]interface{}{"name": "local-same-ns", "namespace": "tenant-a"},
+			},
+		}
+		hr, release, pck, rendered, mod := baseInputs(specPatch, "external-target")
+		if err := PopulateHelmRelease(hr, release, pck, rendered, "kcd-demo", mod, map[string]string{"main": "demo-main"}, store, execID); err != nil {
+			t.Fatalf("PopulateHelmRelease with executionIdentity failed: %v", err)
+		}
+		if hr.Spec.ServiceAccountName != execID {
+			t.Fatalf("serviceAccountName = %q, want %q", hr.Spec.ServiceAccountName, execID)
+		}
+		if hr.Spec.TargetNamespace != "external-target" {
+			t.Errorf("targetNamespace = %q, want external-target", hr.Spec.TargetNamespace)
+		}
+		if hr.Spec.StorageNamespace != "tenant-storage" {
+			t.Errorf("storageNamespace = %q, want tenant-storage", hr.Spec.StorageNamespace)
+		}
+		if hr.Spec.Install == nil || !hr.Spec.Install.CreateNamespace || hr.Spec.Install.CRDs != fluxv2.CreateReplace {
+			t.Errorf("install = %+v, want createNamespace=true and crds=CreateReplace", hr.Spec.Install)
+		}
+		if len(hr.Spec.PostRenderers) != 1 || hr.Spec.PostRenderers[0].Kustomize == nil {
+			t.Errorf("postRenderers = %+v, want 1 kustomize postRenderer", hr.Spec.PostRenderers)
+		}
+		if len(hr.Spec.ValuesFrom) != 1 || hr.Spec.ValuesFrom[0].Name != "extra-values" {
+			t.Errorf("valuesFrom = %+v, want extra-values", hr.Spec.ValuesFrom)
+		}
+		if len(hr.Spec.DependsOn) != 2 || hr.Spec.DependsOn[0].Name != "local-empty-ns" || hr.Spec.DependsOn[1].Namespace != "tenant-a" {
+			t.Errorf("dependsOn = %+v, want same-namespace dependencies preserved", hr.Spec.DependsOn)
+		}
+	})
+
+	t.Run("accepts explicit matching serviceAccountName, empty string, and nil on already-stamped HelmRelease", func(t *testing.T) {
+		for name, patch := range map[string]map[string]interface{}{
+			"explicit matching": {"serviceAccountName": execID},
+			"explicit empty":    {"serviceAccountName": ""},
+			"explicit nil":      {"serviceAccountName": nil},
+		} {
+			t.Run(name, func(t *testing.T) {
+				hr, release, pck, rendered, mod := baseInputs(patch, "tenant-a")
+				hr.Spec.ServiceAccountName = execID
+				if err := PopulateHelmRelease(hr, release, pck, rendered, "kcd-demo", mod, map[string]string{"main": "demo-main"}, store, execID); err != nil {
+					t.Fatalf("expected %s to succeed, got %v", name, err)
+				}
+				if hr.Spec.ServiceAccountName != execID {
+					t.Fatalf("serviceAccountName = %q, want %q", hr.Spec.ServiceAccountName, execID)
+				}
+			})
+		}
+	})
+
+	t.Run("rejects explicit nil serviceAccountName when existing HelmRelease has divergent serviceAccountName", func(t *testing.T) {
+		hr, release, pck, rendered, mod := baseInputs(map[string]interface{}{"serviceAccountName": nil}, "tenant-a")
+		hr.Spec.ServiceAccountName = "evil-sa"
+		err := PopulateHelmRelease(hr, release, pck, rendered, "kcd-demo", mod, map[string]string{"main": "demo-main"}, store, execID)
+		if !errors.Is(err, kubopackage.ErrNamespaceBoundary) {
+			t.Fatalf("expected ErrNamespaceBoundary when nil retains divergent existing serviceAccountName, got %v", err)
+		}
+	})
+
+	t.Run("rejects divergent serviceAccountName across Config, Package, and Release overrides including case-folded keys", func(t *testing.T) {
+		// 1. Config.spec.specPatch
+		for name, rawCfgPatch := range map[string]string{
+			"Config lowercase serviceAccountName":   `{"serviceAccountName":"platform-admin"}`,
+			"Config case-folded ServiceAccountName": `{"ServiceAccountName":"evil-sa"}`,
+		} {
+			t.Run(name, func(t *testing.T) {
+				cfgStore := configstore.New()
+				if err := cfgStore.AddConfigs(&kv1alpha1.ConfigList{Items: []kv1alpha1.Config{{
+					ObjectMeta: metav1.ObjectMeta{Namespace: "kubocd", Name: "conf"},
+					Spec:       kv1alpha1.ConfigSpec{SpecPatch: &apiextensionsv1.JSON{Raw: []byte(rawCfgPatch)}},
+				}}}, "kubocd"); err != nil {
+					t.Fatal(err)
+				}
+				hr, release, pck, rendered, mod := baseInputs(nil, "tenant-a")
+				err := PopulateHelmRelease(hr, release, pck, rendered, "kcd-demo", mod, map[string]string{"main": "demo-main"}, cfgStore, execID)
+				if !errors.Is(err, kubopackage.ErrNamespaceBoundary) {
+					t.Fatalf("expected ErrNamespaceBoundary for %s, got %v", name, err)
+				}
+			})
+		}
+
+		// 2. Package module.specPatch (including case-folded keys)
+		for name, pkgPatch := range map[string]map[string]interface{}{
+			"Package serviceAccountName":                    {"serviceAccountName": "evil-sa"},
+			"Package case-folded ServiceAccountName":        {"ServiceAccountName": "evil-sa"},
+			"Package lowercase serviceaccountname":          {"serviceaccountname": "evil-sa"},
+			"Package ServiceAccountName with nil lowercase": {"ServiceAccountName": "evil-sa", "serviceAccountName": nil},
+		} {
+			t.Run(name, func(t *testing.T) {
+				hr, release, pck, rendered, mod := baseInputs(pkgPatch, "tenant-a")
+				err := PopulateHelmRelease(hr, release, pck, rendered, "kcd-demo", mod, map[string]string{"main": "demo-main"}, store, execID)
+				if !errors.Is(err, kubopackage.ErrNamespaceBoundary) {
+					t.Fatalf("expected ErrNamespaceBoundary for %s, got %v", name, err)
+				}
+			})
+		}
+
+		// 3. Release.spec.moduleOverrides[].specPatch (including case-folded keys)
+		for name, rawOvrPatch := range map[string]string{
+			"Release override serviceAccountName":             `{"serviceAccountName":"evil-sa"}`,
+			"Release override case-folded ServiceAccountName": `{"ServiceAccountName":"evil-sa"}`,
+		} {
+			t.Run(name, func(t *testing.T) {
+				hr, release, pck, rendered, mod := baseInputs(nil, "tenant-a")
+				release.Spec.ModuleOverrides = []kv1alpha1.ModuleOverrideSpec{{
+					Module:    "main",
+					SpecPatch: &apiextensionsv1.JSON{Raw: []byte(rawOvrPatch)},
+				}}
+				err := PopulateHelmRelease(hr, release, pck, rendered, "kcd-demo", mod, map[string]string{"main": "demo-main"}, store, execID)
+				if !errors.Is(err, kubopackage.ErrNamespaceBoundary) {
+					t.Fatalf("expected ErrNamespaceBoundary for %s, got %v", name, err)
+				}
+			})
+		}
+	})
+
+	t.Run("rejects kubeConfig secretRef, kubeConfig configMapRef, and cross-namespace dependsOn", func(t *testing.T) {
+		escapePatches := map[string]map[string]interface{}{
+			"kubeConfig secretRef": {
+				"kubeConfig": map[string]interface{}{
+					"secretRef": map[string]interface{}{"name": "remote-cluster"},
+				},
+			},
+			"kubeConfig configMapRef": {
+				"kubeConfig": map[string]interface{}{
+					"configMapRef": map[string]interface{}{"name": "workload-identity-cfg"},
+				},
+			},
+			"case-folded KubeConfig": {
+				"KubeConfig": map[string]interface{}{
+					"secretRef": map[string]interface{}{"name": "remote-cluster"},
+				},
+			},
+			"cross-namespace dependsOn": {
+				"dependsOn": []interface{}{
+					map[string]interface{}{"name": "probe-hr", "namespace": "tenant-b"},
+				},
+			},
+			"mixed same-ns and cross-ns dependsOn": {
+				"dependsOn": []interface{}{
+					map[string]interface{}{"name": "local-hr", "namespace": "tenant-a"},
+					map[string]interface{}{"name": "foreign-hr", "namespace": "kube-system"},
+				},
+			},
+		}
+		for name, patch := range escapePatches {
+			t.Run(name, func(t *testing.T) {
+				hr, release, pck, rendered, mod := baseInputs(patch, "tenant-a")
+				err := PopulateHelmRelease(hr, release, pck, rendered, "kcd-demo", mod, map[string]string{"main": "demo-main"}, store, execID)
+				if !errors.Is(err, kubopackage.ErrNamespaceBoundary) {
+					t.Fatalf("expected ErrNamespaceBoundary for %s, got %v", name, err)
+				}
+			})
+		}
+	})
+}
+
+func TestSyncOwnedHelmReleaseExecutionIdentityEarlyRePin(t *testing.T) {
+	const execID = "kubocd-deployer"
+	ctrlTrue := true
+	demoOwner := metav1.OwnerReference{
+		APIVersion: kv1alpha1.GroupVersion.String(),
+		Kind:       "Release",
+		Name:       "demo",
+		UID:        "demo",
+		Controller: &ctrlTrue,
+	}
+	withExecutionIdentity := func(r *ReleaseReconciler) {
+		r.OCIRepositoryOptions.ExecutionIdentity = execID
+	}
+
+	t.Run("re-pins unpinned HelmRelease and strips cross-ns dependsOn while Release is suspended without touching foreign HelmRelease", func(t *testing.T) {
+		ownedHR := readyHelmRelease()
+		ownedHR.Spec.ServiceAccountName = ""
+		ownedHR.Spec.DependsOn = []fluxv2.DependencyReference{
+			{Name: "same-ns-empty", Namespace: ""},
+			{Name: "foreign-secret-probe", Namespace: "tenant-b"},
+			{Name: "same-ns-explicit", Namespace: "apps"},
+		}
+		foreignHR := &fluxv2.HelmRelease{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "foreign-hr", UID: "foreign-uid"},
+			Spec: fluxv2.HelmReleaseSpec{
+				ServiceAccountName: "custom-foreign-sa",
+				DependsOn:          []fluxv2.DependencyReference{{Name: "ext", Namespace: "tenant-b"}},
+			},
+		}
+
+		manifest := fmt.Sprintf(afterRenderPackage, "", "")
+		bed := newReleaseTestbed(t, manifest, "", afterRenderContext, withExecutionIdentity, withObjects(t, ownedHR, foreignHR))
+
+		rel := getDemo(t, bed)
+		rel.Spec.Suspended = true
+		if err := bed.client.Update(context.Background(), rel); err != nil {
+			t.Fatal(err)
+		}
+
+		got := bed.reconcile(t)
+		if got.err != nil || bed.phase(t) != kv1alpha1.ReleasePhaseSuspended {
+			t.Fatalf("suspended reconcile: err=%v phase=%q, want nil and SUSPENDED", got.err, bed.phase(t))
+		}
+
+		afterOwned := &fluxv2.HelmRelease{}
+		if err := bed.client.Get(context.Background(), types.NamespacedName{Namespace: "apps", Name: "demo-main"}, afterOwned); err != nil {
+			t.Fatal(err)
+		}
+		if afterOwned.Spec.ServiceAccountName != execID {
+			t.Fatalf("owned HelmRelease serviceAccountName = %q, want %q", afterOwned.Spec.ServiceAccountName, execID)
+		}
+		wantDeps := []fluxv2.DependencyReference{
+			{Name: "same-ns-empty", Namespace: ""},
+			{Name: "same-ns-explicit", Namespace: "apps"},
+		}
+		if !reflect.DeepEqual(afterOwned.Spec.DependsOn, wantDeps) {
+			t.Fatalf("owned HelmRelease dependsOn = %+v, want %+v", afterOwned.Spec.DependsOn, wantDeps)
+		}
+
+		afterForeign := &fluxv2.HelmRelease{}
+		if err := bed.client.Get(context.Background(), types.NamespacedName{Namespace: "apps", Name: "foreign-hr"}, afterForeign); err != nil {
+			t.Fatal(err)
+		}
+		if afterForeign.Spec.ServiceAccountName != "custom-foreign-sa" || len(afterForeign.Spec.DependsOn) != 1 {
+			t.Fatalf("foreign HelmRelease was unexpectedly modified: %+v", afterForeign.Spec)
+		}
+	})
+
+	t.Run("re-pins unpinned HelmRelease and clears cross-ns-only dependsOn to nil even when ValidateDurations or package fetch fails", func(t *testing.T) {
+		scheme := runtime.NewScheme()
+		if err := kv1alpha1.AddToScheme(scheme); err != nil {
+			t.Fatal(err)
+		}
+		if err := fluxv2.AddToScheme(scheme); err != nil {
+			t.Fatal(err)
+		}
+		if err := sourcev1.AddToScheme(scheme); err != nil {
+			t.Fatal(err)
+		}
+
+		for _, mode := range []string{"invalid duration", "waiting on unready package source"} {
+			t.Run(mode, func(t *testing.T) {
+				rel := &kv1alpha1.Release{
+					ObjectMeta: metav1.ObjectMeta{
+						Namespace:  "apps",
+						Name:       "demo",
+						UID:        "demo",
+						Finalizers: []string{global.FinalizerName},
+					},
+					Spec: kv1alpha1.ReleaseSpec{
+						Package: kv1alpha1.PackageSourceSpec{
+							Repository: "ghcr.io/kubocd/demo",
+							Tag:        "0.1.0",
+							Interval:   kv1alpha1.NewDuration(5 * time.Minute),
+						},
+					},
+				}
+				if mode == "invalid duration" {
+					if err := json.Unmarshal([]byte(`"9999999h"`), &rel.Spec.Package.Interval); err != nil {
+						t.Fatal(err)
+					}
+				}
+				ownedHR := &fluxv2.HelmRelease{
+					ObjectMeta: metav1.ObjectMeta{
+						Namespace:       "apps",
+						Name:            "demo-main",
+						UID:             "hr-uid-1",
+						OwnerReferences: []metav1.OwnerReference{demoOwner},
+					},
+					Spec: fluxv2.HelmReleaseSpec{
+						ServiceAccountName: "legacy-privileged-sa",
+						DependsOn:          []fluxv2.DependencyReference{{Name: "cross", Namespace: "kube-system"}},
+					},
+				}
+				cl := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(rel).WithObjects(rel, ownedHR).Build()
+				store := configstore.New()
+				rec := &ReleaseReconciler{
+					Client:               cl,
+					EventRecorder:        record.NewFakeRecorder(10),
+					Logger:               logr.Discard(),
+					ConfigStore:          store,
+					RoleStore:            rolestore.New(store, logr.Discard()),
+					OCIRepositoryOptions: OCIRepositoryOptions{ExecutionIdentity: execID},
+				}
+				_, err := rec.Reconcile(context.Background(), ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "apps", Name: "demo"}})
+				if err != nil {
+					t.Fatalf("unexpected reconcile error: %v", err)
+				}
+
+				afterHR := &fluxv2.HelmRelease{}
+				if err := cl.Get(context.Background(), types.NamespacedName{Namespace: "apps", Name: "demo-main"}, afterHR); err != nil {
+					t.Fatal(err)
+				}
+				if afterHR.Spec.ServiceAccountName != execID {
+					t.Fatalf("serviceAccountName = %q, want %q", afterHR.Spec.ServiceAccountName, execID)
+				}
+				if afterHR.Spec.DependsOn != nil {
+					t.Fatalf("dependsOn = %+v, want nil when all entries were cross-namespace", afterHR.Spec.DependsOn)
+				}
+			})
+		}
+	})
+}
+
+func newKubeConfigGuardTestScheme(t *testing.T) *runtime.Scheme {
+	t.Helper()
+	scheme := runtime.NewScheme()
+	for _, add := range []func(*runtime.Scheme) error{
+		kv1alpha1.AddToScheme,
+		fluxv2.AddToScheme,
+		sourcev1.AddToScheme,
+	} {
+		if err := add(scheme); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return scheme
+}
+
+func TestSyncOwnedHelmReleaseExecutionIdentityKubeConfigFailClosed(t *testing.T) {
+	const execID = "kubocd-deployer"
+	ctrlTrue := true
+	demoOwner := metav1.OwnerReference{
+		APIVersion: kv1alpha1.GroupVersion.String(),
+		Kind:       "Release",
+		Name:       "demo",
+		UID:        "demo",
+		Controller: &ctrlTrue,
+	}
+	scheme := newKubeConfigGuardTestScheme(t)
+	rel := &kv1alpha1.Release{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace:  "apps",
+			Name:       "demo",
+			UID:        "demo",
+			Finalizers: []string{global.FinalizerName},
+		},
+		Spec: kv1alpha1.ReleaseSpec{
+			Package: kv1alpha1.PackageSourceSpec{
+				Repository: "ghcr.io/kubocd/demo",
+				Tag:        "0.1.0",
+				Interval:   kv1alpha1.NewDuration(5 * time.Minute),
+			},
+		},
+	}
+	remoteHR := &fluxv2.HelmRelease{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace:       "apps",
+			Name:            "demo-a-remote",
+			UID:             "hr-remote-uid",
+			Finalizers:      []string{"test.kubocd.io/hold"},
+			OwnerReferences: []metav1.OwnerReference{demoOwner},
+		},
+		Spec: fluxv2.HelmReleaseSpec{
+			ServiceAccountName: "remote-sa",
+			KubeConfig: &fluxmeta.KubeConfigReference{
+				SecretRef: &fluxmeta.SecretKeyReference{Name: "remote-kubeconfig"},
+			},
+		},
+	}
+	siblingLocalHR := &fluxv2.HelmRelease{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace:       "apps",
+			Name:            "demo-z-local",
+			UID:             "hr-local-uid",
+			OwnerReferences: []metav1.OwnerReference{demoOwner},
+		},
+		Spec: fluxv2.HelmReleaseSpec{
+			ServiceAccountName: "legacy-privileged-sa",
+			DependsOn: []fluxv2.DependencyReference{
+				{Name: "same-ns-dep", Namespace: ""},
+				{Name: "cross-ns-dep", Namespace: "kube-system"},
+			},
+		},
+	}
+
+	baseClient := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(rel).WithObjects(rel, remoteHR, siblingLocalHR).Build()
+	var hrPatches, ociWrites int
+	trackedClient := interceptor.NewClient(baseClient, interceptor.Funcs{
+		Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+			if _, ok := obj.(*sourcev1.OCIRepository); ok {
+				ociWrites++
+			}
+			return c.Create(ctx, obj, opts...)
+		},
+		Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+			switch obj.(type) {
+			case *fluxv2.HelmRelease:
+				hrPatches++
+			case *sourcev1.OCIRepository:
+				ociWrites++
+			}
+			return c.Patch(ctx, obj, patch, opts...)
+		},
+	})
+	store := configstore.New()
+	rec := &ReleaseReconciler{
+		Client:               trackedClient,
+		EventRecorder:        record.NewFakeRecorder(10),
+		Logger:               logr.Discard(),
+		ConfigStore:          store,
+		RoleStore:            rolestore.New(store, logr.Discard()),
+		ServerRoot:           t.TempDir(),
+		OCIRepositoryOptions: OCIRepositoryOptions{ExecutionIdentity: execID},
+	}
+	req := ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "apps", Name: "demo"}}
+
+	// 1. Live reconcile suspends the kubeConfig HelmRelease in place, still re-pins sibling local HelmReleases,
+	// and fails closed with fatal NamespaceBoundary without creating OCIRepository.
+	if _, err := rec.Reconcile(context.Background(), req); err != nil {
+		t.Fatalf("expected fatal non-retrying NamespaceBoundary error (err == nil), got %v", err)
+	}
+	if hrPatches != 2 || ociWrites != 0 {
+		t.Fatalf("expected 2 HelmRelease patches (suspend remote + re-pin sibling) and 0 OCIRepository writes, got hrPatches=%d ociWrites=%d", hrPatches, ociWrites)
+	}
+	afterRel := &kv1alpha1.Release{}
+	if err := baseClient.Get(context.Background(), req.NamespacedName, afterRel); err != nil {
+		t.Fatal(err)
+	}
+	if afterRel.Status.Phase != kv1alpha1.ReleasePhaseError || !strings.Contains(afterRel.Status.Message, "has kubeConfig set") {
+		t.Fatalf("unexpected Release status: phase=%q message=%q", afterRel.Status.Phase, afterRel.Status.Message)
+	}
+	afterRemote := &fluxv2.HelmRelease{}
+	if err := baseClient.Get(context.Background(), types.NamespacedName{Namespace: "apps", Name: "demo-a-remote"}, afterRemote); err != nil {
+		t.Fatal(err)
+	}
+	if !afterRemote.Spec.Suspend || afterRemote.Spec.KubeConfig == nil || afterRemote.Spec.ServiceAccountName != "remote-sa" {
+		t.Fatalf("expected remote HelmRelease suspended in place without wiping kubeConfig, got %+v", afterRemote.Spec)
+	}
+	afterSibling := &fluxv2.HelmRelease{}
+	if err := baseClient.Get(context.Background(), types.NamespacedName{Namespace: "apps", Name: "demo-z-local"}, afterSibling); err != nil {
+		t.Fatal(err)
+	}
+	if afterSibling.Spec.ServiceAccountName != execID || len(afterSibling.Spec.DependsOn) != 1 || afterSibling.Spec.DependsOn[0].Name != "same-ns-dep" {
+		t.Fatalf("expected sibling local HelmRelease re-pinned and cross-ns dependsOn stripped, got %+v", afterSibling.Spec)
+	}
+}
+
+func TestSyncOwnedHelmReleaseExecutionIdentityKubeConfigRecoveryAndDelete(t *testing.T) {
+	const execID = "kubocd-deployer"
+	ctrlTrue := true
+	demoOwner := metav1.OwnerReference{
+		APIVersion: kv1alpha1.GroupVersion.String(),
+		Kind:       "Release",
+		Name:       "demo",
+		UID:        "demo",
+		Controller: &ctrlTrue,
+	}
+	scheme := newKubeConfigGuardTestScheme(t)
+	rel := &kv1alpha1.Release{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace:  "apps",
+			Name:       "demo",
+			UID:        "demo",
+			Finalizers: []string{global.FinalizerName},
+		},
+		Spec: kv1alpha1.ReleaseSpec{
+			Package: kv1alpha1.PackageSourceSpec{
+				Repository: "ghcr.io/kubocd/demo",
+				Tag:        "0.1.0",
+				Interval:   kv1alpha1.NewDuration(5 * time.Minute),
+			},
+		},
+	}
+	remoteHR := &fluxv2.HelmRelease{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace:       "apps",
+			Name:            "demo-a-remote",
+			UID:             "hr-remote-uid",
+			Finalizers:      []string{"test.kubocd.io/hold"},
+			OwnerReferences: []metav1.OwnerReference{demoOwner},
+		},
+		Spec: fluxv2.HelmReleaseSpec{
+			ServiceAccountName: "remote-sa",
+			KubeConfig: &fluxmeta.KubeConfigReference{
+				SecretRef: &fluxmeta.SecretKeyReference{Name: "remote-kubeconfig"},
+			},
+		},
+	}
+	baseClient := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(rel).WithObjects(rel, remoteHR).Build()
+	var hrPatches int
+	trackedClient := interceptor.NewClient(baseClient, interceptor.Funcs{
+		Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+			if _, ok := obj.(*fluxv2.HelmRelease); ok {
+				hrPatches++
+			}
+			return c.Patch(ctx, obj, patch, opts...)
+		},
+	})
+	store := configstore.New()
+	rec := &ReleaseReconciler{
+		Client:               trackedClient,
+		EventRecorder:        record.NewFakeRecorder(10),
+		Logger:               logr.Discard(),
+		ConfigStore:          store,
+		RoleStore:            rolestore.New(store, logr.Discard()),
+		ServerRoot:           t.TempDir(),
+		OCIRepositoryOptions: OCIRepositoryOptions{ExecutionIdentity: execID},
+	}
+	req := ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "apps", Name: "demo"}}
+
+	// 1. Admin removing the offending kubeConfig HelmRelease unblocks reconciliation to WAIT_OCI.
+	liveRemote := &fluxv2.HelmRelease{}
+	if err := baseClient.Get(context.Background(), types.NamespacedName{Namespace: "apps", Name: "demo-a-remote"}, liveRemote); err != nil {
+		t.Fatal(err)
+	}
+	liveRemote.Finalizers = nil
+	if err := baseClient.Update(context.Background(), liveRemote); err != nil {
+		t.Fatal(err)
+	}
+	if err := baseClient.Delete(context.Background(), liveRemote); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rec.Reconcile(context.Background(), req); err != nil {
+		t.Fatalf("reconcile after admin removed kubeConfig HelmRelease failed: %v", err)
+	}
+	afterRel := &kv1alpha1.Release{}
+	if err := baseClient.Get(context.Background(), req.NamespacedName, afterRel); err != nil {
+		t.Fatal(err)
+	}
+	if afterRel.Status.Phase != kv1alpha1.ReleasePhaseWaitOci {
+		t.Fatalf("expected Release phase WAIT_OCI after removing kubeConfig HelmRelease, got %q", afterRel.Status.Phase)
+	}
+
+	// 2. Deleting the Release while a kubeConfig HelmRelease exists runs reconcileDelete without mutating spec mid-uninstall.
+	heldRemote := remoteHR.DeepCopy()
+	heldRemote.ResourceVersion = ""
+	if err := baseClient.Create(context.Background(), heldRemote); err != nil {
+		t.Fatal(err)
+	}
+	hrPatches = 0
+	if err := baseClient.Delete(context.Background(), afterRel); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rec.Reconcile(context.Background(), req); err != nil {
+		t.Fatalf("delete reconcile failed: %v", err)
+	}
+	if hrPatches != 0 {
+		t.Fatalf("delete reconcile unexpectedly patched HelmRelease (%d patches)", hrPatches)
+	}
+	afterHeld := &fluxv2.HelmRelease{}
+	if err := baseClient.Get(context.Background(), types.NamespacedName{Namespace: "apps", Name: "demo-a-remote"}, afterHeld); err != nil {
+		t.Fatal(err)
+	}
+	if afterHeld.DeletionTimestamp.IsZero() {
+		t.Fatal("expected reconcileDelete to issue Delete on child HelmRelease")
+	}
+	if afterHeld.Spec.Suspend || afterHeld.Spec.ServiceAccountName != "remote-sa" || afterHeld.Spec.KubeConfig == nil {
+		t.Fatalf("deleting HelmRelease spec was mutated mid-uninstall: %+v", afterHeld.Spec)
+	}
 }

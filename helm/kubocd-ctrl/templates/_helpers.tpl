@@ -185,6 +185,24 @@ Resolve controller.security.restrictPackageSources (omitted means "false").
 {{- end -}}
 
 {{/*
+Resolve controller.security.executionIdentity (omitted or empty means disabled).
+Validates that non-empty values are valid DNS-1123 subdomain ServiceAccount names (<= 253 chars).
+*/}}
+{{- define "kubocd.controller.executionIdentity" -}}
+{{- $security := .Values.controller.security | default dict -}}
+{{- $val := index $security "executionIdentity" -}}
+{{- if kindIs "invalid" $val -}}
+{{- else if not (kindIs "string" $val) -}}
+  {{- fail (printf "invalid value %v for controller.security.executionIdentity: expected a Kubernetes ServiceAccount name string" $val) -}}
+{{- else if ne $val "" -}}
+  {{- if not (and (le (len $val) 253) (regexMatch "^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$" $val)) -}}
+    {{- fail (printf "invalid value %q for controller.security.executionIdentity: expected a valid DNS-1123 subdomain ServiceAccount name" $val) -}}
+  {{- end -}}
+  {{- $val -}}
+{{- end -}}
+{{- end -}}
+
+{{/*
 Parse a Kubernetes byte quantity (plain integer bytes, binary Ki/Mi/Gi/Ti/Pi, or decimal k/M/G/T/P) into exact integer bytes.
 Input: dict "value" <quantity> "name" <values path used in error messages>.
 */}}

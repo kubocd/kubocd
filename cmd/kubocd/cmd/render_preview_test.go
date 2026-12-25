@@ -405,3 +405,80 @@ func TestRenderRestrictPackageSourcesFlagBinding(t *testing.T) {
 		t.Fatal("--restrictPackageSources flag did not bind to renderParams.ociRepositoryOptions")
 	}
 }
+
+func TestRenderExecutionIdentityFlagBindingAndPreview(t *testing.T) {
+	flag := renderCmd.PersistentFlags().Lookup("executionIdentity")
+	if flag == nil {
+		t.Fatal("renderCmd is missing --executionIdentity flag")
+	}
+	if flag.DefValue != "" {
+		t.Fatalf("--executionIdentity default = %q, want empty string", flag.DefValue)
+	}
+	prev := renderParams.ociRepositoryOptions.ExecutionIdentity
+	t.Cleanup(func() { renderParams.ociRepositoryOptions.ExecutionIdentity = prev })
+
+	noopHelm := func(_ ...string) ([]byte, []byte, error) {
+		return []byte("---\nkind: ConfigMap\n"), nil, nil
+	}
+	readPreviewHelmRelease := func(t *testing.T, outputDir, module string) *fluxv2.HelmRelease {
+		t.Helper()
+		raw, err := os.ReadFile(filepath.Join(outputDir, "modules", module, "helmRelease.yaml"))
+		if err != nil {
+			t.Fatalf("read helmRelease.yaml for module %s: %v", module, err)
+		}
+		hr := &fluxv2.HelmRelease{}
+		if err := yaml.Unmarshal(raw, hr); err != nil {
+			t.Fatalf("unmarshal helmRelease.yaml for module %s: %v", module, err)
+		}
+		return hr
+	}
+
+	if err := flag.Value.Set(""); err != nil {
+		t.Fatal(err)
+	}
+	openPreview := renderForPreview(t, previewRelease("web", ""))
+	if err := openPreview.run(noopHelm, io.Discard); err != nil {
+		t.Fatalf("open mode preview failed: %v", err)
+	}
+	for _, mod := range []string{"main", "side"} {
+		if got := readPreviewHelmRelease(t, openPreview.output, mod).Spec.ServiceAccountName; got != "" {
+			t.Fatalf("open mode module %s serviceAccountName = %q, want empty", mod, got)
+		}
+	}
+
+	if err := flag.Value.Set("kubocd-deployer"); err != nil {
+		t.Fatal(err)
+	}
+	if got := renderParams.ociRepositoryOptions.ExecutionIdentity; got != "kubocd-deployer" {
+		t.Fatalf("--executionIdentity flag bound value = %q, want kubocd-deployer", got)
+	}
+
+	pinnedPreview := renderForPreview(t, previewRelease("web", ""))
+	if err := pinnedPreview.run(noopHelm, io.Discard); err != nil {
+		t.Fatalf("pinned executionIdentity preview failed: %v", err)
+	}
+	for _, mod := range []string{"main", "side"} {
+		if got := readPreviewHelmRelease(t, pinnedPreview.output, mod).Spec.ServiceAccountName; got != "kubocd-deployer" {
+			t.Fatalf("pinned mode module %s serviceAccountName = %q, want kubocd-deployer", mod, got)
+		}
+	}
+
+	matchingPreview := renderForPreview(t, previewRelease("web", `{"serviceAccountName":"kubocd-deployer"}`))
+	if err := matchingPreview.run(noopHelm, io.Discard); err != nil {
+		t.Fatalf("matching specPatch serviceAccountName preview failed: %v", err)
+	}
+	if got := readPreviewHelmRelease(t, matchingPreview.output, "main").Spec.ServiceAccountName; got != "kubocd-deployer" {
+		t.Fatalf("matching specPatch module main serviceAccountName = %q, want kubocd-deployer", got)
+	}
+
+	divergentSAPreview := renderForPreview(t, previewRelease("web", `{"serviceAccountName":"other-sa"}`))
+	err := divergentSAPreview.run(noopHelm, io.Discard)
+	if err == nil || !strings.Contains(err.Error(), "serviceAccountName") {
+		t.Fatalf("divergent specPatch serviceAccountName: got err %v, want rejection mentioning serviceAccountName", err)
+	}
+
+	kubeConfigPreview := renderForPreview(t, previewRelease("web", `{"kubeConfig":{"secretRef":{"name":"remote"}}}`))
+	if err := kubeConfigPreview.run(noopHelm, io.Discard); err == nil || !strings.Contains(err.Error(), "kubeConfig") {
+		t.Fatalf("specPatch kubeConfig under executionIdentity: got err %v, want rejection mentioning kubeConfig", err)
+	}
+}

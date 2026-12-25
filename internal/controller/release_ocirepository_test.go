@@ -767,3 +767,209 @@ func TestOCIRepositoryAPIFailuresRemainRetryable(t *testing.T) {
 		})
 	}
 }
+
+func TestExecutionIdentityPopulateOciRepositoryProviderPolicy(t *testing.T) {
+	const (
+		execID            = "kubocd-deployer"
+		tenantPullSA      = "tenant-pull-sa"
+		tenantRegCred     = "tenant-regcred"
+		providerPolicyMsg = "Release.spec.package.provider must be empty or 'generic' without a matching packageRedirect when executionIdentity is set"
+	)
+
+	t.Run("rejects invalid ExecutionIdentity before touching destination", func(t *testing.T) {
+		rel := verificationRelease()
+		rel.Spec.Package.Insecure = false
+		rel.Spec.Package.Provider = sourcev1.GenericOCIProvider
+		dest := &sourcev1.OCIRepository{}
+		before := dest.DeepCopy()
+		err := PopulateOciRepository(dest, rel, global.PackageContentMediaType, verifyOperation, configstore.New(),
+			OCIRepositoryOptions{ExecutionIdentity: "INVALID_SA"})
+		if err == nil {
+			t.Fatal("expected invalid ExecutionIdentity to fail")
+		}
+		if !reflect.DeepEqual(dest, before) {
+			t.Fatal("failed PopulateOciRepository mutated destination")
+		}
+	})
+
+	t.Run("allows empty and generic provider with serviceAccountName and secretRefs open", func(t *testing.T) {
+		for _, provider := range []string{"", sourcev1.GenericOCIProvider} {
+			rel := verificationRelease()
+			rel.Spec.Package.Insecure = false
+			rel.Spec.Package.Provider = provider
+			rel.Spec.Package.ServiceAccountName = tenantPullSA
+			rel.Spec.Package.SecretRef = &fluxmeta.LocalObjectReference{Name: tenantRegCred}
+			rel.Spec.Package.CertSecretRef = &fluxmeta.LocalObjectReference{Name: "tenant-ca"}
+			rel.Spec.Package.ProxySecretRef = &fluxmeta.LocalObjectReference{Name: "tenant-proxy"}
+
+			dest := &sourcev1.OCIRepository{}
+			err := PopulateOciRepository(dest, rel, global.PackageContentMediaType, verifyOperation, configstore.New(),
+				OCIRepositoryOptions{ExecutionIdentity: execID})
+			if err != nil {
+				t.Fatalf("provider %q rejected unexpectedly: %v", provider, err)
+			}
+			if dest.Spec.Provider != provider {
+				t.Fatalf("provider = %q, want %q", dest.Spec.Provider, provider)
+			}
+			if dest.Spec.ServiceAccountName != tenantPullSA {
+				t.Fatalf("serviceAccountName = %q, want %s", dest.Spec.ServiceAccountName, tenantPullSA)
+			}
+			if dest.Spec.SecretRef == nil || dest.Spec.SecretRef.Name != tenantRegCred ||
+				dest.Spec.CertSecretRef == nil || dest.Spec.CertSecretRef.Name != "tenant-ca" ||
+				dest.Spec.ProxySecretRef == nil || dest.Spec.ProxySecretRef.Name != "tenant-proxy" {
+				t.Fatalf("expected secret references to remain open under generic/empty provider, got %+v", dest.Spec)
+			}
+		}
+	})
+
+	t.Run("rejects unredirected cloud providers and allows cloud providers only via segment-bounded packageRedirect", func(t *testing.T) {
+		for _, cloudProvider := range []string{sourcev1.AmazonOCIProvider, sourcev1.GoogleOCIProvider, sourcev1.AzureOCIProvider} {
+			t.Run(cloudProvider, func(t *testing.T) {
+				relDirect := verificationRelease()
+				relDirect.Spec.Package.Insecure = false
+				relDirect.Spec.Package.Repository = "ghcr.io/okdp/pkg"
+				relDirect.Spec.Package.Tag = verifySourceTag
+				relDirect.Spec.Package.Provider = cloudProvider
+				dest := &sourcev1.OCIRepository{Spec: sourcev1.OCIRepositorySpec{URL: "oci://untouched.example/pkg"}}
+				before := dest.DeepCopy()
+				err := PopulateOciRepository(dest, relDirect, global.PackageContentMediaType, verifyOperation, configstore.New(),
+					OCIRepositoryOptions{ExecutionIdentity: execID})
+				if !errors.Is(err, errReleaseProviderNotAllowed) || err.Error() != providerPolicyMsg {
+					t.Fatalf("direct provider %q: got err=%v, want errReleaseProviderNotAllowed", cloudProvider, err)
+				}
+				if !reflect.DeepEqual(dest, before) {
+					t.Fatal("refused direct cloud provider mutated destination")
+				}
+
+				store := storeOf(t, kv1alpha1.ConfigSpec{
+					PackageRedirects: []*kv1alpha1.PackageRedirectSpec{{
+						OldPrefix: "ghcr.io/okdp",
+						NewPrefix: "mirror.cloud.internal/okdp",
+						OciAddOn: kv1alpha1.OciAddOn{
+							Provider: cloudProvider,
+						},
+						Interval: kv1alpha1.NewDuration(5 * time.Minute),
+					}},
+				})
+				for _, allowedRepo := range []string{"ghcr.io/okdp/pkg", "ghcr.io/okdp"} {
+					relAllowed := relDirect.DeepCopy()
+					relAllowed.Spec.Package.Repository = allowedRepo
+					redirected := &sourcev1.OCIRepository{}
+					if err := PopulateOciRepository(redirected, relAllowed, global.PackageContentMediaType, verifyOperation, store,
+						OCIRepositoryOptions{ExecutionIdentity: execID}); err != nil {
+						t.Fatalf("redirected repo %q with provider %q rejected: %v", allowedRepo, cloudProvider, err)
+					}
+					if redirected.Spec.Provider != cloudProvider {
+						t.Fatalf("redirected provider = %q, want %q", redirected.Spec.Provider, cloudProvider)
+					}
+				}
+
+				relLookAlike := relDirect.DeepCopy()
+				relLookAlike.Spec.Package.Repository = "ghcr.io/okdp-evil/pkg"
+				err = PopulateOciRepository(&sourcev1.OCIRepository{}, relLookAlike, global.PackageContentMediaType, verifyOperation, store,
+					OCIRepositoryOptions{ExecutionIdentity: execID})
+				if !errors.Is(err, errReleaseProviderNotAllowed) {
+					t.Fatalf("look-alike repo ghcr.io/okdp-evil/pkg bypassed segment-bounded redirect: err=%v", err)
+				}
+			})
+		}
+	})
+}
+
+func TestExecutionIdentityHandleOciRepositorySuspendAndRecovery(t *testing.T) {
+	const (
+		execID               = "kubocd-deployer"
+		providerPolicyReason = "ReleaseProviderNotAllowed"
+	)
+	rel := verificationRelease()
+	rel.Spec.Package.Insecure = false
+	rel.Spec.Package.Suspend = false
+	rel.Spec.Package.Provider = sourcev1.AmazonOCIProvider
+	rel.Spec.Package.ServiceAccountName = "pull-sa"
+	rel.Spec.Package.SecretRef = &fluxmeta.LocalObjectReference{Name: "pull-regcred"}
+
+	r, op := verificationTestbed(t, rel, configstore.New(), OCIRepositoryOptions{ExecutionIdentity: execID})
+
+	// 1. Create path refuses cloud provider fatally without creating OCIRepository.
+	src, wait, rerr := r.handleOciRepository(op)
+	if rerr == nil || !rerr.IsFatal() || rerr.GetEventReason() != providerPolicyReason || !errors.Is(rerr.GetBaseError(), errReleaseProviderNotAllowed) {
+		t.Fatalf("create refusal: got (%v, %q, %v), want fatal %s", src, wait, rerr, providerPolicyReason)
+	}
+	list := &sourcev1.OCIRepositoryList{}
+	if err := r.List(op.ctx, list); err != nil {
+		t.Fatal(err)
+	}
+	if len(list.Items) != 0 {
+		t.Fatalf("refused create wrote %d OCIRepository objects", len(list.Items))
+	}
+
+	// 2. Switching Release to generic allows creation with Suspend=false.
+	op.release.Spec.Package.Provider = sourcev1.GenericOCIProvider
+	_, wait, rerr = r.handleOciRepository(op)
+	if rerr != nil || wait != waitOciRepository {
+		t.Fatalf("generic create failed: wait=%q err=%v", wait, rerr)
+	}
+	created := fetchedVerificationSource(t, r, op)
+	if created.Spec.Suspend || created.Spec.Provider != sourcev1.GenericOCIProvider {
+		t.Fatalf("created OCIRepository unexpected spec: suspend=%t provider=%q", created.Spec.Suspend, created.Spec.Provider)
+	}
+
+	// 3. Mutating Release to provider=gcp suspends existing owned OCIRepository and returns fatal ReleaseProviderNotAllowed.
+	op.release.Spec.Package.Provider = sourcev1.GoogleOCIProvider
+	_, _, rerr = r.handleOciRepository(op)
+	if rerr == nil || !rerr.IsFatal() || rerr.GetEventReason() != providerPolicyReason || !errors.Is(rerr.GetBaseError(), errReleaseProviderNotAllowed) {
+		t.Fatalf("patch refusal: got %v, want fatal %s", rerr, providerPolicyReason)
+	}
+	suspended := fetchedVerificationSource(t, r, op)
+	if !suspended.Spec.Suspend {
+		t.Fatal("expected existing owned OCIRepository to be suspended when provider changed to gcp")
+	}
+	if suspended.Spec.Provider != sourcev1.GenericOCIProvider {
+		t.Fatalf("expected disallowed provider not to be applied on suspended OCIRepository, got %q", suspended.Spec.Provider)
+	}
+
+	// 4. Fixing Release back to generic cleanly unsuspends the existing OCIRepository.
+	op.release.Spec.Package.Provider = sourcev1.GenericOCIProvider
+	_, wait, rerr = r.handleOciRepository(op)
+	if rerr != nil || wait != waitOciRepository {
+		t.Fatalf("recovery patch to generic failed: wait=%q err=%v", wait, rerr)
+	}
+	recovered := fetchedVerificationSource(t, r, op)
+	if recovered.Spec.Suspend {
+		t.Fatal("expected OCIRepository to unsuspend cleanly once fixed back to generic")
+	}
+	if recovered.Spec.Provider != sourcev1.GenericOCIProvider {
+		t.Fatalf("recovered provider = %q, want generic", recovered.Spec.Provider)
+	}
+
+	// 5. Revoking a cloud packageRedirect on a Release that also carries insecure=true still suspends
+	// the pre-existing cloud OCIRepository (errReleaseInsecureSource must not short-circuit Suspend).
+	redirectStore := storeOf(t, kv1alpha1.ConfigSpec{
+		PackageRedirects: []*kv1alpha1.PackageRedirectSpec{{
+			OldPrefix: verifySourceRepository,
+			NewPrefix: verifyMirrorRepository,
+			OciAddOn:  kv1alpha1.OciAddOn{Provider: sourcev1.AmazonOCIProvider},
+			Interval:  kv1alpha1.NewDuration(5 * time.Minute),
+		}},
+	})
+	r.ConfigStore = redirectStore
+	op.release.Spec.Package.Insecure = true
+	op.release.Spec.Package.Provider = sourcev1.GenericOCIProvider
+	if _, wait, rerr = r.handleOciRepository(op); rerr != nil || wait != waitOciRepository {
+		t.Fatalf("redirected cloud create/patch failed: wait=%q err=%v", wait, rerr)
+	}
+	cloudSrc := fetchedVerificationSource(t, r, op)
+	if cloudSrc.Spec.Provider != sourcev1.AmazonOCIProvider || cloudSrc.Spec.Suspend || cloudSrc.Spec.Insecure {
+		t.Fatalf("unexpected redirected cloud OCIRepository spec: %+v", cloudSrc.Spec)
+	}
+	// Revoke the redirect while Release still has insecure=true:
+	r.ConfigStore = configstore.New()
+	_, _, rerr = r.handleOciRepository(op)
+	if rerr == nil || !rerr.IsFatal() || rerr.GetEventReason() != "ReleaseInsecureSource" {
+		t.Fatalf("expected fatal ReleaseInsecureSource on redirect revocation, got %v", rerr)
+	}
+	revokedSrc := fetchedVerificationSource(t, r, op)
+	if !revokedSrc.Spec.Suspend {
+		t.Fatal("expected existing cloud-provider OCIRepository to be suspended upon redirect revocation even when Release has insecure=true")
+	}
+}

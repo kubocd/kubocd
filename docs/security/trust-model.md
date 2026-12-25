@@ -14,37 +14,42 @@ This design rests on a strict separation of responsibilities:
 
 1. **KuboCD locks 100% of its own control-plane surface**: Everything `kubocd-ctrl` reads, validates, stores, or
    generates using its own `ClusterRole` is isolated by namespace and private by default.
-2. **KuboCD acts as a clean pass-through to Flux (and future Argo CD drivers)** for Helm deployment targeting and
-   execution policy, rather than duplicating a policy engine inside KuboCD.
+2. **KuboCD delegates workload authorization to Kubernetes RBAC via optional uniform execution identity pinning**:
+   In Open Mode (`--executionIdentity=""`), KuboCD acts as a 100% pass-through to Flux (and future Argo CD drivers). In
+   Multi-Tenant Mode (`--executionIdentity=<deployer-sa>`), KuboCD uniformly pins `HelmRelease.spec.serviceAccountName`
+   across every namespace while keeping workload placement and Helm options as clean pass-throughs enforced natively by
+   Kubernetes RBAC on `<namespace>/<deployer-sa>`.
 
 ```text
 +-----------------------------------------------------------------------------+
 | Platform Control Plane Zone (Platform Administrators Only)                  |
 |                                                                             |
-|  Namespace: kubocd                    Namespace: flux-system                |
-|  - kubocd-ctrl (30 ClusterRole,       - source-controller                   |
-|                 0 Secrets/ConfigMaps) - helm-controller                     |
-|  - kubocd-wh   (DELETE-only, 0 RBAC,    --no-cross-namespace-refs=true      |
-|                 no SA token default)    --default-service-account=<sa>      |
+|  Namespace: kubocd                      Namespace: flux-system              |
+|  - kubocd-ctrl (30 ClusterRole,         - source-controller                 |
+|    0 Secrets/ConfigMaps,                - helm-controller                   |
+|    --executionIdentity=kubocd-deployer)   (stock install, optional          |
+|  - kubocd-wh   (DELETE-only, 0 RBAC,      --default-service-account &       |
+|                 no SA token default)      --no-cross-namespace-refs)        |
 |  - Config      (MY_POD_NAMESPACE Role and cache only)                       |
+|  - SA: kubocd-deployer (ClusterRoleBinding for platform-wide releases)      |
 |  Cluster-Scoped (Read-Only for Tenants):                                    |
 |  - ClusterContract (platform schema definitions, no secrets)                |
 +------------------------------------+----------------------------------------+
                                      |
-        KuboCD renders & writes      |      Flux reconciles under
-        strictly in Release NS       |      tenant deployer SA
+    KuboCD renders & pins uniform    |   Flux reconciles strictly under
+    serviceAccountName in Release NS |   <namespace>/kubocd-deployer SA
                                      v
 +-----------------------------------+ +---------------------------------------+
 | Tenant Namespace: team-a          | | Tenant Namespace: team-b              |
 | - Release, Context                | | - Release, Context                    |
 | - Connection, Claim               | | - Connection, Claim                   |
-| - Owned OCIRepository             | | - Owned OCIRepository                 |
+| - Owned OCIRepository (generic)   | | - Owned OCIRepository (generic)       |
 | - Owned HelmRepository            | | - Owned HelmRepository                |
 | - Owned HelmRelease               | | - Owned HelmRelease                   |
-| - SA: tenant-deployer (Role only) | | - SA: tenant-deployer (Role only)     |
+| - SA: kubocd-deployer (Role only) | | - SA: kubocd-deployer (Role only)     |
 |                                   | |                                       |
 | Cross-ns reads ONLY via explicit  | | Denied cross-ns targets return        |
-| Connection/Context allowedNamespaces| | uniform NotFound-equivalent status  |
+| Connection/Context allowlist      | | uniform NotFound-equivalent status    |
 +-----------------------------------+ +---------------------------------------+
 ```
 
@@ -153,7 +158,7 @@ This design rests on a strict separation of responsibilities:
   and decoding the concrete `fluxv2.HelmReleaseSpec`, KuboCD enforces:
   - `spec.TargetNamespace` equals the Release's effective `targetNamespace` (or is empty when effective
     `targetNamespace` equals `Release.metadata.namespace`), preventing any `specPatch` from splitting modules across
-    namespaces or bypassing Section 3.7's `ValidatingAdmissionPolicy`
+    namespaces
   - `spec.ChartRef == nil`
   - `spec.Chart != nil`
   - `spec.Chart.Spec.SourceRef.Kind == "HelmRepository"`
@@ -165,16 +170,57 @@ This design rests on a strict separation of responsibilities:
 - **Helm manifest boundary**: `PopulateHelmRelease` locks `HelmRelease.spec.targetNamespace`, whereas Helm chart
   templates and `postRenderers` can still emit Kubernetes manifests with hardcoded `metadata.namespace` values (or
   cluster-scoped resources). Enforcement of applied manifest namespaces relies on the Flux deployer `ServiceAccount`'s
-  namespace-scoped Kubernetes RBAC (Section 3.2).
+  namespace-scoped Kubernetes RBAC (Section 3.1).
 
-### 2.7 Pass-Through Delegation to Flux and Argo CD
+### 2.7 Uniform Execution Identity Pinning and Pass-Through Delegation
 
-- `Release.spec.targetNamespace` (defaulted to `Release.metadata.namespace`) is passed through to
-  `HelmRelease.spec.targetNamespace`.
-- Helm deployment fields in `specPatch` (`releaseName`, `storageNamespace`, `serviceAccountName`, `dependsOn`,
-  `kubeConfig` including `secretRef` and `configMapRef`, `valuesFrom`, `postRenderers`, and `install.createNamespace`)
-  are passed through to Flux (or future Argo CD drivers), while generated `OCIRepository`, `HelmRepository`, and
-  `HelmRelease` reconcile intervals enforce a `30s` minimum floor.
+KuboCD supports two explicit operating modes controlled by `--executionIdentity` (Helm chart value
+`controller.security.executionIdentity`, also available offline via `kubocd render --executionIdentity`):
+
+- **Open Mode (`controller.security.executionIdentity: ""`, default)**:
+  - Designed for single-team, sandbox, and dedicated clusters with zero per-namespace `ServiceAccount` setup.
+  - `Release.spec.targetNamespace` (defaulted to `Release.metadata.namespace`) and all Helm deployment fields in
+    `specPatch` (`releaseName`, `storageNamespace`, `serviceAccountName`, `dependsOn`, `kubeConfig`, `valuesFrom`,
+    `postRenderers`, `install.createNamespace`, and `install.crds`) pass straight through to Flux (or future Argo CD
+    drivers), while generated `OCIRepository`, `HelmRepository`, and `HelmRelease` reconcile intervals enforce a `30s`
+    minimum floor.
+- **Multi-Tenant Mode (`controller.security.executionIdentity: "<deployer-sa>"`)**:
+  - **Uniform identity across all namespaces with zero exemption list**: KuboCD stamps
+    `HelmRelease.spec.serviceAccountName: <deployer-sa>` uniformly on every managed `HelmRelease` in every namespace,
+    with no exemption list in `Config`. Authorization is expressed solely through standard Kubernetes RBAC: the platform
+    namespace `<kubocd-ns>/<deployer-sa>` is bound via `ClusterRoleBinding` (for platform-wide releases), while each
+    tenant namespace `<tenant-ns>/<deployer-sa>` is bound strictly via a namespace-scoped `RoleBinding` (created by the
+    external project provisioner). If `<tenant-ns>/<deployer-sa>` is missing, Flux fails closed (`Forbidden`) without
+    falling back to `helm-controller`'s `cluster-admin` identity.
+  - **Post-decode invariants on typed `HelmReleaseSpec`**: After merging all `specPatch` layers and decoding
+    `fluxv2.HelmReleaseSpec`, KuboCD enforces:
+    - `spec.ServiceAccountName == <deployer-sa>` (stamping `<deployer-sa>` when unset or empty, and rejecting any
+      `specPatch` override to a different `ServiceAccount`)
+    - `spec.KubeConfig == nil` (blocking both remote-cluster `secretRef` targets and `configMapRef` workload-identity
+      fallbacks to `helm-controller`'s own `ServiceAccount`)
+    - Every `spec.DependsOn[]` entry has `Namespace` empty or equal to `Release.metadata.namespace` (blocking
+      cross-namespace dependency references, including Flux `readyExpr` CEL reads across namespaces)
+  - **`OCIRepository` source boundary**: When `--executionIdentity` is set and no segment-bounded
+    `Config.spec.packageRedirects` entry (Section 2.9) matches the package URL, `Release.spec.package.provider` must be
+    empty or `generic` (preventing ambient cloud workload IAM authentication such as `aws`, `azure`, or `gcp` in Flux
+    `source-controller`), and any pre-existing owned `OCIRepository` using a disallowed unredirected provider is patched
+    to `spec.suspend: true` (including upon redirect revocation) before failing closed. Same-namespace
+    `serviceAccountName` (`imagePullSecrets`), `*SecretRef`, and `HelmRelease.spec.valuesFrom` remain pass-throughs
+    within the tenant namespace confidentiality boundary (Section 3.3).
+  - **Early live-migration guard**: On every non-deleting reconciliation with `--executionIdentity` active, KuboCD
+    inspects controlled `HelmRelease`s in the `Release` namespace before advancing `OCIRepository` or `HelmRepository`.
+    If a pre-existing controlled `HelmRelease` carries `spec.kubeConfig != nil`, KuboCD patches it to
+    `spec.suspend: true` in place (stopping Flux reconciliation without redirecting remote workloads onto the local
+    cluster), continues re-pinning any sibling local-cluster `HelmRelease`s, and fails closed until an administrator
+    deletes the offending `HelmRelease` (`kubectl -n <ns> delete helmrelease <name>`) or deletes the `Release`. For
+    every other pre-existing controlled `HelmRelease` with a missing or divergent `spec.serviceAccountName` or
+    cross-namespace `spec.dependsOn` entries, KuboCD patches `spec.serviceAccountName` to `<deployer-sa>` and strips
+    cross-namespace `dependsOn` entries immediately, even when `Release.spec.suspended` is `true` or package template
+    rendering fails.
+  - **Clean pass-through for workload placement and Helm lifecycle fields**: Placement and workload options
+    (`targetNamespace`, `releaseName`, `storageNamespace`, `install.createNamespace`, `install.crds`, `upgrade.crds`,
+    `postRenderers`, and same-namespace `valuesFrom` / `*SecretRef`) remain clean pass-throughs enforced natively by
+    Kubernetes RBAC on `<namespace>/<deployer-sa>` (and Argo CD `AppProject` policies).
 - `kubocd-wh` remains a stateless `DELETE`-only validating webhook (protecting `Release` and `Context` deletion without
   blocking `CREATE`/`UPDATE` operations or finalizer cleanup). If a tenant sets `spec.protected: true` (or points a
   `Release` at an unloadable package before initial protection calculation), an administrator decommissioning the
@@ -243,7 +289,8 @@ This design rests on a strict separation of responsibilities:
   (`Waiting for a required role dependency to be ready`, `input#<N>: waiting for connection`) avoid echoing rendered or
   private identifiers.
 - **CLI diagnostics and fetch limits**: `kubocd render` accepts `--restrictPackageSources` (default `false`) to enforce
-  `Config.spec.allowedPackageSources` during preview, caps Helm output (`64 MiB` stdout, `4 MiB` stderr, cancelling Helm
+  `Config.spec.allowedPackageSources` and `--executionIdentity` (default `""`) to validate multi-tenant execution
+  identity invariants during preview, caps Helm output (`64 MiB` stdout, `4 MiB` stderr, cancelling Helm
   on overflow), and never prints raw Helm failure output, which can quote resolved values. It writes Helm stderr to a
   `0600` `helm-error.log` beside `manifests.yaml` in the `0700` module output directory and prints one sanitized line
   pointing to it. In `kubocd package`, `helm dependency update` runs as a local CLI subprocess with empty isolated
@@ -254,8 +301,13 @@ This design rests on a strict separation of responsibilities:
   single-branch clones (a full clone only when a raw commit SHA requires it) bounded at `256 MiB` per response and `5`
   minutes, and the temporary clone is deleted after the chart is extracted.
 
-### 2.9 Optional Package Source Allowlist (`--restrictPackageSources`)
+### 2.9 Segment-Bounded Package Redirects and Optional Package Source Allowlist (`--restrictPackageSources`)
 
+- In all deployment modes (Open Mode and Multi-Tenant Mode), `Config.spec.packageRedirects` matches `oldPrefix` strictly
+  on an OCI repository or tag segment boundary (`/` anywhere, `:` after the repository path, or exact `repo:tag`
+  equality once a tag `:` is already present in `oldPrefix`), preventing look-alike hosts, ports, sibling repository
+  names, or partial tag prefixes without a trailing `:` from inheriting administrative redirect settings or cloud
+  workload identity providers.
 - With `--restrictPackageSources` (chart value `controller.security.restrictPackageSources: true`, also available in
   `kubocd render --restrictPackageSources`), a Release may use a package only when the URL of the `OCIRepository` that
   KuboCD generates for it, without the `oci://` scheme, matches an entry of `Config.spec.allowedPackageSources`. An
@@ -275,15 +327,54 @@ This design rests on a strict separation of responsibilities:
 ## 3. Mandatory Shared-Cluster Prerequisites
 
 KuboCD `v0.6.0` requires **Kubernetes `>= 1.30`** (enforced by `kubocd-ctrl` `kubeVersion: ">= 1.30.0-0"`) for CRD CEL
-`optionalOldSelf` duration ratcheting. On a multi-tenant cluster, namespace isolation during Helm deployment is enforced
-by Kubernetes and Flux (or Argo CD). Every prerequisite below is mandatory before granting tenants write access to
-KuboCD `Release` resources.
+`optionalOldSelf` duration ratcheting. On a shared multi-tenant cluster, namespace isolation during Helm deployment is
+enforced by `--executionIdentity` paired with per-namespace Kubernetes RBAC on Flux (or `AppProject` policies on Argo
+CD). Complete the prerequisites below before granting tenants write access to KuboCD `Release` resources.
 
-### 3.1 Flux Multi-Tenancy Lockdown Flags
+### 3.1 Uniform Execution Identity and Per-Namespace Deployer `ServiceAccount` Bindings
 
-Configure Flux `helm-controller` (and `kustomize-controller` if used) with **both** `--no-cross-namespace-refs=true` and
-`--default-service-account=<tenant-deployer>`, and enable `--no-cross-namespace-refs=true` on `notification-controller`
-and any installed Flux image controllers (note that `source-controller` does not accept `--no-cross-namespace-refs`):
+Configure `controller.security.executionIdentity` (for example, `kubocd-deployer`) on `kubocd-ctrl`:
+
+```yaml
+controller:
+  security:
+    executionIdentity: kubocd-deployer
+```
+
+Provision the `kubocd-deployer` `ServiceAccount` according to namespace role:
+
+- **Platform namespace (`<kubocd-ns>/kubocd-deployer`)**: Create `ServiceAccount` `kubocd-deployer` in the platform
+  namespace and bind it via a `ClusterRoleBinding` so platform-owned `Release`s in `<kubocd-ns>` can manage
+  cluster-wide or cross-namespace infrastructure resources when needed.
+- **Every tenant namespace (`<tenant-ns>/kubocd-deployer`)**: Have your namespace or project provisioner create
+  `ServiceAccount` `kubocd-deployer` in each tenant namespace and bind it **strictly via a namespace-scoped
+  `RoleBinding`** (never a `ClusterRoleBinding`) granting only the workload permissions approved for that tenant. If a
+  tenant namespace omits `kubocd-deployer`, Flux `helm-controller` fails closed (`Forbidden`) instead of falling back to
+  `cluster-admin`, and any cross-namespace `targetNamespace`, `storageNamespace`, `install.createNamespace`, or
+  `install.crds` attempt by a tenant is denied natively by Kubernetes RBAC.
+
+Before enabling `--executionIdentity` on an existing Open-Mode cluster, run this pre-flight check to locate any
+pre-existing `HelmRelease` carrying `spec.kubeConfig` (which KuboCD suspends in place and fails closed under the early
+live-migration guard until a platform administrator deletes that `HelmRelease` or its owning `Release`) or a non-empty
+`spec.serviceAccountName` other than `kubocd-deployer` (which KuboCD re-pins automatically on controlled local-cluster
+`HelmRelease`s once `<namespace>/kubocd-deployer` RBAC is in place):
+
+```bash
+kubectl get helmreleases.helm.toolkit.fluxcd.io -A -o json | jq -r '.items[] | select(.spec.kubeConfig != null or ((.spec.serviceAccountName // "") != "" and .spec.serviceAccountName != "kubocd-deployer")) | "\(.metadata.namespace)/\(.metadata.name)"'
+```
+
+### 3.2 Flux Multi-Tenancy Flags as Defense-in-Depth
+
+Because `--executionIdentity` stamps `HelmRelease.spec.serviceAccountName`, blocks `kubeConfig` and cross-namespace
+`dependsOn`, locks `chart.spec.sourceRef` to the same-namespace managed `HelmRepository`, and re-pins existing
+controlled `HelmRelease`s early in reconciliation, KuboCD enforces multi-tenant isolation on a stock `flux install`
+without requiring custom Kubernetes admission policies.
+
+Configuring Flux `helm-controller` (and `kustomize-controller` if used) with `--no-cross-namespace-refs=true` and
+`--default-service-account=kubocd-deployer` (plus `--no-cross-namespace-refs=true` on `notification-controller` and any
+installed Flux image controllers, noting that `source-controller` does not accept `--no-cross-namespace-refs`) remains
+recommended **defense-in-depth** against direct non-KuboCD `HelmRelease` writes or a controller misconfiguration or
+compromise:
 
 ```yaml
 apiVersion: apps/v1
@@ -303,37 +394,25 @@ spec:
             - --log-encoding=json
             - --enable-leader-election
             - --no-cross-namespace-refs=true
-            - --default-service-account=tenant-deployer
+            - --default-service-account=kubocd-deployer
 ```
-
-Why both flags are mandatory:
-
-- Without `--default-service-account`, any `HelmRelease` that omits `spec.serviceAccountName` runs under
-  `helm-controller`'s own cluster-privileged `ServiceAccount`. Combining `--default-service-account=<tenant-deployer>`
-  with a namespace-scoped `RoleBinding` (Section 3.2) is what confines Helm deployments to the tenant's namespace and
-  causes cross-namespace `targetNamespace` or `storageNamespace` attempts to fail with Kubernetes RBAC `Forbidden`.
-- Without `--no-cross-namespace-refs`, a `HelmRelease` can reference cross-namespace `sourceRef`, `chartRef`, or
-  `dependsOn` targets (in Flux, `valuesFrom` is already same-namespace).
 
 For Argo CD deployments, enforce equivalent namespace and cluster destination restrictions using Argo CD `AppProject`
 policies (`destinations`, `sourceRepos`, and resource allowlists).
 
-### 3.2 Dedicated Namespace-Scoped Deployer ServiceAccount per Tenant
+### 3.3 Tenant Namespace Confidentiality Boundary
 
-Provision the configured default deployer `ServiceAccount` (for example, `tenant-deployer`) in each tenant namespace and
-bind it **strictly via a namespace-scoped `RoleBinding`** (never a `ClusterRoleBinding`) granting only the workload
-permissions permitted for that tenant.
+When `--executionIdentity` is set, KuboCD blocks `HelmRelease.spec.kubeConfig` (`secretRef` and `configMapRef`), rejects
+alternate `HelmRelease.spec.serviceAccountName` values, and restricts unredirected `OCIRepository.spec.provider` to
+empty or `generic`.
 
-### 3.3 No Privileged Identities or Remote Kubeconfigs in Tenant Namespaces
-
-Do not place any cluster-privileged `ServiceAccount`, cluster-admin kubeconfig `Secret`, or remote-cluster
-workload-identity `ConfigMap` inside a tenant namespace.
-
-Because KuboCD passes `serviceAccountName` and `kubeConfig` (`secretRef` and `configMapRef`) through to Flux, any
-credential present inside a tenant's own namespace is reachable by Flux when reconciling `HelmRelease`s in that
-namespace. If remote-cluster kubeconfig `Secret`s or workload-identity `ConfigMap`s are intentionally placed in a tenant
-namespace, the effective deployment boundary becomes `(destination cluster, namespace)` and equivalent controls must be
-applied on the remote cluster.
+Within a tenant's own namespace, however, same-namespace `Secret`s and `ConfigMap`s remain readable to that tenant via
+pass-through `HelmRelease.spec.valuesFrom` references and `OCIRepository` pull credentials (`secretRef`,
+`certSecretRef`, `proxySecretRef`, `verify.secretRef`, and same-namespace `serviceAccountName` `imagePullSecrets`).
+Platform-confidential `Secret`s, privileged `imagePullSecrets`, or sensitive `ConfigMap`s must therefore never be placed
+inside tenant namespaces. (In Open Mode without `--executionIdentity`, `serviceAccountName` and `kubeConfig` also pass
+through, so any cluster-privileged `ServiceAccount` or remote-cluster kubeconfig `Secret` or workload-identity
+`ConfigMap` placed in a namespace is directly usable by `Release`s in that namespace.)
 
 ### 3.4 Restricted Pod Security Admission (PSA)
 
@@ -410,57 +489,14 @@ spec:
 
 See [RBAC Matrix](rbac-matrix.md) for a ready-to-apply `kubocd-tenant-editor` `ClusterRole` template.
 
-### 3.7 Optional Admission Policy: Reject Cross-Namespace `Release.spec.targetNamespace`
+### 3.7 Optional Catalog Governance: Restrict Package Sources to Approved Registries
 
-Because `Release.spec.targetNamespace` passes through to Flux (allowing single-tenant or Argo CD workflows to target
-managed namespaces when permitted by Flux/Argo CD), multi-tenant Flux operators who also want immediate API-server
-rejection of `Release.spec.targetNamespace != metadata.namespace` can apply this native Kubernetes
-`ValidatingAdmissionPolicy`:
-
-```yaml
-apiVersion: admissionregistration.k8s.io/v1
-kind: ValidatingAdmissionPolicy
-metadata:
-  name: kubocd-release-same-namespace
-spec:
-  failurePolicy: Fail
-  matchConstraints:
-    resourceRules:
-      - apiGroups: ["kubocd.kubotal.io"]
-        apiVersions: ["v1alpha1"]
-        operations: ["CREATE", "UPDATE"]
-        resources: ["releases"]
-  validations:
-    - expression: >-
-        !has(object.spec) || !has(object.spec.targetNamespace) || object.spec.targetNamespace == '' ||
-        object.spec.targetNamespace == object.metadata.namespace || (request.operation == 'UPDATE' &&
-        has(object.metadata.deletionTimestamp) && has(oldObject.spec) && object.spec == oldObject.spec)
-      message: "Release spec.targetNamespace must be empty or match metadata.namespace"
----
-apiVersion: admissionregistration.k8s.io/v1
-kind: ValidatingAdmissionPolicyBinding
-metadata:
-  name: kubocd-release-same-namespace
-spec:
-  policyName: kubocd-release-same-namespace
-  validationActions: ["Deny"]
-  matchResources:
-    namespaceSelector:
-      matchExpressions:
-        - key: kubocd.kubotal.io/allow-cross-namespace-target
-          operator: DoesNotExist
-```
-
-The deletion-time branch preserves finalizer cleanup for pre-existing cross-namespace Releases while blocking any `spec`
-mutation during termination. The `DoesNotExist` selector enforces the policy fail-closed on every namespace by default
-unless a platform administrator explicitly labels a namespace with `kubocd.kubotal.io/allow-cross-namespace-target`.
-
-### 3.8 Restrict Package Sources to Approved Registries
-
-On a shared cluster, set `controller.security.restrictPackageSources: true` and list approved OCI repositories or
-prefixes in `Config.spec.allowedPackageSources` (chart value `config.content.allowedPackageSources`). Without it, any
-team allowed to create a `Release` can point it at any OCI registry reachable from the cluster, and package templates
-and charts are trusted packager input (Section 2.8). For example:
+Multi-tenant namespace isolation is enforced by `controller.security.executionIdentity` and per-namespace Kubernetes
+RBAC (Section 3.1) even when `controller.security.restrictPackageSources` remains `false` (allowing tenant teams to
+deploy custom packages within their own namespace boundary). Operators who also want to restrict teams to an approved
+enterprise package catalog (and prevent unapproved packages from consuming shared `/works` cache capacity) can optionally
+set `controller.security.restrictPackageSources: true` and list approved OCI repositories or prefixes in
+`Config.spec.allowedPackageSources` (chart value `config.content.allowedPackageSources`):
 
 ```yaml
 config:
@@ -470,6 +506,7 @@ config:
       - registry.example.com/platform/podinfo
 controller:
   security:
+    executionIdentity: kubocd-deployer
     restrictPackageSources: true
 ```
 
@@ -496,19 +533,22 @@ controller:
    schema `default` values merged during validation) and must not contain secrets. Schema conformity validates structure
    only and does not authenticate or establish trust in the provider.
 5. **`Config.spec.specPatch` Is Not a Security Policy**: `Release.spec.moduleOverrides[].specPatch` merges after
-   `Config.spec.specPatch`. Mandatory deployment security controls must be enforced by Flux flags, Kubernetes RBAC, Pod
-   Security Admission, or `ValidatingAdmissionPolicy`, not `Config.spec.specPatch`.
+   `Config.spec.specPatch`. Mandatory deployment security controls must be enforced by `--executionIdentity`
+   (`controller.security.executionIdentity`), per-namespace Kubernetes RBAC, Pod Security Admission, and optional
+   defense-in-depth Flux flags, not `Config.spec.specPatch`.
 6. **`Release.spec.createNamespace` Compatibility Field**: `Release.spec.createNamespace` remains accepted for
-   compatibility (not as a security boundary). Under a hardened namespace-scoped Flux deployer `ServiceAccount`,
-   namespace creation is rejected by the Kubernetes API server.
+   compatibility (not as a security boundary). Under `--executionIdentity` with a namespace-scoped deployer
+   `ServiceAccount`, namespace creation is rejected by the Kubernetes API server.
 7. **Intentional Removal of Unenumerated Global `ClusterConnection` Discovery**: With `ClusterConnection` removed,
    cross-namespace connection discovery by contract name alone is no longer supported. Consumers must address shared
    `Connection`s explicitly by namespace and name, and providers must opt in via `allowedNamespaces`.
-8. **Package Catalog Allowlisting and CLI Trust Contract**: KuboCD provides `Config.spec.packageRedirects`, Flux OCI
-   signature verification (`spec.package.verify`), default refusal of direct `insecure: true` OCI sources, and the
-   optional `--restrictPackageSources` allowlist (Section 2.9). Approving individual package versions or requiring
-   signatures cluster-wide remains a platform admission-policy responsibility. The `kubocd` CLI executes with the
-   caller's local and kubeconfig permissions and treats local package manifests as trusted input.
+8. **Package Catalog Allowlisting and CLI Trust Contract**: KuboCD provides segment-bounded
+   `Config.spec.packageRedirects`, the `--executionIdentity` lock restricting unredirected `OCIRepository.spec.provider`
+   to empty or `generic`, Flux OCI signature verification (`spec.package.verify`), default refusal of direct
+   `insecure: true` OCI sources, and the optional `--restrictPackageSources` allowlist (Section 2.9). Approving
+   individual package versions or requiring signatures cluster-wide remains a platform admission-policy responsibility.
+   The `kubocd` CLI executes with the caller's local and kubeconfig permissions and treats local package manifests as
+   trusted input.
 9. **Disabling `controller.featureGates.connections` After Prior Use**: When `controller.featureGates.connections` is
     `false`, the controller holds no RBAC on `Connection` or `Claim` objects and skips their cleanup passes. Before
     turning `connections` off on a cluster where Releases previously created managed `Connection` or `Claim` objects,

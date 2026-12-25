@@ -189,7 +189,7 @@ func (cfg *configuration) IsPackageSourceAllowed(repository string) bool {
 // oldUrl and NewUrl must be without scheme (oci:// or other)
 func (cfg *configuration) GetPackageRedirect(oldUrl string) (packageRedirectSpec *v1alpha1.PackageRedirectSpec, newUrl string) {
 	for _, redirect := range cfg.packageRedirects {
-		if strings.HasPrefix(oldUrl, redirect.OldPrefix) {
+		if hasPackageRedirectPrefix(oldUrl, redirect.OldPrefix) {
 			if redirect.NewPrefix == "" {
 				// We don't want to change the URL. Just add some addOns
 				return redirect.DeepCopy(), oldUrl
@@ -199,6 +199,33 @@ func (cfg *configuration) GetPackageRedirect(oldUrl string) (packageRedirectSpec
 		}
 	}
 	return nil, oldUrl
+}
+
+// hasPackageRedirectPrefix matches oldPrefix against oldUrl on OCI repository
+// or tag segment boundaries so a registry, repository, or pinned tag prefix
+// cannot match a look-alike sibling host, port, repository, or tag suffix.
+func hasPackageRedirectPrefix(oldUrl, oldPrefix string) bool {
+	if oldPrefix == "" {
+		return true
+	}
+	if !strings.HasPrefix(oldUrl, oldPrefix) {
+		return false
+	}
+	if len(oldUrl) == len(oldPrefix) {
+		return true
+	}
+	_, afterSlash, hasSlash := strings.Cut(oldPrefix, "/")
+	if strings.HasSuffix(oldPrefix, "/") {
+		return !strings.Contains(afterSlash, ":")
+	}
+	if strings.HasSuffix(oldPrefix, ":") {
+		return hasSlash && !strings.Contains(afterSlash[:len(afterSlash)-1], ":")
+	}
+	if hasSlash && strings.Contains(afterSlash, ":") {
+		return false
+	}
+	next := oldUrl[len(oldPrefix)]
+	return next == '/' || (next == ':' && hasSlash)
 }
 
 // GetImageRedirects returns a copy of the image redirects of all Configs, in

@@ -1569,3 +1569,103 @@ func TestHelmTemplatesEscapeScalarsAndOmitMetricsCertsWhenUnsecured(t *testing.T
 		}
 	})
 }
+
+func TestControllerChartExecutionIdentityFlag(t *testing.T) {
+	saved := controllerParams
+	t.Cleanup(func() { controllerParams = saved })
+
+	defaultDocs := renderRelease(t, "kubocd-ctrl", "kubocd-ctrl", "kubocd", noChange)
+	defaultRole := rbacv1.ClusterRole{}
+	decodeStrict(t, defaultDocs, "ClusterRole", "kubocd-ctrl-controller", &defaultRole)
+
+	for _, tc := range []struct {
+		name   string
+		mutate func(values map[string]interface{})
+	}{
+		{"defaults", noChange},
+		{"explicit_empty", func(v map[string]interface{}) {
+			sec := v["controller"].(map[string]interface{})["security"].(map[string]interface{})
+			sec["executionIdentity"] = ""
+		}},
+		{"explicit_nil", func(v map[string]interface{}) {
+			sec := v["controller"].(map[string]interface{})["security"].(map[string]interface{})
+			sec["executionIdentity"] = nil
+		}},
+		{"omitted_key", func(v map[string]interface{}) {
+			sec := v["controller"].(map[string]interface{})["security"].(map[string]interface{})
+			delete(sec, "executionIdentity")
+		}},
+		{"omitted_security_map", func(v map[string]interface{}) {
+			ctrl := v["controller"].(map[string]interface{})
+			delete(ctrl, "security")
+		}},
+	} {
+		t.Run("disabled_"+tc.name, func(t *testing.T) {
+			dep := chartDeployment(t, "kubocd-ctrl", tc.mutate)
+			for _, arg := range dep.Spec.Template.Spec.Containers[0].Args {
+				if strings.HasPrefix(arg, "--executionIdentity") {
+					t.Fatalf("unexpected --executionIdentity flag rendered: %s", arg)
+				}
+			}
+		})
+	}
+
+	maxLenValid := strings.Repeat("a", 63) + "." + strings.Repeat("b", 63) + "." +
+		strings.Repeat("c", 63) + "." + strings.Repeat("d", 61)
+	if len(maxLenValid) != 253 {
+		t.Fatalf("maxLenValid length = %d, want 253", len(maxLenValid))
+	}
+
+	for _, identity := range []string{"kubocd-deployer", maxLenValid} {
+		t.Run("valid_"+identity[:min(15, len(identity))], func(t *testing.T) {
+			docs := renderRelease(t, "kubocd-ctrl", "kubocd-ctrl", "kubocd", func(v map[string]interface{}) {
+				sec := v["controller"].(map[string]interface{})["security"].(map[string]interface{})
+				sec["executionIdentity"] = identity
+			})
+			dep := deploymentOf(t, docs)
+			args := dep.Spec.Template.Spec.Containers[0].Args
+			wantArg := "--executionIdentity=" + identity
+			if !slices.Contains(args, wantArg) {
+				t.Fatalf("Deployment args missing %q: %v", wantArg, args)
+			}
+			controllerParams = saved
+			if err := controllerCmd.PersistentFlags().Parse(args); err != nil {
+				t.Fatalf("kubocd-controller failed to parse chart args %v: %v", args, err)
+			}
+			if got := controllerParams.ociRepositoryOptions.ExecutionIdentity; got != identity {
+				t.Fatalf("parsed ExecutionIdentity = %q, want %q", got, identity)
+			}
+			role := rbacv1.ClusterRole{}
+			decodeStrict(t, docs, "ClusterRole", "kubocd-ctrl-controller", &role)
+			if !reflect.DeepEqual(role.Rules, defaultRole.Rules) {
+				t.Fatalf("ClusterRole rules changed when executionIdentity was set: got %+v, want %+v",
+					role.Rules, defaultRole.Rules)
+			}
+		})
+	}
+
+	for _, tc := range []struct {
+		name string
+		val  interface{}
+	}{
+		{"uppercase_and_underscore", "Evil_SA"},
+		{"namespaced_slash", "ns/sa"},
+		{"leading_hyphen", "-bad"},
+		{"trailing_hyphen", "bad-"},
+		{"empty_label", "a..b"},
+		{"bool_true", true},
+		{"int_123", 123},
+		{"too_long_254", strings.Repeat("a", 254)},
+	} {
+		t.Run("invalid_"+tc.name, func(t *testing.T) {
+			_, err := renderReleaseResult(t, "kubocd-ctrl", "kubocd-ctrl", "kubocd", func(v map[string]interface{}) {
+				sec := v["controller"].(map[string]interface{})["security"].(map[string]interface{})
+				sec["executionIdentity"] = tc.val
+			})
+			if err == nil || !strings.Contains(err.Error(), "controller.security.executionIdentity") {
+				t.Fatalf("executionIdentity=%v: got err %v, want failure mentioning controller.security.executionIdentity",
+					tc.val, err)
+			}
+		})
+	}
+}
