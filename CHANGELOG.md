@@ -99,21 +99,33 @@
   Release packages to `Config.spec.allowedPackageSources` entries (at most `256`, each an exact ASCII
   `host[:port][/path]` OCI repository or a prefix ending in `/`, without scheme, rejecting `://`, `..`, `//`, `@`, `\`,
   `?`, `#`, whitespace, non-ASCII characters, a leading `/`, and `:` in the path at both CRD validation and runtime,
-  with a lowercase registry host comparison), denies every source when the list is empty, and suspends an already owned
-  `OCIRepository` on denial. Optional for enterprise catalog governance.
-- BREAKING: `Config.spec.packageRedirects` now enforces OCI repository and tag segment-boundary matching in all modes
-  (`/` or `:` after the repository path, and exact equality once a tag `:` is already present in `oldPrefix`). Partial
-  host, repository, or tag prefixes such as `ghcr.io` against `ghcr.io.evil.tld/...`, `ghcr.io/org` against
-  `ghcr.io/org-evil/...`, or `repo:1.` without a full tag or trailing `:` no longer match.
+  with an ASCII lowercase registry host comparison), rejects unredirected `Release.spec.package.certSecretRef` and
+  `proxySecretRef` overrides when active, denies every source when the list is empty, and suspends and sanitizes an
+  already owned `OCIRepository` on denial (including before early reconciliation returns). Optional for enterprise
+  catalog governance.
+- BREAKING: `Config.spec.packageRedirects` and the `imageRedirect` template function now share ASCII case-insensitive
+  registry host matching and strict OCI segment-boundary matching (`/`, `:`, or `@`) in all modes, and
+  `Release.spec.package.repository` and `tag` are unconditionally validated before redirect resolution. Partial host,
+  repository, or tag prefixes such as `ghcr.io` against `ghcr.io.evil.tld/...`, `ghcr.io/org` against
+  `ghcr.io/org-evil/...`, or `repo:1.` without a full tag or trailing `:`, as well as unqualified single-segment image
+  names without a registry `/`, are rejected or do not match. `imageRedirect` now supports `@sha256:` digests and IPv6
+  registries while keeping `repository:tag` recomposable, and explicit empty maps (`{}`) in rendered module values and
+  `specPatch` are preserved during null pruning.
 - Added uniform multi-tenant execution identity pinning: `--executionIdentity` (chart value
   `controller.security.executionIdentity`, default `""`, and `kubocd render --executionIdentity`) uniformly stamps
   `HelmRelease.spec.serviceAccountName` across every namespace without exemption lists, enforces post-decode rejection
   of `kubeConfig`, divergent `serviceAccountName`, and cross-namespace `dependsOn` entries on `HelmRelease`, re-pins
-  pre-existing controlled `HelmRelease`s early in reconciliation before advancing chart sources (suspending any
-  pre-existing controlled `HelmRelease` carrying `kubeConfig` in place while still re-pinning sibling local
-  `HelmRelease`s and failing closed until an administrator deletes the offending `HelmRelease` or `Release`), and
-  restricts unredirected `OCIRepository` `spec.provider` values to empty or `generic` (suspending any pre-existing owned
-  `OCIRepository` on violation, including upon redirect revocation).
+  pre-existing controlled `HelmRelease`s early in reconciliation (including before `Release` deletion) before advancing
+  chart sources (suspending any pre-existing controlled `HelmRelease` carrying `kubeConfig`, `chartRef`, or a
+  cross-namespace `chart.spec.sourceRef` in place on all reconciliations until an administrator deletes the offending
+  `HelmRelease`), and restricts unredirected
+  `OCIRepository` `spec.provider` values to empty or `generic` (suspending any pre-existing owned `OCIRepository` on
+  violation, including upon redirect revocation).
+- BREAKING: `kubocd-wh` `ValidateDelete` now requires `status.observedGeneration == metadata.generation` in addition to
+  `status.printProtected == "-"` when `spec.protected` is unset (set `spec.protected: false` to force-delete an
+  unreconciled Release). When `--workDir` (`-w`) is omitted, `kubocd package`, `kubocd render`, and `kubocd dump` now
+  use an isolated per-invocation temporary directory removed on exit instead of sharing `$HOME/.kubocd`, and CLI
+  Kubernetes client resolution honors multi-file `KUBECONFIG` lists and `$HOME`-less environments.
 - BREAKING: `kubocd render` fails closed when a package source configures `verify` unless `--skipVerify` is explicitly
   passed. Global unscoped `KCD_OCI_USER` and `KCD_OCI_SECRET` environment variables now fail closed in favor of
   host-scoped OCI credentials (`KCD_OCI_<TAG>_HOST` / `KCD_OCI_CREDENTIAL_HOSTS`).

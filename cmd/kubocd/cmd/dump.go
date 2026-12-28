@@ -58,7 +58,8 @@ var dumpParams struct {
 }
 
 func init() {
-	dumpCmd.PersistentFlags().StringVarP(&dumpParams.workDir, "workDir", "w", "", "working directory. Default to $HOME/.kubocd")
+	dumpCmd.PersistentFlags().StringVarP(&dumpParams.workDir, "workDir", "w", "",
+		"Working directory (default: temporary directory removed on exit)")
 
 }
 
@@ -66,17 +67,6 @@ var dumpCmd = &cobra.Command{
 	Use:   "dump",
 	Args:  cobra.NoArgs,
 	Short: "Dump resources",
-	PersistentPreRun: func(cmd *cobra.Command, args []string) {
-		// ------------------------------------------- Setup working folder
-		if dumpParams.workDir == "" {
-			dir, err := os.UserHomeDir()
-			if err != nil {
-				_, _ = fmt.Fprintf(os.Stderr, "Unable to determine home directory: %v\n", err)
-				os.Exit(1)
-			}
-			dumpParams.workDir = fmt.Sprintf("%s/.kubocd", dir)
-		}
-	},
 }
 
 // ---------------------------------------------------------------------------- dumpOci
@@ -113,10 +103,15 @@ var dumpOciCmd = &cobra.Command{
 			if err != nil {
 				return err
 			}
+			workDir, cleanupWorkDir, err := cmn.ResolveWorkDir(dumpParams.workDir)
+			if err != nil {
+				return err
+			}
+			defer cleanupWorkDir()
 			op := &oci.Operation{
 				AllowInsecureCredentials: ociParams.allowInsecureCredentials,
 				ArchiveLimits:            ociParams.archiveLimits,
-				WorkDir:                  dumpParams.workDir,
+				WorkDir:                  workDir,
 				ImageRepo:                imageRepo,
 				ImageTag:                 imageTag,
 				Insecure:                 ociParams.insecure,
@@ -167,12 +162,17 @@ var dumpHrCmd = &cobra.Command{
 	Run: func(command *cobra.Command, args []string) {
 		err := func() error {
 			if dumpHrParams.chart && dumpHrParams.output == "" {
-				return fmt.Errorf("--output is required when --charts is specified")
+				return fmt.Errorf("--output is required when --chart is specified")
 			}
+			workDir, cleanupWorkDir, err := cmn.ResolveWorkDir(dumpParams.workDir)
+			if err != nil {
+				return err
+			}
+			defer cleanupWorkDir()
 			op := &helmrepo.Operation{
 				AllowInsecureCredentials: dumpHrParams.allowInsecureCredentials,
 				ArchiveLimits:            dumpHrParams.archiveLimits,
-				WorkDir:                  dumpParams.workDir,
+				WorkDir:                  workDir,
 				RepoUrl:                  args[0],
 				Output:                   dumpHrParams.output,
 				Chart:                    dumpHrParams.chart,

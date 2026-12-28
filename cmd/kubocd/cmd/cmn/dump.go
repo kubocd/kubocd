@@ -24,6 +24,13 @@ import (
 )
 
 func Dump(output string, fileName string, ap interface{}) {
+	if err := DumpErr(output, fileName, ap); err != nil {
+		_, _ = fmt.Fprintf(os.Stderr, "ERROR: %s\n", err.Error())
+		os.Exit(1)
+	}
+}
+
+func DumpErr(output string, fileName string, ap interface{}) error {
 	var out string
 	if fileName != "" {
 		out = fmt.Sprintf("# ====================================  %s:\n---\n%s\n", fileName, misc.Any2Yaml(ap))
@@ -32,15 +39,14 @@ func Dump(output string, fileName string, ap interface{}) {
 	}
 	if output != "" {
 		target := path.Join(output, fileName)
-		err := os.WriteFile(target, []byte(out), 0o600)
-		if err != nil {
-			_, _ = fmt.Fprintf(os.Stderr, "ERROR: %s\n", err.Error())
-			os.Exit(1)
+		if err := os.WriteFile(target, []byte(out), 0o600); err != nil {
+			return err
 		}
 		fmt.Printf("Create %s\n", target)
 	} else {
 		fmt.Print(out)
 	}
+	return nil
 }
 
 func DumpAppend(target misc.RootedDir, fileName string, ap interface{}) error {
@@ -49,6 +55,13 @@ func DumpAppend(target misc.RootedDir, fileName string, ap interface{}) error {
 }
 
 func DumpTxt(output string, fileName string, txt string) {
+	if err := DumpTxtErr(output, fileName, txt); err != nil {
+		_, _ = fmt.Fprintf(os.Stderr, "ERROR: %s\n", err.Error())
+		os.Exit(1)
+	}
+}
+
+func DumpTxtErr(output string, fileName string, txt string) error {
 	var out string
 	if fileName != "" {
 		out = fmt.Sprintf("# ====================================  %s:\n%s\n", fileName, txt)
@@ -57,13 +70,12 @@ func DumpTxt(output string, fileName string, txt string) {
 	}
 	if output != "" {
 		target := path.Join(output, fileName)
-		err := os.WriteFile(target, []byte(out), 0o600)
-		if err != nil {
-			_, _ = fmt.Fprintf(os.Stderr, "ERROR: %s\n", err.Error())
-			os.Exit(1)
+		if err := os.WriteFile(target, []byte(out), 0o600); err != nil {
+			return err
 		}
 		fmt.Printf("Create %s\n", target)
 	} else {
 		fmt.Print(out)
 	}
+	return nil
 }

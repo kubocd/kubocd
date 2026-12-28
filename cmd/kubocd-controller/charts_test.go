@@ -372,13 +372,18 @@ func TestTheChartLetsOnlyTheControllerAndFluxReachSourceController(t *testing.T)
 				}
 				mustEqualSpec(t, policies[c.fluxNamespace+"/kubocd-allow-sources-fetch"], networkingv1.NetworkPolicySpec{
 					PodSelector: metav1.LabelSelector{MatchLabels: map[string]string{"app": "source-controller"}},
-					Ingress: []networkingv1.NetworkPolicyIngressRule{{
-						From: []networkingv1.NetworkPolicyPeer{
-							{PodSelector: &metav1.LabelSelector{}},
-							{NamespaceSelector: namespaceNamed(namespace), PodSelector: &metav1.LabelSelector{MatchLabels: controller}},
+					Ingress: []networkingv1.NetworkPolicyIngressRule{
+						{
+							From: []networkingv1.NetworkPolicyPeer{
+								{PodSelector: &metav1.LabelSelector{}},
+								{NamespaceSelector: namespaceNamed(namespace), PodSelector: &metav1.LabelSelector{MatchLabels: controller}},
+							},
+							Ports: tcpPorts(9090),
 						},
-						Ports: tcpPorts(9090),
-					}},
+						{
+							Ports: tcpPorts(8080),
+						},
+					},
 					PolicyTypes: []networkingv1.PolicyType{networkingv1.PolicyTypeIngress},
 				})
 			})

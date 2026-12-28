@@ -9,8 +9,8 @@ spec:
   {{- with .description }}
   description: {{ . | quote }}
   {{- end }}
-  {{- with .protected }}
-  protected: {{ not (not .) }}
+  {{- if hasKey . "protected" }}
+  protected: {{ not (not .protected) }}
   {{- end }}
   {{- with .allowedNamespaces }}
   allowedNamespaces:

@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"kubocd/cmd/kubocd/cmd/oci"
 	"kubocd/cmd/kubocd/cmd/tgz"
 	"kubocd/internal/archiveio"
 	"kubocd/internal/misc"
@@ -59,11 +60,10 @@ var errInsecureHelmRepoCredentials = errors.New(
 
 func redactURL(raw string) string {
 	u, err := url.Parse(raw)
-	if err != nil {
+	if err != nil || u.Scheme == "" || u.Host == "" || (u.User == nil && strings.Contains(raw, "@")) {
 		return "<redacted-url>"
 	}
-	u.User = nil
-	u.RawQuery = ""
+	u.User, u.RawQuery, u.ForceQuery, u.Fragment, u.RawFragment = nil, "", false, "", ""
 	return u.String()
 }
 
@@ -147,17 +147,23 @@ func (g *boundedHTTPGetter) Get(href string, _ ...getter.Option) (*bytes.Buffer,
 			if len(via) >= 10 {
 				return errors.New("stopped after 10 redirects")
 			}
-			if !sentAuth {
-				return nil
-			}
 			prev := via[len(via)-1].URL
-			if strings.EqualFold(prev.Scheme, schemeHTTPS) &&
+			if next.URL.User != nil && !strings.EqualFold(next.URL.Scheme, schemeHTTPS) &&
+				(!g.allowInsecure || !strings.EqualFold(next.URL.Scheme, schemeHTTP)) {
+				return errInsecureHelmRepoCredentials
+			}
+			if urlOrigin(next.URL) != urlOrigin(via[0].URL) || urlOrigin(next.URL) != urlOrigin(prev) {
+				next.Header.Del("Authorization")
+				next.Header.Del("Proxy-Authorization")
+				next.Header.Del("Cookie")
+				if next.URL.User != nil {
+					return errors.New("helmRepository redirect to a different origin with URL userinfo is not allowed")
+				}
+			}
+			if sentAuth && strings.EqualFold(prev.Scheme, schemeHTTPS) &&
 				!strings.EqualFold(next.URL.Scheme, schemeHTTPS) && !g.allowInsecure {
 				next.Header.Del("Authorization")
 				return errors.New("refusing HTTPS to HTTP redirect on authenticated helmRepository request")
-			}
-			if urlOrigin(next.URL) != urlOrigin(via[0].URL) {
-				next.Header.Del("Authorization")
 			}
 			return nil
 		},
@@ -194,6 +200,9 @@ type boundedRoundTripper struct {
 }
 
 func (rt *boundedRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	if !strings.EqualFold(req.URL.Scheme, schemeHTTPS) {
+		return nil, errors.New("OCI chart pull from Helm index requires HTTPS")
+	}
 	base := rt.base
 	if base == nil {
 		base = http.DefaultTransport
@@ -256,13 +265,41 @@ func (g *boundedOCIGetter) Get(href string, options ...getter.Option) (*bytes.Bu
 	return buf, nil
 }
 
+func newOCIRedirectPolicy() func(*http.Request, []*http.Request) error {
+	return func(req *http.Request, via []*http.Request) error {
+		if len(via) >= 10 {
+			return errors.New("OCI redirect limit exceeded")
+		}
+		if !strings.EqualFold(req.URL.Scheme, schemeHTTPS) {
+			return errors.New("OCI HTTPS-to-HTTP redirect is not allowed")
+		}
+		prev := via[len(via)-1].URL
+		if !oci.SameOrigin(req.URL, via[0].URL) || !oci.SameOrigin(req.URL, prev) {
+			req.Header.Del("Authorization")
+			req.Header.Del("Proxy-Authorization")
+			req.Header.Del("Cookie")
+			if req.URL.User != nil {
+				return errors.New("OCI redirect with URL userinfo is not allowed")
+			}
+		}
+		return nil
+	}
+}
+
+func newBoundedOCIHTTPClient(maxBytes int64) *http.Client {
+	return &http.Client{
+		Timeout: helmRepoTimeout,
+		Transport: &boundedRoundTripper{
+			base:     http.DefaultTransport,
+			maxBytes: maxBytes,
+		},
+		CheckRedirect: newOCIRedirectPolicy(),
+	}
+}
+
 func newBoundedOCIGetter(maxBytes int64, options ...getter.Option) (getter.Getter, error) {
-	regClient, err := registry.NewClient(
-		registry.ClientOptHTTPClient(&http.Client{
-			Timeout:   helmRepoTimeout,
-			Transport: &boundedRoundTripper{base: http.DefaultTransport, maxBytes: maxBytes},
-		}),
-	)
+	httpClient := newBoundedOCIHTTPClient(maxBytes)
+	regClient, err := registry.NewClient(registry.ClientOptHTTPClient(httpClient))
 	if err != nil {
 		return nil, err
 	}
@@ -327,7 +364,7 @@ func DumpHelmRepo(op *Operation) error {
 		if err != nil {
 			return err
 		}
-		fmt.Printf("\n---------------Chart in repo '%s':\n%s\n", op.RepoUrl, string(file))
+		fmt.Printf("\n---------------Chart in repo '%s':\n%s\n", redactURL(op.RepoUrl), string(file))
 	} else if op.ChartVersion == "" {
 		// list version for a chart
 		indexFileContent, err := work.ReadFile("helmRepo/.helmcache/local-index.yaml")
@@ -452,15 +489,25 @@ func loadChartIndex(data []byte, source string) (*repo.IndexFile, error) {
 	}
 
 	for name, cvs := range i.Entries {
-		for idx := len(cvs) - 1; idx >= 0; idx-- {
-			if cvs[idx].APIVersion == "" {
-				cvs[idx].APIVersion = chart.APIVersionV1
+		filtered := make([]*repo.ChartVersion, 0, len(cvs))
+		for _, cv := range cvs {
+			if cv == nil {
+				slog.Info(fmt.Sprintf("skipping loading invalid entry for chart %q from %s: empty entry", name, source))
+				continue
 			}
-			if err := cvs[idx].Validate(); err != nil {
-				slog.Info(fmt.Sprintf("skipping loading invalid entry for chart %q %q from %s: %s", name, cvs[idx].Version, source, err))
-				cvs = append(cvs[:idx], cvs[idx+1:]...)
+			if cv.Metadata == nil {
+				cv.Metadata = &chart.Metadata{}
 			}
+			if cv.APIVersion == "" {
+				cv.APIVersion = chart.APIVersionV1
+			}
+			if err := cv.Validate(); err != nil {
+				slog.Info(fmt.Sprintf("skipping loading invalid entry for chart %q %q from %s: %s", name, cv.Version, source, err))
+				continue
+			}
+			filtered = append(filtered, cv)
 		}
+		i.Entries[name] = filtered
 	}
 	i.SortEntries()
 	if i.APIVersion == "" {

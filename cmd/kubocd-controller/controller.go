@@ -38,7 +38,6 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"time"
 
@@ -176,7 +175,7 @@ func init() {
 			"Enabling this will ensure there is only one active controller manager.")
 	controllerCmd.PersistentFlags().BoolVar(
 		&controllerParams.enableHTTP2, "enableHttp2", false,
-		"If set, HTTP/2 will be enabled for the metrics and webhook servers")
+		"If set, HTTP/2 will be enabled for the metrics server")
 
 	controllerCmd.PersistentFlags().StringVar(
 		&controllerParams.metricsAddr, "metricsBindAddress", "0",
@@ -185,7 +184,7 @@ func init() {
 	controllerCmd.PersistentFlags().BoolVar(
 		&controllerParams.secureMetrics, "metricsSecure", true,
 		"If set, the metrics endpoint is served securely via HTTPS. "+
-			"Use --metrics-secure=false to use HTTP instead.")
+			"Use --metricsSecure=false to use HTTP instead.")
 	controllerCmd.PersistentFlags().StringVar(
 		&controllerParams.metricsCertPath, "metricsCertPath", "",
 		"The directory that contains the metrics server certificate.")
@@ -282,6 +281,10 @@ var controllerCmd = &cobra.Command{
 		}
 		if controllerParams.maxServerPublishedBytes <= 0 || controllerParams.maxServerPublishedBytes > math.MaxInt64/2 {
 			_, _ = fmt.Fprintln(os.Stderr, "Invalid maxServerPublishedBytes: must be positive and not too large")
+			os.Exit(2)
+		}
+		if controllerParams.helmRepoReadHeaderTimeout < 0 || controllerParams.helmRepoIdleTimeout < 0 {
+			_, _ = fmt.Fprintln(os.Stderr, "Invalid helm repository server timeouts: durations must not be negative")
 			os.Exit(2)
 		}
 	},
@@ -416,6 +419,19 @@ var controllerCmd = &cobra.Command{
 			os.Exit(1)
 		}
 		roleStore := rolestore.New(theConfigStore, controllerRootLog.WithName("roleStore"))
+		seedReleases := &kubocdv1alpha1.ReleaseList{}
+		if err := kubeClient.List(context.Background(), seedReleases); err != nil {
+			setupLog.Error(err, "error while seeding roleStore from existing Releases")
+			os.Exit(1)
+		}
+		for i := range seedReleases.Items {
+			rel := &seedReleases.Items[i]
+			if rel.DeletionTimestamp.IsZero() && !rel.Spec.Suspended &&
+				rel.Status.Phase == kubocdv1alpha1.ReleasePhaseReady &&
+				rel.Status.ObservedGeneration == rel.Generation && len(rel.Status.Roles) > 0 {
+				roleStore.RegisterRelease(client.ObjectKeyFromObject(rel), rel.Status.Roles)
+			}
+		}
 
 		// ---------------------------------------------------------------- EXPERIMENTAL 'connections' feature gate
 		// All Connection/Claim/ClusterContract indexes, informers, watches, and reconcilers are
@@ -743,7 +759,7 @@ func (h *helmRepoServerRunnable) Start(ctx context.Context) error {
 	if maxConns <= 0 {
 		maxConns = maxChartServerConns
 	}
-	boundedLn := newLimitListener(ln, maxConns)
+	boundedLn := misc.NewLimitListener(ln, maxConns)
 	h.logger.Info("starting helm repository file server", "bindAddress", ln.Addr().String(), "path", hrRoot)
 	writeTimeout := h.writeTimeout
 	if writeTimeout == 0 {
@@ -786,61 +802,8 @@ func (h *helmRepoServerRunnable) Start(ctx context.Context) error {
 	}
 }
 
-// limitListener caps the number of concurrent active TCP connections accepted by a net.Listener.
-type limitListener struct {
-	net.Listener
-	sem       chan struct{}
-	closeOnce sync.Once
-	done      chan struct{}
-}
-
 func newLimitListener(l net.Listener, n int) net.Listener {
-	return &limitListener{
-		Listener: l,
-		sem:      make(chan struct{}, n),
-		done:     make(chan struct{}),
-	}
-}
-
-func (l *limitListener) acquire() bool {
-	select {
-	case <-l.done:
-		return false
-	case l.sem <- struct{}{}:
-		return true
-	}
-}
-
-func (l *limitListener) release() { <-l.sem }
-
-func (l *limitListener) Accept() (net.Conn, error) {
-	if !l.acquire() {
-		return nil, net.ErrClosed
-	}
-	c, err := l.Listener.Accept()
-	if err != nil {
-		l.release()
-		return nil, err
-	}
-	return &limitListenerConn{Conn: c, release: l.release}, nil
-}
-
-func (l *limitListener) Close() error {
-	err := l.Listener.Close()
-	l.closeOnce.Do(func() { close(l.done) })
-	return err
-}
-
-type limitListenerConn struct {
-	net.Conn
-	releaseOnce sync.Once
-	release     func()
-}
-
-func (c *limitListenerConn) Close() error {
-	err := c.Conn.Close()
-	c.releaseOnce.Do(c.release)
-	return err
+	return misc.NewLimitListener(l, n)
 }
 
 var chartDigestSegmentPattern = regexp.MustCompile(`^[0-9a-f]{12,64}$`)
@@ -853,7 +816,21 @@ func helmRepositoryHandler(serverRoot string, logger logr.Logger) http.Handler {
 	mux := http.NewServeMux()
 	handler := RequestDumpMiddleware(http.StripPrefix("/hr/", chartFilesHandler(hrRoot)), logger.WithName("repoServer"))
 	mux.Handle("/hr/", handler)
-	return mux
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			_ = http.NewResponseController(w).SetReadDeadline(time.Now())
+			w.Header().Set("Connection", "close")
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		if r.ContentLength != 0 || len(r.TransferEncoding) > 0 {
+			_ = http.NewResponseController(w).SetReadDeadline(time.Now())
+			w.Header().Set("Connection", "close")
+			http.Error(w, "request body not allowed", http.StatusBadRequest)
+			return
+		}
+		mux.ServeHTTP(w, r)
+	})
 }
 
 func chartFilesHandler(hrRoot string) http.Handler {

@@ -18,15 +18,28 @@ limitations under the License.
 package cmd
 
 import (
+	"archive/tar"
+	"bytes"
+	"compress/gzip"
 	"context"
+	"crypto/sha256"
+	"encoding/json"
 	"fmt"
 	kapi "kubocd/api/v1alpha1"
 	"kubocd/internal/controller"
 	"kubocd/internal/kubopackage"
 	"kubocd/internal/tmpl"
+	"net/http"
+	"net/http/cgi"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
+	sourcev1 "github.com/fluxcd/source-controller/api/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -154,5 +167,263 @@ func TestRenderGivesARefusedInputLookupWithoutTheRequest(t *testing.T) {
 				t.Fatalf("got error %v, want %q", err, c.want)
 			}
 		})
+	}
+}
+
+type renderSanitizeTransport struct {
+	chartIndex []byte
+	chartTgz   []byte
+	gitHandler http.Handler
+}
+
+func (rt renderSanitizeTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	switch req.URL.Hostname() {
+	case "fixture.invalid":
+		return (sourceConfigTransport{}).RoundTrip(req)
+	case "charts.example.test":
+		w := httptest.NewRecorder()
+		switch req.URL.Path {
+		case "/repo/index.yaml":
+			_, _ = w.Write(rt.chartIndex)
+		case "/repo/demo-0.1.0.tgz":
+			_, _ = w.Write(rt.chartTgz)
+		default:
+			http.NotFound(w, req)
+		}
+		resp := w.Result()
+		resp.Request = req
+		return resp, nil
+	case "git.example.test":
+		w := httptest.NewRecorder()
+		rt.gitHandler.ServeHTTP(w, req)
+		resp := w.Result()
+		resp.Request = req
+		return resp, nil
+	default:
+		return nil, fmt.Errorf("unexpected HTTP request to %s", req.URL)
+	}
+}
+
+func TestRenderSanitizeProcess(t *testing.T) {
+	encoded := os.Getenv("KUBOCD_RENDER_SANITIZE_ARGS")
+	if encoded == "" {
+		return
+	}
+	var args []string
+	if err := json.Unmarshal([]byte(encoded), &args); err != nil {
+		t.Fatal(err)
+	}
+	gitRoot := os.Getenv("KUBOCD_RENDER_SANITIZE_GIT_ROOT")
+	gitBin, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var chartBuf bytes.Buffer
+	gz := gzip.NewWriter(&chartBuf)
+	tw := tar.NewWriter(gz)
+	chartYAML := []byte("apiVersion: v2\nname: demo\nversion: 0.1.0\n")
+	if err := tw.WriteHeader(&tar.Header{Name: "demo/Chart.yaml", Mode: 0o644, Size: int64(len(chartYAML))}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tw.Write(chartYAML); err != nil {
+		t.Fatal(err)
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := gz.Close(); err != nil {
+		t.Fatal(err)
+	}
+	index := fmt.Sprintf(
+		"apiVersion: v1\nentries:\n  demo:\n  - apiVersion: v2\n    name: demo\n    version: 0.1.0\n"+
+			"    digest: %x\n    urls:\n    - demo-0.1.0.tgz\n",
+		sha256.Sum256(chartBuf.Bytes()))
+
+	http.DefaultTransport = renderSanitizeTransport{
+		chartIndex: []byte(index),
+		chartTgz:   chartBuf.Bytes(),
+		gitHandler: &cgi.Handler{
+			Path: gitBin,
+			Args: []string{"http-backend"},
+			Root: "/",
+			Env:  []string{"GIT_PROJECT_ROOT=" + gitRoot, "GIT_HTTP_EXPORT_ALL=1"},
+		},
+	}
+	rootCmd.SetArgs(args)
+	Execute()
+}
+
+func TestRenderSanitizesPackageURLCredentials(t *testing.T) {
+	base := t.TempDir()
+	srcRepo := filepath.Join(base, "src-repo")
+	if err := os.MkdirAll(filepath.Join(srcRepo, "chart"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(srcRepo, "chart", "Chart.yaml"),
+		[]byte("apiVersion: v2\nname: demo\nversion: 0.1.0\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, args := range [][]string{
+		{"init", "--initial-branch=main"},
+		{"add", "."},
+		{"-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-m", "init"},
+	} {
+		cmd := exec.Command("git", append([]string{"-C", srcRepo}, args...)...)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, err, out)
+		}
+	}
+	gitRoot := filepath.Join(base, "git-root")
+	if err := os.MkdirAll(gitRoot, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	bareRepo := filepath.Join(gitRoot, "repo.git")
+	if out, err := exec.Command("git", "clone", "--bare", srcRepo, bareRepo).CombinedOutput(); err != nil {
+		t.Fatalf("git clone --bare failed: %v\n%s", err, out)
+	}
+
+	binDir := filepath.Join(base, "bin")
+	if err := os.MkdirAll(binDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(binDir, "helm"), []byte("#!/bin/sh\nexit 0\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	kubeconfig := filepath.Join(base, "kubeconfig")
+	if err := os.WriteFile(kubeconfig, []byte(`apiVersion: v1
+kind: Config
+clusters:
+- name: fixture
+  cluster:
+    server: http://fixture.invalid
+contexts:
+- name: fixture
+  context:
+    cluster: fixture
+    user: fixture
+current-context: fixture
+users:
+- name: fixture
+  user: {}
+`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	releaseFile := filepath.Join(base, "release.yaml")
+	if err := os.WriteFile(releaseFile, []byte(`apiVersion: kubocd.kubotal.io/v1alpha1
+kind: Release
+metadata:
+  name: demo
+  namespace: default
+spec:
+  package:
+    repository: registry.invalid/demo
+    tag: 0.1.0
+`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	pkgFile := filepath.Join(base, "package.yaml")
+	if err := os.WriteFile(pkgFile, []byte(`apiVersion: v1alpha1
+name: demo
+tag: 0.1.0
+modules:
+  - name: gitmod
+    source:
+      git:
+        url: https://ghp_renderPatSecret99@git.example.test/repo.git
+        branch: main
+        path: chart
+  - name: helmmod
+    source:
+      helmRepository:
+        url: https://bob:render-helm-secret@charts.example.test/repo
+        chart: demo
+        version: 0.1.0
+`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	outDir := filepath.Join(base, "out")
+	tmpRoot := filepath.Join(base, "tmp")
+	if err := os.MkdirAll(tmpRoot, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	encoded, err := json.Marshal([]string{"render", releaseFile, pkgFile, "--output", outDir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	child := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestRenderSanitizeProcess$")
+	child.Env = []string{
+		"HOME=",
+		"TMPDIR=" + tmpRoot,
+		"PATH=" + binDir + string(os.PathListSeparator) + os.Getenv("PATH"),
+		"KUBECONFIG=" + kubeconfig,
+		"KUBERNETES_SERVICE_HOST=",
+		"KUBOCD_RENDER_SANITIZE_ARGS=" + string(encoded),
+		"KUBOCD_RENDER_SANITIZE_GIT_ROOT=" + gitRoot,
+	}
+	out, err := child.CombinedOutput()
+	if err != nil {
+		t.Fatalf("render failed: %v\n%s", err, out)
+	}
+
+	dumpedPkg, err := os.ReadFile(filepath.Join(outDir, "demo", "package.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	pkgText := string(dumpedPkg)
+	for _, secret := range []string{"ghp_renderPatSecret99", "bob", "render-helm-secret"} {
+		if strings.Contains(pkgText, secret) || strings.Contains(string(out), secret) {
+			t.Fatalf("render leaked URL credential %q in package.yaml or stdout", secret)
+		}
+	}
+	for _, clean := range []string{"https://git.example.test/repo.git", "https://charts.example.test/repo"} {
+		if !strings.Contains(pkgText, clean) {
+			t.Fatalf("render lost clean URL %q in package.yaml:\n%s", clean, pkgText)
+		}
+	}
+	entries, err := os.ReadDir(tmpRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range entries {
+		if strings.HasPrefix(entry.Name(), "kubocd-work-") {
+			t.Fatalf("temporary work directory leaked in TMPDIR: %s", entry.Name())
+		}
+	}
+}
+
+func TestOCIReferencePrioritizesDigestOverMutableTag(t *testing.T) {
+	const pinnedDigest = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	if got := ociReference(nil); got != "" {
+		t.Fatalf("ociReference(nil) = %q, want empty", got)
+	}
+	if got := ociReference(&sourcev1.OCIRepositoryRef{Tag: "1.0.0"}); got != "1.0.0" {
+		t.Fatalf("ociReference(tag) = %q, want 1.0.0", got)
+	}
+	if got := ociReference(&sourcev1.OCIRepositoryRef{Digest: pinnedDigest}); got != pinnedDigest {
+		t.Fatalf("ociReference(digest) = %q, want %s", got, pinnedDigest)
+	}
+	if got := ociReference(&sourcev1.OCIRepositoryRef{Tag: "1.0.0", Digest: pinnedDigest}); got != pinnedDigest {
+		t.Fatalf("ociReference(tag+digest) = %q, want immutable digest %s", got, pinnedDigest)
+	}
+
+	var warn bytes.Buffer
+	ociRepo := &sourcev1.OCIRepository{
+		Spec: sourcev1.OCIRepositorySpec{
+			URL:       "oci://mirror.internal/kubocd/demo",
+			Reference: &sourcev1.OCIRepositoryRef{Tag: "1.0.0", Digest: pinnedDigest},
+			Verify:    &sourcev1.OCIRepositoryVerification{Provider: "cosign"},
+		},
+	}
+	if err := checkRenderVerification(ociRepo, true, &warn); err != nil {
+		t.Fatalf("checkRenderVerification failed: %v", err)
+	}
+	if want := "oci://mirror.internal/kubocd/demo@" + pinnedDigest; !strings.Contains(warn.String(), want) {
+		t.Fatalf("warning %q missing %q", warn.String(), want)
 	}
 }

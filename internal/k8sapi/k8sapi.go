@@ -37,21 +37,39 @@ import (
 //}
 
 func GetRestConfig() (*rest.Config, error) {
-	config, err := rest.InClusterConfig()
+	return GetRestConfigForPath("")
+}
+
+// GetRestConfigForPath resolves a Kubernetes REST configuration from an explicit
+// kubeconfig path, the KUBECONFIG environment variable (including multi-file lists),
+// $HOME/.kube/config, or in-cluster configuration without requiring HOME when an
+// explicit path, KUBECONFIG, or in-cluster config is available.
+func GetRestConfigForPath(kubeconfigPath string) (*rest.Config, error) {
+	rules := clientcmd.NewDefaultClientConfigLoadingRules()
+	if kubeconfigPath != "" {
+		info, err := os.Stat(kubeconfigPath)
+		if err != nil {
+			return nil, fmt.Errorf("unable to access kubeconfig %q: %w", kubeconfigPath, err)
+		}
+		if info.IsDir() {
+			return nil, fmt.Errorf("kubeconfig path %q is a directory", kubeconfigPath)
+		}
+		rules.ExplicitPath = kubeconfigPath
+	} else if envKC := os.Getenv("KUBECONFIG"); envKC == "" {
+		home, homeErr := os.UserHomeDir()
+		if homeErr != nil || home == "" {
+			config, inClusterErr := rest.InClusterConfig()
+			if inClusterErr == nil {
+				return config, nil
+			}
+			return nil, fmt.Errorf("unable to build kubernetes config (in-cluster: %w, home directory: %v)",
+				inClusterErr, homeErr)
+		}
+		rules.Precedence = []string{filepath.Join(home, ".kube", "config")}
+	}
+	config, err := clientcmd.NewNonInteractiveDeferredLoadingClientConfig(rules, &clientcmd.ConfigOverrides{}).ClientConfig()
 	if err != nil {
-		// fallback to kubeconfig
-		home, err := os.UserHomeDir()
-		if err != nil {
-			return nil, fmt.Errorf("unable to locate home directory: %w", err)
-		}
-		kubeconfig := filepath.Join(home, ".kube", "config")
-		if envVar := os.Getenv("KUBECONFIG"); len(envVar) > 0 {
-			kubeconfig = envVar
-		}
-		config, err = clientcmd.BuildConfigFromFlags("", kubeconfig)
-		if err != nil {
-			return nil, fmt.Errorf("unable to build kubernetes config: %w", err)
-		}
+		return nil, fmt.Errorf("unable to build kubernetes config: %w", err)
 	}
 	return config, nil
 }

@@ -94,7 +94,8 @@ func init() {
 	packageCmd.PersistentFlags().StringVarP(&packageParams.ociRepoPrefix, "ociRepoPrefix", "r", "", "OCI repository prefix (i.e 'quay.io/your-organization/packages'). Can also be specified with OCI_REPO_PREFIX environment variable")
 	packageCmd.PersistentFlags().BoolVarP(&packageParams.plainHTTP, "plainHTTP", "p", false,
 		"Use plain HTTP instead of HTTPS when pushing image; authentication over HTTP requires --allowInsecureCredentials")
-	packageCmd.PersistentFlags().StringVarP(&packageParams.workDir, "workDir", "w", "", "Working directory. Default to $HOME/.kubocd")
+	packageCmd.PersistentFlags().StringVarP(&packageParams.workDir, "workDir", "w", "",
+		"Working directory (default: temporary directory removed on exit)")
 	packageCmd.PersistentFlags().StringVar(&packageParams.config, "config", "",
 		"File to set as image config, instead of the groomed package. Requires --configMediaType")
 	packageCmd.PersistentFlags().StringVar(&packageParams.configMediaType, "configMediaType", "",
@@ -117,15 +118,6 @@ var packageCmd = &cobra.Command{
 	$ kubocd package podinfo-p01.yaml`,
 
 	PersistentPreRun: func(cmd *cobra.Command, args []string) {
-		// ------------------------------------------- Setup working folder
-		if packageParams.workDir == "" {
-			dir, err := os.UserHomeDir()
-			if err != nil {
-				_, _ = fmt.Fprintf(os.Stderr, "Unable to determine home directory: %v\n", err)
-				os.Exit(1)
-			}
-			packageParams.workDir = fmt.Sprintf("%s/.kubocd", dir)
-		}
 		packageParams.logConfig.Mode = "text"
 		packageLogger, err := misc.NewSlogLogger(&packageParams.logConfig)
 		if err != nil {
@@ -177,7 +169,12 @@ func pack(pck string) error {
 	tag := pckGroomed.Tag
 
 	// ---------- Prepare the target layout
-	work, err := misc.OpenRootedDir(packageParams.workDir)
+	workDir, cleanupWorkDir, err := cmn.ResolveWorkDir(packageParams.workDir)
+	if err != nil {
+		return err
+	}
+	defer cleanupWorkDir()
+	work, err := misc.OpenRootedDir(workDir)
 	if err != nil {
 		return err
 	}
@@ -360,14 +357,16 @@ func warnIfPackageExceedsControllerDefaults(assembly misc.RootedDir, archives []
 }
 
 func pushImage(assemblyPath string, repository string, tag string, plainHTTP bool, image imageConfig,
-	credentialOptions ...oci.CredentialOptions) error {
+	credentialOptions ...oci.CredentialOptions) (err error) {
 	fmt.Printf("--- push OCI image: %s:%s\n", repository, tag)
 	// 0. Create a file store
 	ociFs, err := file.New(assemblyPath)
 	if err != nil {
 		return fmt.Errorf("failed to create OCI file system: %w", err)
 	}
-	defer ociFs.Close()
+	defer func() {
+		err = errors.Join(err, ociFs.Close())
+	}()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
 

@@ -141,11 +141,15 @@ func FetchOciImage(printPrefix string, op *Operation) (string, error) {
 		fmt.Printf("Will connect anonymously as required\n")
 	}
 
-	fmt.Printf("%sPulling image '%s:%s'\n", printPrefix, op.ImageRepo, op.ImageTag)
+	refSep := ":"
+	if strings.Contains(op.ImageTag, ":") && !strings.Contains(op.ImageTag, "@") {
+		refSep = "@"
+	}
+	fmt.Printf("%sPulling image '%s%s%s'\n", printPrefix, op.ImageRepo, refSep, op.ImageTag)
 	// Pull the image
 	_, err = oras.Copy(ctx, repo, op.ImageTag, dst, op.ImageTag, oras.DefaultCopyOptions)
 	if err != nil {
-		return loc, fmt.Errorf("fail to pull image '%s:%s': %v", op.ImageRepo, op.ImageTag, err)
+		return loc, fmt.Errorf("fail to pull image '%s%s%s': %v", op.ImageRepo, refSep, op.ImageTag, err)
 	}
 	//fmt.Printf("OCI image downloaded to %s\n", loc)
 	//fmt.Printf("---------------------- descriptor:\n%v\n", misc.Map2YamlStr(descriptor))

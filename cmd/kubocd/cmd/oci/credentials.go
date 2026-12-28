@@ -182,6 +182,11 @@ func redirectOCIOrigin(u *url.URL) (ociOrigin, bool) {
 	return ociOrigin{scheme: scheme, host: host, port: port}, true
 }
 
+// SameOrigin reports whether a and b share the same HTTP(S) scheme, host, and effective port.
+func SameOrigin(a, b *url.URL) bool {
+	return sameOCIOrigin(a, b)
+}
+
 func sameOCIOrigin(a, b *url.URL) bool {
 	originA, validA := redirectOCIOrigin(a)
 	originB, validB := redirectOCIOrigin(b)

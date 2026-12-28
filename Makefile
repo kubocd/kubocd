@@ -287,7 +287,17 @@ chart-ctrl: chart-ctrl-yaml ## Build and push controller helm chart (records dig
 	@set -euo pipefail; \
 	mkdir -p tmp; \
 	rm -f tmp/chart-ctrl.digest; \
-	(cd ./helm && helm package -d ./../tmp kubocd-ctrl && helm push ./../tmp/kubocd-ctrl-${HELM_VERSION}.tgz oci://${HELM_DOCKER_REPO}) 2>&1 | tee tmp/chart-ctrl-push.log; \
+	out_tmp="$$(pwd)/tmp"; \
+	tmpdir="$$(mktemp -d)"; \
+	trap 'rm -rf "$$tmpdir"' EXIT; \
+	cp -R helm/kubocd-ctrl "$$tmpdir/"; \
+	if [ -f "$$tmpdir/kubocd-ctrl/values.yaml" ] && [ -f tmp/image.digest ] && grep -Eq '^sha256:[0-9a-f]{64}$$' tmp/image.digest; then \
+		img_digest="$$(cat tmp/image.digest)"; \
+		awk -v d="$$img_digest" '$$1 == "digest:" && $$2 == "\"\"" { sub("\"\"", "\"" d "\"") } { print }' \
+			"$$tmpdir/kubocd-ctrl/values.yaml" > "$$tmpdir/kubocd-ctrl/values.yaml.tmp" && \
+		mv "$$tmpdir/kubocd-ctrl/values.yaml.tmp" "$$tmpdir/kubocd-ctrl/values.yaml"; \
+	fi; \
+	(cd "$$tmpdir" && helm package -d "$$out_tmp" kubocd-ctrl && helm push "$$out_tmp/kubocd-ctrl-${HELM_VERSION}.tgz" oci://${HELM_DOCKER_REPO}) 2>&1 | tee tmp/chart-ctrl-push.log; \
 	awk '/^Digest:[[:space:]]*sha256:/ {print $$2}' tmp/chart-ctrl-push.log > tmp/chart-ctrl.digest; \
 	grep -Eq '^sha256:[0-9a-f]{64}$$' tmp/chart-ctrl.digest
 
@@ -315,7 +325,17 @@ chart-wh: chart-wh-yaml ## Build and push webhook helm chart (records digest in 
 	@set -euo pipefail; \
 	mkdir -p tmp; \
 	rm -f tmp/chart-wh.digest; \
-	(cd ./helm && helm package -d ./../tmp kubocd-wh && helm push ./../tmp/kubocd-wh-${HELM_VERSION}.tgz oci://${HELM_DOCKER_REPO}) 2>&1 | tee tmp/chart-wh-push.log; \
+	out_tmp="$$(pwd)/tmp"; \
+	tmpdir="$$(mktemp -d)"; \
+	trap 'rm -rf "$$tmpdir"' EXIT; \
+	cp -R helm/kubocd-wh "$$tmpdir/"; \
+	if [ -f "$$tmpdir/kubocd-wh/values.yaml" ] && [ -f tmp/image.digest ] && grep -Eq '^sha256:[0-9a-f]{64}$$' tmp/image.digest; then \
+		img_digest="$$(cat tmp/image.digest)"; \
+		awk -v d="$$img_digest" '$$1 == "digest:" && $$2 == "\"\"" { sub("\"\"", "\"" d "\"") } { print }' \
+			"$$tmpdir/kubocd-wh/values.yaml" > "$$tmpdir/kubocd-wh/values.yaml.tmp" && \
+		mv "$$tmpdir/kubocd-wh/values.yaml.tmp" "$$tmpdir/kubocd-wh/values.yaml"; \
+	fi; \
+	(cd "$$tmpdir" && helm package -d "$$out_tmp" kubocd-wh && helm push "$$out_tmp/kubocd-wh-${HELM_VERSION}.tgz" oci://${HELM_DOCKER_REPO}) 2>&1 | tee tmp/chart-wh-push.log; \
 	awk '/^Digest:[[:space:]]*sha256:/ {print $$2}' tmp/chart-wh-push.log > tmp/chart-wh.digest; \
 	grep -Eq '^sha256:[0-9a-f]{64}$$' tmp/chart-wh.digest
 
@@ -440,7 +460,6 @@ verify-supplychain: build-kubocd ## End-to-end offline supply-chain test (SPDX S
 	ctrl_chart_digest="$$(cat "$$tmpdir/kubocd-ctrl.digest")"; \
 	wh_chart_digest="$$(cat "$$tmpdir/kubocd-wh.digest")"; \
 	mkdir -p "$$tmpdir/keys1" "$$tmpdir/keys2" "$$tmpdir/bin"; \
-	chmod 0777 "$$tmpdir" "$$tmpdir/keys1" "$$tmpdir/keys2"; \
 	$(CONTAINER_TOOL) run --rm --network=none --user "$$(id -u):$$(id -g)" -e COSIGN_PASSWORD="" -v "$$tmpdir/keys1:/keys" -w /keys $(COSIGN_IMAGE) generate-key-pair; \
 	$(CONTAINER_TOOL) run --rm --network=none --user "$$(id -u):$$(id -g)" -e COSIGN_PASSWORD="" -v "$$tmpdir/keys2:/keys" -w /keys $(COSIGN_IMAGE) generate-key-pair; \
 	printf '#!/usr/bin/env bash\nexec %s run --rm --network=container:%s --user "$$(id -u):$$(id -g)" -e HOME=/tmp -e COSIGN_PASSWORD -e COSIGN_PRIVATE_KEY -v "%s:%s" -w "%s" %s "$$@"\n' \

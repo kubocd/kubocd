@@ -23,6 +23,9 @@ spec:
       ports:
         - port: 9090
           protocol: TCP
+    - ports:
+        - port: 8080
+          protocol: TCP
   podSelector:
     matchLabels:
       app: source-controller

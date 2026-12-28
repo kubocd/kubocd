@@ -25,6 +25,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -413,5 +414,30 @@ func TestChartServerCompletesSlowDownload(t *testing.T) {
 		t.Fatalf("download lasted only %s", elapsed)
 	} else {
 		t.Logf("downloaded %d bytes in %s with both timeouts set to 200ms", len(body), elapsed)
+	}
+}
+
+func TestChartServerRejectsUnreadRequestBodyWithoutHangingConnectionSlot(t *testing.T) {
+	address, _ := chartServerProcess(t, "500ms", "500ms")
+	conn := chartTestConn(t, address)
+	defer func() { _ = conn.Close() }()
+	if err := conn.SetDeadline(time.Now().Add(3 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	// Send GET with Content-Length: 10 but zero body bytes; server must reject and close immediately.
+	chartWrite(t, conn, "GET "+chartTestPrefix+"/index.yaml HTTP/1.1\r\nHost: chart.test\r\nContent-Length: 10\r\n\r\n")
+	reader := bufio.NewReader(conn)
+	resp, err := http.ReadResponse(reader, nil)
+	if err != nil {
+		t.Fatalf("ReadResponse failed: %v", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("status = %d, want 400 Bad Request", resp.StatusCode)
+	}
+	_, _ = io.ReadAll(resp.Body)
+	var one [1]byte
+	if _, err := conn.Read(one[:]); !errors.Is(err, io.EOF) {
+		t.Fatalf("expected server to close TCP socket without waiting for unread body, got err=%v", err)
 	}
 }

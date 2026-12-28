@@ -37,7 +37,7 @@ builds:
 
 release:
   draft: true
-  prerelease: "false"
+  prerelease: auto
   # Final release assets are staged into a draft without replacing existing
   # artifacts (F19) and promoted to published only after signing and provenance.
   mode: replace

@@ -128,7 +128,7 @@ func init() {
 	webhookCmd.PersistentFlags().BoolVar(
 		&webhookParams.secureMetrics, "metricsSecure", true,
 		"If set, the metrics endpoint is served securely via HTTPS. "+
-			"Use --metrics-secure=false to use HTTP instead.")
+			"Use --metricsSecure=false to use HTTP instead.")
 	webhookCmd.PersistentFlags().StringVar(
 		&webhookParams.metricsCertPath, "metricsCertPath", "",
 		"The directory that contains the metrics server certificate.")
@@ -242,6 +242,7 @@ func runWebhookServer(ctx context.Context, cfg webhookServerConfig, logger logr.
 			return fmt.Errorf("bind webhook listener on %s: %w", cfg.webhookAddr, err)
 		}
 	}
+	rawWebhookLn = misc.NewLimitListener(rawWebhookLn, 256)
 
 	var ready atomic.Bool
 	probeServer, probeLn, err := buildWebhookProbeServer(cfg, &ready)
@@ -299,9 +300,13 @@ func runWebhookServer(ctx context.Context, cfg webhookServerConfig, logger logr.
 		ready.Store(false)
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		_ = webhookHTTPServer.Shutdown(shutdownCtx)
+		if err := webhookHTTPServer.Shutdown(shutdownCtx); err != nil {
+			_ = webhookHTTPServer.Close()
+		}
 		if probeServer != nil {
-			_ = probeServer.Shutdown(shutdownCtx)
+			if err := probeServer.Shutdown(shutdownCtx); err != nil {
+				_ = probeServer.Close()
+			}
 		}
 		return nil
 	})
@@ -374,7 +379,7 @@ func buildWebhookProbeServer(cfg webhookServerConfig, ready *atomic.Bool) (*http
 			return nil, nil, fmt.Errorf("bind probe listener on %s: %w", cfg.probeAddr, err)
 		}
 	}
-	return probeServer, probeLn, nil
+	return probeServer, misc.NewLimitListener(probeLn, 64), nil
 }
 
 // buildWebhookMetricsServer loads kubeconfig ONLY when secured metrics are explicitly enabled.

@@ -91,8 +91,20 @@ func StripURLCredentials(rawURL string) string {
 	return rawURL
 }
 
-// SanitizePackageURLCredentials removes embedded URL userinfo from all Git and HelmRepository
-// module sources before persisting package manifests into OCI artifacts.
+func stripURLCredentialsAndQuery(rawURL string) string {
+	stripped := StripURLCredentials(rawURL)
+	if u, err := url.Parse(stripped); err == nil && u.Scheme != "" {
+		u.RawQuery, u.ForceQuery, u.Fragment, u.RawFragment = "", false, "", ""
+		return u.String()
+	}
+	if idx := strings.IndexAny(stripped, "?#"); idx >= 0 {
+		return stripped[:idx]
+	}
+	return stripped
+}
+
+// SanitizePackageURLCredentials removes embedded URL userinfo, query parameters, and fragments
+// from all Git and HelmRepository module sources before persisting package manifests into OCI artifacts.
 func SanitizePackageURLCredentials(pck *kubopackage.Package) {
 	if pck == nil {
 		return
@@ -102,10 +114,10 @@ func SanitizePackageURLCredentials(pck *kubopackage.Package) {
 			continue
 		}
 		if module.Source.Git != nil {
-			module.Source.Git.Url = StripURLCredentials(module.Source.Git.Url)
+			module.Source.Git.Url = stripURLCredentialsAndQuery(module.Source.Git.Url)
 		}
 		if module.Source.HelmRepository != nil {
-			module.Source.HelmRepository.Url = StripURLCredentials(module.Source.HelmRepository.Url)
+			module.Source.HelmRepository.Url = stripURLCredentialsAndQuery(module.Source.HelmRepository.Url)
 		}
 	}
 }
@@ -229,6 +241,35 @@ func gitURLOrigin(u *url.URL) (gitOrigin, error) {
 	return gitOrigin{scheme: scheme, host: host, port: port}, nil
 }
 
+var trivialGitUsernames = map[string]bool{
+	"anonymous":      true,
+	"git":            true,
+	"nobody":         true,
+	"oauth2":         true,
+	"user":           true,
+	"x-access-token": true,
+	"x-oauth-basic":  true,
+}
+
+func extractURLUserSecrets(u *url.URL) []string {
+	if u == nil || u.User == nil {
+		return nil
+	}
+	username := u.User.Username()
+	password, _ := u.User.Password()
+	secrets := []string{
+		password,
+		base64.StdEncoding.EncodeToString([]byte(username + ":" + password)),
+	}
+	// Passwordless HTTP(S) URLs (including https://<token>:@host/repo.git) and classic
+	// placeholder passwords (https://<token>:x-oauth-basic@host/repo.git) carry the PAT in username.
+	if (password == "" || trivialGitUsernames[strings.ToLower(password)]) && !strings.EqualFold(u.Scheme, "ssh") &&
+		len(username) >= 4 && !trivialGitUsernames[strings.ToLower(username)] {
+		secrets = append(secrets, username)
+	}
+	return secrets
+}
+
 func newGitCredentialPolicy(rawURL string) (*gitCredentialPolicy, error) {
 	hosts, err := gitTokenHosts(os.Getenv("KCD_GIT_TOKEN_HOSTS"))
 	if err != nil {
@@ -238,12 +279,7 @@ func newGitCredentialPolicy(rawURL string) (*gitCredentialPolicy, error) {
 	policy := &gitCredentialPolicy{secrets: []string{token}}
 	u, err := url.Parse(rawURL)
 	if err == nil && u.User != nil {
-		password, _ := u.User.Password()
-		policy.secrets = append(
-			policy.secrets,
-			password,
-			base64.StdEncoding.EncodeToString([]byte(u.User.Username()+":"+password)),
-		)
+		policy.secrets = append(policy.secrets, extractURLUserSecrets(u)...)
 	}
 	lowerURL := strings.ToLower(rawURL)
 	if !strings.HasPrefix(lowerURL, gitHTTPS+"://") && !strings.HasPrefix(lowerURL, gitHTTP+"://") {
@@ -415,12 +451,7 @@ func (p *gitCredentialPolicy) redact(text string) string {
 			return raw
 		}
 		if u.User != nil {
-			password, _ := u.User.Password()
-			secrets = append(
-				secrets,
-				password,
-				base64.StdEncoding.EncodeToString([]byte(u.User.Username()+":"+password)),
-			)
+			secrets = append(secrets, extractURLUserSecrets(u)...)
 			u.User = nil
 		}
 		return u.String()

@@ -207,20 +207,24 @@ KuboCD supports two explicit operating modes controlled by `--executionIdentity`
     to `spec.suspend: true` (including upon redirect revocation) before failing closed. Same-namespace
     `serviceAccountName` (`imagePullSecrets`), `*SecretRef`, and `HelmRelease.spec.valuesFrom` remain pass-throughs
     within the tenant namespace confidentiality boundary (Section 3.3).
-  - **Early live-migration guard**: On every non-deleting reconciliation with `--executionIdentity` active, KuboCD
-    inspects controlled `HelmRelease`s in the `Release` namespace before advancing `OCIRepository` or `HelmRepository`.
-    If a pre-existing controlled `HelmRelease` carries `spec.kubeConfig != nil`, KuboCD patches it to
+  - **Early live-migration guard**: On every reconciliation (including deletion) with `--executionIdentity` active,
+    KuboCD inspects controlled `HelmRelease`s in the `Release` namespace before advancing `OCIRepository` or
+    `HelmRepository` or deleting children. If a pre-existing controlled `HelmRelease` carries `spec.kubeConfig != nil`,
+    `spec.chartRef != nil`, or a cross-namespace `spec.chart.spec.sourceRef`, KuboCD patches it to
     `spec.suspend: true` in place (stopping Flux reconciliation without redirecting remote workloads onto the local
-    cluster), continues re-pinning any sibling local-cluster `HelmRelease`s, and fails closed until an administrator
-    deletes the offending `HelmRelease` (`kubectl -n <ns> delete helmrelease <name>`) or deletes the `Release`. For
+    cluster or silently skipping `helm uninstall` on a suspended `HelmRelease`), continues re-pinning any sibling
+    compliant local-cluster `HelmRelease`s, and fails closed (including holding `Release` deletion) until an
+    administrator inspects, uninstalls its target Helm release manually if needed (as Flux skips `helm uninstall` on
+    suspended `HelmRelease`s), and deletes the offending `HelmRelease` (`kubectl -n <ns> delete helmrelease <name>`). For
     every other pre-existing controlled `HelmRelease` with a missing or divergent `spec.serviceAccountName` or
     cross-namespace `spec.dependsOn` entries, KuboCD patches `spec.serviceAccountName` to `<deployer-sa>` and strips
     cross-namespace `dependsOn` entries immediately, even when `Release.spec.suspended` is `true` or package template
     rendering fails.
   - **Clean pass-through for workload placement and Helm lifecycle fields**: Placement and workload options
     (`targetNamespace`, `releaseName`, `storageNamespace`, `install.createNamespace`, `install.crds`, `upgrade.crds`,
-    `postRenderers`, and same-namespace `valuesFrom` / `*SecretRef`) remain clean pass-throughs enforced natively by
-    Kubernetes RBAC on `<namespace>/<deployer-sa>` (and Argo CD `AppProject` policies).
+    and `postRenderers`) remain clean pass-throughs enforced natively by Kubernetes RBAC on `<namespace>/<deployer-sa>`
+    (and Argo CD `AppProject` policies), while `valuesFrom` and `*SecretRef` remain bounded to the `Release` namespace
+    by their local reference schema (Section 3.3).
 - `kubocd-wh` remains a stateless `DELETE`-only validating webhook (protecting `Release` and `Context` deletion without
   blocking `CREATE`/`UPDATE` operations or finalizer cleanup). If a tenant sets `spec.protected: true` (or points a
   `Release` at an unloadable package before initial protection calculation), an administrator decommissioning the
@@ -298,8 +302,9 @@ KuboCD supports two explicit operating modes controlled by `--executionIdentity`
   credentials), a `2`-minute timeout, `4 KiB` of redacted error diagnostics, and a post-download `256 MiB` `charts/`
   size check (repository index and chart downloads are not stream-capped in real time during subprocess execution until
   native Go dependency resolution replaces the Helm CLI subprocess in a future milestone). Git chart sources use shallow
-  single-branch clones (a full clone only when a raw commit SHA requires it) bounded at `256 MiB` per response and `5`
-  minutes, and the temporary clone is deleted after the chart is extracted.
+  single-branch clones (a full clone only when a raw commit SHA requires it) bounded at `256 MiB` per HTTP(S) response
+  and `5` minutes (non-HTTP Git transports are bounded by the `5`-minute timeout), and the temporary clone is deleted
+  after the chart is extracted.
 
 ### 2.9 Segment-Bounded Package Redirects and Optional Package Source Allowlist (`--restrictPackageSources`)
 
@@ -318,6 +323,14 @@ KuboCD supports two explicit operating modes controlled by `--executionIdentity`
 - The allowlist fails closed. With the flag on and an empty list, every package source is denied. A denied Release never
   gets a new or updated `OCIRepository`, and an `OCIRepository` it already owns is suspended so Flux `source-controller`
   stops pulling it.
+- When `--restrictPackageSources=true` is enabled, unredirected `Release.spec.package.certSecretRef` and
+  `proxySecretRef` are rejected so tenants cannot route an allowlisted OCI hostname through a tenant-controlled TLS CA
+  or MITM proxy. Any custom TLS CA or proxy required for a restricted source must be configured by platform
+  administrators on a matching `Config.spec.packageRedirects` entry. Because Flux resolves `OCIRepository`
+  `certSecretRef`, `proxySecretRef`, and `verify.secretRef` as `LocalObjectReference`s inside the `Release` namespace,
+  clusters where tenants have `Secret` write permissions in their namespace must either protect those named
+  platform-provisioned Secrets from tenant modification or use keyless Cosign `verify.matchOIDCIdentity` without
+  tenant-namespace transport Secrets.
 - A package carries the Helm charts that `kubocd-ctrl` publishes and Flux `helm-controller` installs. Restricting
   package sources therefore keeps oversized or hostile packages and charts from unapproved registries away from both
   controllers.
@@ -354,13 +367,14 @@ Provision the `kubocd-deployer` `ServiceAccount` according to namespace role:
   `install.crds` attempt by a tenant is denied natively by Kubernetes RBAC.
 
 Before enabling `--executionIdentity` on an existing Open-Mode cluster, run this pre-flight check to locate any
-pre-existing `HelmRelease` carrying `spec.kubeConfig` (which KuboCD suspends in place and fails closed under the early
-live-migration guard until a platform administrator deletes that `HelmRelease` or its owning `Release`) or a non-empty
+pre-existing `HelmRelease` carrying `spec.kubeConfig`, `spec.chartRef`, or a cross-namespace
+`spec.chart.spec.sourceRef` (all three of which KuboCD suspends in place and fails closed on both normal and deleting
+reconciliations until a platform administrator deletes the offending `HelmRelease`), or a non-empty
 `spec.serviceAccountName` other than `kubocd-deployer` (which KuboCD re-pins automatically on controlled local-cluster
 `HelmRelease`s once `<namespace>/kubocd-deployer` RBAC is in place):
 
 ```bash
-kubectl get helmreleases.helm.toolkit.fluxcd.io -A -o json | jq -r '.items[] | select(.spec.kubeConfig != null or ((.spec.serviceAccountName // "") != "" and .spec.serviceAccountName != "kubocd-deployer")) | "\(.metadata.namespace)/\(.metadata.name)"'
+kubectl get helmreleases.helm.toolkit.fluxcd.io -A -o json | jq -r '.items[] | select(.spec.kubeConfig != null or .spec.chartRef != null or ((.spec.chart.spec.sourceRef.namespace // "") != "" and .spec.chart.spec.sourceRef.namespace != .metadata.namespace) or ((.spec.serviceAccountName // "") != "" and .spec.serviceAccountName != "kubocd-deployer")) | "\(.metadata.namespace)/\(.metadata.name)"'
 ```
 
 ### 3.2 Flux Multi-Tenancy Flags as Defense-in-Depth

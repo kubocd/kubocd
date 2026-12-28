@@ -100,7 +100,8 @@ func init() {
 	renderCmd.PersistentFlags().StringVarP(&renderParams.output, "output", "o", "./.render",
 		"Output directory; an empty value prints top-level dumps to stdout and leaves charts/, modules/ "+
 			"and connection append files in the current directory")
-	renderCmd.PersistentFlags().StringVarP(&renderParams.workDir, "workDir", "w", "", "working directory. Default to $HOME/.kubocd")
+	renderCmd.PersistentFlags().StringVarP(&renderParams.workDir, "workDir", "w", "",
+		"Working directory (default: temporary directory removed on exit)")
 	renderCmd.PersistentFlags().StringVarP(&renderParams.kubocdNamespace, "kubocdNamespace", "", "kubocd", "The namespace where the kubocd controller is installed in (To fetch configs resources)")
 	renderCmd.PersistentFlags().StringVarP(&renderParams.namespace, "namespace", "n", "default", "Value to set if release.metadata.namespace is empty")
 	renderCmd.PersistentFlags().BoolVar(&renderParams.debug, "debug", false, "Enable debug logging")
@@ -128,15 +129,6 @@ var renderCmd = &cobra.Command{
 	Preview a Release using an alternate package manifest.
 	$ kubocd render releases/podinfo1.yaml packages/podinfo-p01.yaml`,
 	PersistentPreRun: func(cmd *cobra.Command, args []string) {
-		// ------------------------------------------- Setup working folder
-		if renderParams.workDir == "" {
-			dir, err := os.UserHomeDir()
-			if err != nil {
-				_, _ = fmt.Fprintf(os.Stderr, "Unable to determine home directory: %v\n", err)
-				os.Exit(1)
-			}
-			renderParams.workDir = fmt.Sprintf("%s/.kubocd", dir)
-		}
 		var err error
 		// logger is just used for some functions shared,with the release reconciler. So currently, we hard code mode.
 		level := "info"
@@ -177,7 +169,12 @@ var renderCmd = &cobra.Command{
 				return fmt.Errorf("error ensuring output file exists: %w", err)
 			}
 			defer func() { _ = target.Root.Close() }()
-			work, err := misc.OpenRootedDir(renderParams.workDir)
+			workDir, cleanupWorkDir, err := cmn.ResolveWorkDir(renderParams.workDir)
+			if err != nil {
+				return err
+			}
+			defer cleanupWorkDir()
+			work, err := misc.OpenRootedDir(workDir)
 			if err != nil {
 				return err
 			}
@@ -196,11 +193,15 @@ var renderCmd = &cobra.Command{
 			if err != nil {
 				return fmt.Errorf("could not fetch config(s): %w", err)
 			}
-			cmn.Dump(output, "configs.yaml", configStore.ObjectMap())
+			if err := cmn.DumpErr(output, "configs.yaml", configStore.ObjectMap()); err != nil {
+				return err
+			}
 
 			//------------------------------------------------------------------------- Groom release
 			controller.GroomRelease(release, renderLog, configStore)
-			cmn.Dump(output, "release.yaml", release)
+			if err := cmn.DumpErr(output, "release.yaml", release); err != nil {
+				return err
+			}
 
 			ociRepository := &sourcev1.OCIRepository{
 				TypeMeta: metav1.TypeMeta{
@@ -252,9 +253,9 @@ var renderCmd = &cobra.Command{
 				}
 				op := &oci.Operation{
 					AllowInsecureCredentials: renderParams.sourceOptions.AllowInsecureCredentials,
-					WorkDir:                  renderParams.workDir,
+					WorkDir:                  workDir,
 					ImageRepo:                strings.TrimPrefix(ociRepository.Spec.URL, "oci://"),
-					ImageTag:                 ociRepository.Spec.Reference.Tag,
+					ImageTag:                 ociReference(ociRepository.Spec.Reference),
 					Insecure:                 ociRepository.Spec.Insecure,
 					Anonymous:                false,
 				}
@@ -282,22 +283,37 @@ var renderCmd = &cobra.Command{
 				}
 
 			}
-			cmn.Dump(output, "package.yaml", pkgContainer.Package)
-			cmn.Dump(output, "default-parameters.yaml", pkgContainer.DefaultParameters)
-			cmn.Dump(output, "default-context.yaml", pkgContainer.DefaultContext)
+			cmn.SanitizePackageURLCredentials(pkgOriginal)
+			cmn.SanitizePackageURLCredentials(pkgContainer.Package)
+			for _, item := range []struct {
+				name string
+				val  interface{}
+			}{
+				{"package.yaml", pkgContainer.Package},
+				{"default-parameters.yaml", pkgContainer.DefaultParameters},
+				{"default-context.yaml", pkgContainer.DefaultContext},
+			} {
+				if err := cmn.DumpErr(output, item.name, item.val); err != nil {
+					return err
+				}
+			}
 
 			// We better to stop AFTER dump, to ease error solving
 			if errorOnContainer != nil {
 				return fmt.Errorf("error while storing package in cache: %w", errorOnContainer)
 			}
-			cmn.Dump(output, "status.yaml", pkgContainer.Status)
+			if err := cmn.DumpErr(output, "status.yaml", pkgContainer.Status); err != nil {
+				return err
+			}
 
 			// ------------------------------------------------------------------------ handle context
 			kcontext, contextList, err := controller.ComputeContext(context.Background(), k8sClient, release, configStore, pkgContainer.DefaultContext)
 			if err != nil {
 				return fmt.Errorf("could not compute context: %w", err)
 			}
-			cmn.Dump(output, "context.yaml", kcontext)
+			if err := cmn.DumpErr(output, "context.yaml", kcontext); err != nil {
+				return err
+			}
 			err = pkgContainer.ValidateContext(kcontext)
 			if err != nil {
 				return fmt.Errorf("could not validate context: %w", err)
@@ -307,7 +323,9 @@ var renderCmd = &cobra.Command{
 			if err != nil {
 				return err
 			}
-			cmn.Dump(output, "parameters.yaml", parameters)
+			if err := cmn.DumpErr(output, "parameters.yaml", parameters); err != nil {
+				return err
+			}
 
 			// -------------------------------------------------------------------- Build model without input
 			model, err := controller.BuildModel(kcontext, parameters, release, configStore)
@@ -320,7 +338,9 @@ var renderCmd = &cobra.Command{
 			if err != nil {
 				return err
 			}
-			cmn.Dump(output, "inputs.yaml", inputsRendered)
+			if err := cmn.DumpErr(output, "inputs.yaml", inputsRendered); err != nil {
+				return err
+			}
 			// ------------------------------- Inputs of the connection parameters and of the claims, as the controller does
 			inputs := inputsRendered
 			generatedInputs, refBindings, err := controller.GenerateRefInputs(pkgContainer.ParamConnectionDecls,
@@ -334,7 +354,9 @@ var renderCmd = &cobra.Command{
 			if err != nil {
 				return err
 			}
-			cmn.Dump(output, "claims.yaml", claims.Previews)
+			if err := cmn.DumpErr(output, "claims.yaml", claims.Previews); err != nil {
+				return err
+			}
 			inputs = append(inputs, claims.Inputs...)
 			refBindings = append(refBindings, claims.Bindings...)
 			// -------------------------------------------------------------------- Enrich model with inputs
@@ -346,7 +368,11 @@ var renderCmd = &cobra.Command{
 			if err != nil {
 				return err
 			}
-			cmn.Dump(output, "watchedInputConnections.yaml", buildInputModelResult.WatchedInputConnections)
+			if err := cmn.DumpErr(
+				output, "watchedInputConnections.yaml", buildInputModelResult.WatchedInputConnections,
+			); err != nil {
+				return err
+			}
 			if len(buildInputModelResult.Messages) > 0 {
 				return fmt.Errorf("missing connection(s):\n  %s", strings.Join(buildInputModelResult.Messages, "\n  "))
 			}
@@ -359,7 +385,9 @@ var renderCmd = &cobra.Command{
 			model["InputLists"] = buildInputModelResult.InputListModel
 			// -------------------------------------------------------------------- Render all values
 
-			cmn.Dump(output, "model.yaml", model)
+			if err := cmn.DumpErr(output, "model.yaml", model); err != nil {
+				return err
+			}
 			rendered, err := pkgContainer.Package.Render(model, release)
 			if err != nil {
 				return fmt.Errorf("could not render package: %w", err)
@@ -368,17 +396,22 @@ var renderCmd = &cobra.Command{
 				return err
 			}
 			rendered.Inputs = inputsRendered // Just for the dump.
-			cmn.Dump(output, "rendered.yaml", rendered)
-			// --------------------------------------------------------------------- Handle roles/dependencies
 			roles := misc.RemoveDuplicates(append(rendered.Roles, release.Spec.Roles...))
 			dependencies := misc.RemoveDuplicates(append(rendered.Dependencies, release.Spec.Dependencies...))
-			cmn.Dump(output, "roles.yaml", roles)
-			cmn.Dump(output, "dependencies.yaml", dependencies)
-
-			cmn.Dump(output, "ociRepository.yaml", ociRepository)
-
-			// -------------------------------------------------------------------------Generate Usage
-			cmn.Dump(output, "usage.txt", rendered.Usage)
+			for _, item := range []struct {
+				name string
+				val  interface{}
+			}{
+				{"rendered.yaml", rendered},
+				{"roles.yaml", roles},
+				{"dependencies.yaml", dependencies},
+				{"ociRepository.yaml", ociRepository},
+				{"usage.txt", rendered.Usage},
+			} {
+				if err := cmn.DumpErr(output, item.name, item.val); err != nil {
+					return err
+				}
+			}
 
 			// -------------------------------------------------------------------------Generate Helm repository
 			helmRepositoryName := fmt.Sprintf(controller.HelmRepositoryNameFormat, release.Name)
@@ -396,7 +429,9 @@ var renderCmd = &cobra.Command{
 			helmRepositoryPath := path.Join("hr", release.Namespace, release.Name)
 			repoUrl := fmt.Sprintf("http://%s/%s", "HelmRepoAdvAddr", helmRepositoryPath)
 			controller.PopulateHelmRepository(helmRepository, release, repoUrl)
-			cmn.Dump(output, "helmRepository.yaml", helmRepository)
+			if err := cmn.DumpErr(output, "helmRepository.yaml", helmRepository); err != nil {
+				return err
+			}
 
 			// ---------------------------------------------------------------------- Generate stuff by module
 			err = previewModulesAt(target, chartsDir, release, pkgContainer, rendered, helmRepositoryName, configStore,
@@ -444,6 +479,16 @@ var renderCmd = &cobra.Command{
 // standard error.
 type helmCommand func(args ...string) (stdout []byte, stderr []byte, err error)
 
+func ociReference(ref *sourcev1.OCIRepositoryRef) string {
+	if ref == nil {
+		return ""
+	}
+	if ref.Digest != "" {
+		return ref.Digest
+	}
+	return ref.Tag
+}
+
 // checkRenderVerification fails closed when ociRepository requires signature verification
 // unless skipVerify is explicitly enabled, in which case a warning is printed to warnOut.
 func checkRenderVerification(ociRepository *sourcev1.OCIRepository, skipVerify bool, warnOut io.Writer) error {
@@ -454,12 +499,13 @@ func checkRenderVerification(ociRepository *sourcev1.OCIRepository, skipVerify b
 		return fmt.Errorf("release requires OCI signature verification (spec.package.verify is set), " +
 			"which 'kubocd render' does not perform: re-run with --skipVerify to preview without signature verification")
 	}
-	tag := ""
-	if ociRepository.Spec.Reference != nil {
-		tag = ociRepository.Spec.Reference.Tag
+	ref := ociReference(ociRepository.Spec.Reference)
+	sep := ":"
+	if strings.Contains(ref, ":") {
+		sep = "@"
 	}
 	_, _ = fmt.Fprintf(warnOut,
-		"WARNING: skipping OCI signature verification for %s:%s (--skipVerify)\n", ociRepository.Spec.URL, tag)
+		"WARNING: skipping OCI signature verification for %s%s%s (--skipVerify)\n", ociRepository.Spec.URL, sep, ref)
 	return nil
 }
 
@@ -585,12 +631,16 @@ func previewModulesAt(output, chartsDir misc.RootedDir, release *kapi.Release, p
 		if err != nil {
 			return fmt.Errorf("could not build helm release for module %s: %w", module.Name, err)
 		}
-		cmn.Dump(out, "helmRelease.yaml", helmRelease)
+		if err := cmn.DumpErr(out, "helmRelease.yaml", helmRelease); err != nil {
+			return err
+		}
 		values := helmRelease.GetValues()
 		if values == nil {
 			values = map[string]interface{}{}
 		}
-		cmn.Dump(out, "values.yaml", values)
+		if err := cmn.DumpErr(out, "values.yaml", values); err != nil {
+			return err
+		}
 
 		chartDir, err := chartsDir.Child(module.Name)
 		if err != nil {
@@ -629,7 +679,9 @@ func previewModulesAt(output, chartsDir misc.RootedDir, release *kapi.Release, p
 			}
 			return fmt.Errorf("failed to generate manifest: %w", err)
 		}
-		cmn.DumpTxt(out, "manifests.yaml", string(manifests))
+		if err := cmn.DumpTxtErr(out, "manifests.yaml", string(manifests)); err != nil {
+			return err
+		}
 	}
 	return nil
 }

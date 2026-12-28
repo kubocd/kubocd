@@ -17,6 +17,7 @@ limitations under the License.
 package pck
 
 import (
+	v1alpha1 "kubocd/api/v1alpha1"
 	"kubocd/cmd/kubocd/cmd/cmn"
 	"kubocd/cmd/kubocd/cmd/oci"
 	"kubocd/cmd/kubocd/cmd/tgz"
@@ -26,7 +27,6 @@ import (
 	"kubocd/internal/misc"
 	"kubocd/internal/tmpl"
 	"path/filepath"
-	"strings"
 )
 
 func Dump(arg, workDir string, insecure, anonymous, charts bool, output string,
@@ -37,12 +37,17 @@ func Dump(arg, workDir string, insecure, anonymous, charts bool, output string,
 		limits = sourceOpts[0].ArchiveLimits
 		allowInsecureCredentials = sourceOpts[0].AllowInsecureCredentials
 	}
-	work, err := misc.OpenRootedDir(workDir)
+	resolvedWorkDir, cleanupWorkDir, err := cmn.ResolveWorkDir(workDir)
+	if err != nil {
+		return err
+	}
+	defer cleanupWorkDir()
+	work, err := misc.OpenRootedDir(resolvedWorkDir)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = work.Root.Close() }()
-	if strings.HasPrefix(arg, "oci://") {
+	if v1alpha1.StripOCIScheme(arg) != arg {
 		imageRepo, imageTag, err := misc.DecodeImageUrl(arg)
 		if err != nil {
 			return err
@@ -114,13 +119,17 @@ func dumpPackageArchive(work misc.RootedDir, archive, output string, charts bool
 
 func dumpPackageOutput(original, groomed *kubopackage.Package, status *kubopackage.Status,
 	manifest misc.RootedDir, output string, charts bool, limits ...*archiveio.Limits) error {
+	cmn.SanitizePackageURLCredentials(original)
+	cmn.SanitizePackageURLCredentials(groomed)
 	target, dumpPath, err := misc.PrepareOutput(output, original.Name)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = target.Root.Close() }()
 	if groomed != nil {
-		cmn.Dump(dumpPath, "groomed-oci.yaml", groomed)
+		if err := cmn.DumpErr(dumpPath, "groomed-oci.yaml", groomed); err != nil {
+			return err
+		}
 	}
 	if charts {
 		if err := cmn.ExtractPackageCharts(manifest, target, status, limits...); err != nil {
@@ -128,13 +137,27 @@ func dumpPackageOutput(original, groomed *kubopackage.Package, status *kubopacka
 		}
 	}
 	if status != nil {
-		cmn.Dump(dumpPath, "status.yaml", status)
+		if err := cmn.DumpErr(dumpPath, "status.yaml", status); err != nil {
+			return err
+		}
 	}
-	cmn.Dump(dumpPath, "original.yaml", original)
+	if err := cmn.DumpErr(dumpPath, "original.yaml", original); err != nil {
+		return err
+	}
 	container := &kubopackage.PckContainer{}
 	err = container.SetPackage(original, nil, "0.0.0@sha256:0000000000000000000000000", nil, tmpl.PackageFunctions(false))
-	cmn.Dump(dumpPath, "groomed.yaml", container.Package)
-	cmn.Dump(dumpPath, "default-parameters.yaml", container.DefaultParameters)
-	cmn.Dump(dumpPath, "default-context.yaml", container.DefaultContext)
+	cmn.SanitizePackageURLCredentials(container.Package)
+	for _, item := range []struct {
+		name string
+		val  interface{}
+	}{
+		{"groomed.yaml", container.Package},
+		{"default-parameters.yaml", container.DefaultParameters},
+		{"default-context.yaml", container.DefaultContext},
+	} {
+		if werr := cmn.DumpErr(dumpPath, item.name, item.val); werr != nil {
+			return werr
+		}
+	}
 	return err
 }

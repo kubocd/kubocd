@@ -120,11 +120,15 @@ jobs:
           CHECKED_OUT_SHA="$(git rev-parse HEAD)"
           if [ "$CHECKED_OUT_SHA" != "$GITHUB_SHA" ]; then
             if [ "$SNAPSHOT" = "true" ]; then
-              echo "::warning::Skipping SLSA provenance on snapshot $APP_VERSION because main advanced ($GITHUB_SHA != $CHECKED_OUT_SHA)."
+              echo "::warning::Skipping public Cosign signing, SPDX attestation, checksum signing, and SLSA provenance on snapshot $APP_VERSION under $GITHUB_EVENT_NAME because the checked-out commit ($CHECKED_OUT_SHA) does not match GITHUB_SHA ($GITHUB_SHA)."
               echo "attest_ok=false" >> "$GITHUB_OUTPUT"
               exit 0
             fi
-            echo "::error::Cannot sign/attest final release $APP_VERSION under workflow_run because main advanced ($GITHUB_SHA != $CHECKED_OUT_SHA). Re-run workflow_dispatch on tag $APP_VERSION so the OIDC sha claim matches the tagged commit." >&2
+            if [[ "$APP_VERSION" == v* ]]; then
+              echo "::error::Cannot sign/attest final release $APP_VERSION under $GITHUB_EVENT_NAME because the checked-out commit ($CHECKED_OUT_SHA) does not match GITHUB_SHA ($GITHUB_SHA). Re-run workflow_dispatch on tag $APP_VERSION so the OIDC sha claim matches the tagged commit." >&2
+            else
+              echo "::error::Cannot sign/attest final release $APP_VERSION under $GITHUB_EVENT_NAME because the checked-out commit ($CHECKED_OUT_SHA) does not match GITHUB_SHA ($GITHUB_SHA), and $APP_VERSION does not match the v* tag pattern accepted by workflow_dispatch." >&2
+            fi
             exit 1
           fi
           echo "attest_ok=true" >> "$GITHUB_OUTPUT"
@@ -165,7 +169,18 @@ jobs:
       - name: Resolve registry host
         id: reg
         if: steps.release_state.outputs.release_published != 'true'
-        run: echo "host=${REGISTRY%%/*}" >> "$GITHUB_OUTPUT"
+        run: |
+          set -euo pipefail
+          if [ -z "${REGISTRY:-}" ]; then
+            echo "::error::Repository variable REGISTRY must be set (e.g. quay.io/kubocd) to prevent defaulting login to Docker Hub" >&2
+            exit 1
+          fi
+          HOST="${REGISTRY%%/*}"
+          if [ -z "$HOST" ] || [[ "$HOST" == *[[:space:]]* ]]; then
+            echo "::error::Repository variable REGISTRY must start with a valid registry host (got '$REGISTRY')" >&2
+            exit 1
+          fi
+          echo "host=$HOST" >> "$GITHUB_OUTPUT"
 
       - name: Log in to the container registry
         if: steps.release_state.outputs.release_published != 'true'
@@ -349,7 +364,13 @@ jobs:
         if: steps.release_state.outputs.release_published != 'true'
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VISIBILITY: ${{ github.event.repository.visibility }}
+          ATTEST_OK: ${{ steps.slsa_guard.outputs.attest_ok }}
         run: |
           set -euo pipefail
           APP_VERSION=$(grep -m1 '^APP_VERSION' Makefile | awk '{print $3}')
+          if [ "$VISIBILITY" = "public" ] && [ "$ATTEST_OK" != "true" ]; then
+            echo "::warning::Keeping public release $APP_VERSION as draft because OIDC signing/provenance was skipped."
+            exit 0
+          fi
           gh release edit "$APP_VERSION" --draft=false
