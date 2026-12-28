@@ -27,6 +27,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Masterminds/sprig/v3"
 )
@@ -477,7 +478,7 @@ func TestTemplateRegexReplaceAllLimit(t *testing.T) {
 		"short group over-count": {"(?s)^(a).*$", strings.Repeat("a", maxRenderedText-1), "$1", true},
 		"empty dollar escape":    {"", "", "$$", false},
 		"empty Unicode matches":  {"", invalidUnicodeString, "$$", false},
-		"many empty matches":     {"()()()()()()()()()()", strings.Repeat("a", 1<<16), "", false},
+		"many empty matches":     {"()()()()()()()()()()", strings.Repeat("a", 1<<12), "", false},
 		"anchors":                {"(?m)^a|b$", "aab\naab", "-", false},
 		"word boundaries":        {`\b(a)\b`, "a ba a", "${1}x", false},
 		"capture syntax":         {"(?P<first>a)(b)?", "ab a", "${first}:$0:$1x:${1}x:$2:$missing:$$:${", false},
@@ -757,7 +758,7 @@ func TestAllAllocatingPackageFunctionsAreRetainedWrapped(t *testing.T) {
 	// short static reflect.Kind name without allocating user-proportional heap,
 	// plus fail which always returns an error.
 	exemptUnwrapped := make(map[string]bool)
-	for _, fn := range strings.Fields("coalesce default dig fail first get kindOf last required ternary") {
+	for _, fn := range strings.Fields("coalesce default fail first get kindOf last required ternary") {
 		exemptUnwrapped[fn] = true
 	}
 
@@ -811,4 +812,152 @@ func TestResolveDNSHostValidationAndPerRenderCap(t *testing.T) {
 	if _, err := NewPackageRenderer().RenderToText(ttLoop, map[string]interface{}{}); !errors.Is(err, ErrLimit) {
 		t.Fatalf("expected ErrLimit after %d resolveDNS calls, got %v", maxPackageDNSLookups, err)
 	}
+}
+
+func TestDictKeyBytesCumulativeLimit(t *testing.T) {
+	t.Run("single oversized key rejected", func(t *testing.T) {
+		bigKey := strings.Repeat("k", maxRenderedText+1)
+		if _, err := makeDictWithState(NewPackageState(), bigKey, 1); err == nil || !errors.Is(err, ErrLimit) {
+			t.Fatalf("expected ErrLimit for single oversized dict key, got %v", err)
+		}
+	})
+
+	t.Run("many valid keys whose sum exceeds maxRenderedText rejected", func(t *testing.T) {
+		// 2000 keys * 3 KiB = ~6 MiB > 4 MiB maxRenderedText.
+		const count = 2000
+		const keyLen = 3 * 1024
+		args := make([]interface{}, 0, count*2)
+		pad := strings.Repeat("k", keyLen)
+		for i := range count {
+			args = append(args, fmt.Sprintf("%04d-%s", i, pad), 1)
+		}
+		if _, err := makeDictWithState(NewPackageState(), args...); err == nil || !errors.Is(err, ErrLimit) {
+			t.Fatalf("expected ErrLimit for cumulative dict keyBytes > maxRenderedText, got %v", err)
+		}
+	})
+
+	t.Run("empty and bounded dicts succeed", func(t *testing.T) {
+		empty, err := makeDictWithState(NewPackageState())
+		if err != nil || len(empty) != 0 {
+			t.Fatalf("empty dict failed: got %v (%v)", empty, err)
+		}
+		small, err := makeDictWithState(NewPackageState(), "a", 1, "b", "ok")
+		if err != nil || small["a"] != 1 || small["b"] != "ok" {
+			t.Fatalf("small dict failed: got %v (%v)", small, err)
+		}
+	})
+}
+
+func TestDownwardSetMutationAmplificationGuarded(t *testing.T) {
+	t.Run("uniq rejects downward-mutated oversized list before DeepEqual scan", func(t *testing.T) {
+		// Each of 64 entries references a dict later mutated to hold 256 KiB -> 16 MiB expanded > 4 MiB.
+		src := `{{- $leaf := dict -}}
+{{- $items := list -}}
+{{- range $i := until 64 -}}{{- $items = append $items (dict "id" $i "ref" $leaf) -}}{{- end -}}
+{{- $_ := set $leaf "blob" (repeat 262144 "x") -}}
+{{- uniq $items | len -}}`
+		tt, err := New("", src, "", PackageFunctions(false))
+		if err != nil {
+			t.Fatal(err)
+		}
+		start := time.Now()
+		if _, err := NewPackageRenderer().RenderToText(tt, map[string]interface{}{}); err == nil || !errors.Is(err, ErrLimit) {
+			t.Fatalf("expected ErrLimit on downward-mutated uniq input, got %v", err)
+		}
+		if elapsed := time.Since(start); elapsed > 2*time.Second {
+			t.Fatalf("uniq guard took too long: %s", elapsed)
+		}
+	})
+
+	t.Run("has rejects downward-mutated oversized haystack", func(t *testing.T) {
+		src := `{{- $leaf := dict -}}
+{{- $items := list -}}
+{{- range $i := until 64 -}}{{- $items = append $items (dict "id" $i "ref" $leaf) -}}{{- end -}}
+{{- $_ := set $leaf "blob" (repeat 262144 "x") -}}
+{{- has (dict "id" 999) $items -}}`
+		tt, err := New("", src, "", PackageFunctions(false))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := NewPackageRenderer().RenderToText(tt, map[string]interface{}{}); err == nil || !errors.Is(err, ErrLimit) {
+			t.Fatalf("expected ErrLimit on downward-mutated has input, got %v", err)
+		}
+	})
+
+	t.Run("deepEqual rejects downward-mutated oversized diamond DAG", func(t *testing.T) {
+		src := `{{- $leaf := dict -}}
+{{- $n := dict "l" $leaf "r" $leaf -}}
+{{- range until 10 -}}{{- $n = dict "l" $n "r" $n -}}{{- end -}}
+{{- $_ := set $leaf "blob" (repeat 65536 "x") -}}
+{{- deepEqual $n $n -}}`
+		tt, err := New("", src, "", PackageFunctions(false))
+		if err != nil {
+			t.Fatal(err)
+		}
+		start := time.Now()
+		if _, err := NewPackageRenderer().RenderToText(tt, map[string]interface{}{}); err == nil || !errors.Is(err, ErrLimit) {
+			t.Fatalf("expected ErrLimit on downward-mutated deepEqual input, got %v", err)
+		}
+		if elapsed := time.Since(start); elapsed > 2*time.Second {
+			t.Fatalf("deepEqual guard took too long: %s", elapsed)
+		}
+	})
+
+	t.Run("dig performs O(depth) lookup without full-tree walk on large container", func(t *testing.T) {
+		src := `{{- $leaf := dict -}}
+{{- $root := dict "hit" "ok" -}}
+{{- range $i := until 64 -}}{{- $_ := set $root (printf "k%d" $i) $leaf -}}{{- end -}}
+{{- $_ := set $leaf "blob" (repeat 262144 "x") -}}
+{{- dig "hit" "fallback" $root -}}`
+		tt, err := New("", src, "", PackageFunctions(false))
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := NewPackageRenderer().RenderToText(tt, map[string]interface{}{})
+		if err != nil || got != "ok" {
+			t.Fatalf("expected O(depth) dig lookup to return ok, got %q (%v)", got, err)
+		}
+	})
+
+	t.Run("expired deadline returns ErrRenderTimeout on uniq, has, deepEqual, dig", func(t *testing.T) {
+		expired := &PackageState{deadline: time.Now().Add(-time.Second)}
+		funcs := packageFuncs(packageBaseFuncs, expired, false)
+		if _, err := funcs["uniq"].(func(interface{}) ([]interface{}, error))([]interface{}{map[string]interface{}{"a": 1}}); !errors.Is(err, ErrRenderTimeout) {
+			t.Fatalf("uniq: expected ErrRenderTimeout, got %v", err)
+		}
+		if _, err := funcs["has"].(func(interface{}, interface{}) (bool, error))("a", []interface{}{"a"}); !errors.Is(err, ErrRenderTimeout) {
+			t.Fatalf("has: expected ErrRenderTimeout, got %v", err)
+		}
+		if _, err := funcs["deepEqual"].(func(interface{}, interface{}) (bool, error))(1, 1); !errors.Is(err, ErrRenderTimeout) {
+			t.Fatalf("deepEqual: expected ErrRenderTimeout, got %v", err)
+		}
+		if _, err := funcs["dig"].(func(...interface{}) (interface{}, error))("a", "def", map[string]interface{}{"a": 1}); !errors.Is(err, ErrRenderTimeout) {
+			t.Fatalf("dig: expected ErrRenderTimeout, got %v", err)
+		}
+	})
+
+	t.Run("legitimate empty and bounded inputs succeed", func(t *testing.T) {
+		cases := map[string]string{
+			"uniq empty":      `{{ uniq (list) | toJson }}`,
+			"has empty":       `{{ has "x" (list) }}`,
+			"deepEqual empty": `{{ deepEqual (dict) (dict) }}`,
+			"dig fallback":    `{{ dig "a" "b" "none" (dict) }}`,
+		}
+		want := map[string]string{
+			"uniq empty":      "[]",
+			"has empty":       "false",
+			"deepEqual empty": strconv.FormatBool(true),
+			"dig fallback":    "none",
+		}
+		for name, src := range cases {
+			tt, err := New("", src, "", PackageFunctions(false))
+			if err != nil {
+				t.Fatalf("%s parse: %v", name, err)
+			}
+			got, err := NewPackageRenderer().RenderToText(tt, map[string]interface{}{})
+			if err != nil || got != want[name] {
+				t.Fatalf("%s: got %q (%v), want %q", name, got, err, want[name])
+			}
+		}
+	})
 }

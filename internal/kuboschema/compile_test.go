@@ -447,3 +447,28 @@ func TestCompileSchemaBansDynamicRefsMarkersWithRefAndKuboPassthrough(t *testing
 		}
 	})
 }
+
+func TestCompileSchemaDeterministicPatternPropertiesErrors(t *testing.T) {
+	const draft07 = "http://json-schema.org/draft-07/schema#"
+	sch := map[string]interface{}{
+		"$schema": draft07,
+		"type":    "object",
+		"patternProperties": map[string]interface{}{
+			"[z-bad": map[string]interface{}{"type": "string"},
+			"[a-bad": map[string]interface{}{"type": "string"},
+			"[m-bad": map[string]interface{}{"type": "string"},
+		},
+	}
+	var first string
+	for i := range 50 {
+		_, err := CompileSchema(sch)
+		if err == nil {
+			t.Fatal("expected invalid patternProperties to be rejected")
+		}
+		if i == 0 {
+			first = err.Error()
+		} else if err.Error() != first {
+			t.Fatalf("non-deterministic compile error: got %q, want %q", err.Error(), first)
+		}
+	}
+}

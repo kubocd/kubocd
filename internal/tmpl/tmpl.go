@@ -252,11 +252,7 @@ func (r *PackageRenderer) RenderToMap(t Tmpl, model map[string]interface{}) (map
 	if err != nil {
 		return nil, err
 	}
-	m := make(map[string]interface{})
-	if err := decodeYAML(txt, &m, yaml.Unmarshal, "is not a YAML map"); err != nil {
-		return nil, err
-	}
-	return m, nil
+	return decodeYAMLToMap(txt)
 }
 
 func (r *PackageRenderer) RenderToStringList(t Tmpl, model map[string]interface{}) ([]string, error) {
@@ -264,11 +260,7 @@ func (r *PackageRenderer) RenderToStringList(t Tmpl, model map[string]interface{
 	if err != nil {
 		return nil, err
 	}
-	a := make([]string, 0)
-	if err := decodeYAML(txt, &a, yaml.Unmarshal, "is not a YAML list of strings"); err != nil {
-		return nil, err
-	}
-	return a, nil
+	return decodeYAMLToStringList(txt)
 }
 
 func (r *PackageRenderer) RenderInto(t Tmpl, model map[string]interface{}, target interface{}) error {
@@ -677,11 +669,7 @@ func (tt *tmpl) RenderToMap(model map[string]interface{}) (map[string]interface{
 	if err != nil {
 		return nil, err
 	}
-	m := make(map[string]interface{})
-	if err := decodeYAML(txt, &m, yaml.Unmarshal, "is not a YAML map"); err != nil {
-		return nil, err
-	}
-	return m, nil
+	return decodeYAMLToMap(txt)
 }
 
 func (tt *tmpl) RenderToStringList(model map[string]interface{}) ([]string, error) {
@@ -689,9 +677,27 @@ func (tt *tmpl) RenderToStringList(model map[string]interface{}) ([]string, erro
 	if err != nil {
 		return nil, err
 	}
+	return decodeYAMLToStringList(txt)
+}
+
+func decodeYAMLToMap(txt string) (map[string]interface{}, error) {
+	m := make(map[string]interface{})
+	if err := decodeYAML(txt, &m, yaml.Unmarshal, "is not a YAML map"); err != nil {
+		return nil, err
+	}
+	if m == nil {
+		m = map[string]interface{}{}
+	}
+	return m, nil
+}
+
+func decodeYAMLToStringList(txt string) ([]string, error) {
 	a := make([]string, 0)
 	if err := decodeYAML(txt, &a, yaml.Unmarshal, "is not a YAML list of strings"); err != nil {
 		return nil, err
+	}
+	if a == nil {
+		a = []string{}
 	}
 	return a, nil
 }

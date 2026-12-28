@@ -97,13 +97,10 @@ func (r *ConnectionReconciler) reconcile2(ctx context.Context, req ctrl.Request,
 	default:
 		connection.Status.ContractDisplay = fmt.Sprintf("%s?", connection.Spec.Contract)
 	}
-	if connection.Status.Parent == "" {
-		owner := metav1.GetControllerOf(connection)
-		if owner == nil {
-			connection.Status.Parent = ""
-		} else {
-			connection.Status.Parent = owner.Name
-		}
+	if owner := metav1.GetControllerOf(connection); owner != nil {
+		connection.Status.Parent = owner.Name
+	} else {
+		connection.Status.Parent = ""
 	}
 	if reflect.DeepEqual(previous.Status, connection.Status) {
 		return ctrl.Result{}, finalError

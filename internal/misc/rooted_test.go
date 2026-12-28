@@ -258,3 +258,27 @@ func TestRootedCleanupRejectsResolvedParent(t *testing.T) {
 		}
 	}
 }
+
+func TestSafeRemoveAtRejectsTrailingSlashSymlinks(t *testing.T) {
+	for _, suffix := range []string{"link", "link/", "link/.", "link//"} {
+		t.Run(suffix, func(t *testing.T) {
+			root := rootedFixture(t)
+			if err := root.MkdirAll("target", 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := root.WriteFile("target/sentinel", []byte("keep"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := root.Root.Symlink("target", "link"); err != nil {
+				t.Fatal(err)
+			}
+			if err := SafeRemoveAt(root, suffix); err == nil {
+				t.Fatalf("SafeRemoveAt(%q) succeeded on symlink directory", suffix)
+			}
+			got, err := root.ReadFile("target/sentinel")
+			if err != nil || string(got) != "keep" {
+				t.Fatalf("symlink target was modified: %q, err=%v", got, err)
+			}
+		})
+	}
+}

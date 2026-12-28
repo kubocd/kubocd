@@ -19,19 +19,23 @@ package tmpl
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"kubocd/api/v1alpha1"
 	"kubocd/internal/configstore"
 	"maps"
 	"net"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
 	"text/template"
+	"time"
 
 	"github.com/Masterminds/sprig/v3"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"sigs.k8s.io/yaml"
 )
 
 // Changing these lists changes what Release and package templates can do.
@@ -717,4 +721,278 @@ func TestWithoutScalarTypes(t *testing.T) {
 			t.Fatalf("input %T: got %v (%v), want a fresh list with the same items", input, got, err)
 		}
 	}
+}
+
+func TestImageRedirectPrefixBoundariesCaseAndDigest(t *testing.T) {
+	table := []interface{}{
+		map[string]interface{}{
+			"oldPrefix":        "quay.io/org",
+			"newPrefix":        "oci://mirror.local/org",
+			"imagePullPolicy":  "Always",
+			"imagePullSecrets": []string{"mirror-pull"},
+		},
+		map[string]interface{}{
+			"oldPrefix":        "ghcr.io/team",
+			"imagePullPolicy":  "IfNotPresent",
+			"imagePullSecrets": []string{"ghcr-pull"},
+		},
+	}
+	model := map[string]interface{}{ImageRedirectsKey: table}
+	const digest = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+	cases := []struct {
+		name       string
+		url        string
+		wantURL    string
+		wantRepo   string
+		wantTag    string
+		wantPolicy string
+	}{
+		{
+			name:       "exact prefix segment matches",
+			url:        "quay.io/org/app:1.0",
+			wantURL:    "mirror.local/org/app:1.0",
+			wantRepo:   "mirror.local/org/app",
+			wantTag:    "1.0",
+			wantPolicy: "Always",
+		},
+		{
+			name:       "sibling repository prefix is not matched",
+			url:        "quay.io/org-evil/app:1.0",
+			wantURL:    "quay.io/org-evil/app:1.0",
+			wantRepo:   "quay.io/org-evil/app",
+			wantTag:    "1.0",
+			wantPolicy: "",
+		},
+		{
+			name:       "sibling registry host prefix is not matched",
+			url:        "quay.io.evil.com/org/app:1.0",
+			wantURL:    "quay.io.evil.com/org/app:1.0",
+			wantRepo:   "quay.io.evil.com/org/app",
+			wantTag:    "1.0",
+			wantPolicy: "",
+		},
+		{
+			name:       "uppercase registry host matches case-insensitively",
+			url:        "QUAY.IO/org/app:1.0",
+			wantURL:    "mirror.local/org/app:1.0",
+			wantRepo:   "mirror.local/org/app",
+			wantTag:    "1.0",
+			wantPolicy: "Always",
+		},
+		{
+			name:       "oci scheme prefix is stripped before matching",
+			url:        "oci://quay.io/org/app:1.0",
+			wantURL:    "mirror.local/org/app:1.0",
+			wantRepo:   "mirror.local/org/app",
+			wantTag:    "1.0",
+			wantPolicy: "Always",
+		},
+		{
+			name:       "digest reference is redirected and recomposes repository:tag",
+			url:        "quay.io/org/app@" + digest,
+			wantURL:    "mirror.local/org/app@" + digest,
+			wantRepo:   "mirror.local/org/app@sha256",
+			wantTag:    strings.TrimPrefix(digest, "sha256:"),
+			wantPolicy: "Always",
+		},
+		{
+			name:       "tag plus digest reference is redirected and recomposes repository:tag",
+			url:        "quay.io/org/app:1.0@" + digest,
+			wantURL:    "mirror.local/org/app:1.0@" + digest,
+			wantRepo:   "mirror.local/org/app",
+			wantTag:    "1.0@" + digest,
+			wantPolicy: "Always",
+		},
+		{
+			name:       "uppercase host without newPrefix keeps pull settings",
+			url:        "GHCR.IO/team/tool:2.0",
+			wantURL:    "GHCR.IO/team/tool:2.0",
+			wantRepo:   "GHCR.IO/team/tool",
+			wantTag:    "2.0",
+			wantPolicy: "IfNotPresent",
+		},
+	}
+
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			res, err := imageRedirect(c.url, model)
+			if err != nil {
+				t.Fatalf("imageRedirect(%q) returned unexpected error: %v", c.url, err)
+			}
+			if res["url"] != c.wantURL {
+				t.Errorf("url = %q, want %q", res["url"], c.wantURL)
+			}
+			if res["repository"] != c.wantRepo {
+				t.Errorf("repository = %q, want %q", res["repository"], c.wantRepo)
+			}
+			if res["tag"] != c.wantTag {
+				t.Errorf("tag = %q, want %q", res["tag"], c.wantTag)
+			}
+			if res["imagePullPolicy"] != c.wantPolicy {
+				t.Errorf("imagePullPolicy = %q, want %q", res["imagePullPolicy"], c.wantPolicy)
+			}
+			if recomposed := fmt.Sprintf("%s:%s", res["repository"], res["tag"]); strings.Contains(c.wantURL, ":") && recomposed != c.wantURL {
+				t.Errorf("recomposed repository:tag = %q, want %q", recomposed, c.wantURL)
+			}
+		})
+	}
+}
+
+func TestToYAMLParityWithK8sYAMLAndStreamingLimit(t *testing.T) {
+	type taggedStruct struct {
+		Host string `json:"host"`
+		Port int    `json:"port,omitempty"`
+	}
+
+	cases := map[string]interface{}{
+		"nil":         nil,
+		"empty map":   map[string]interface{}{},
+		"empty slice": []interface{}{},
+		"sorted keys": map[string]interface{}{
+			"z": 1, "a": 2,
+			"a10": 10, "a2": 2,
+			"a_b": "underscore", "aB": "camel",
+			"m": map[string]interface{}{"b": true, "a": false},
+		},
+		"nested list": map[string]interface{}{
+			"items": []interface{}{
+				map[string]interface{}{"name": "first", "ports": []int{80, 443}},
+				map[string]interface{}{"name": "second", "empty": map[string]interface{}{}},
+			},
+		},
+		"yaml 1.1 scalars": map[string]interface{}{
+			"s_yes":   "yes",
+			"s_no":    "no",
+			"s_on":    "on",
+			"s_off":   "off",
+			"s_true":  "true",
+			"s_false": "false",
+			"s_null":  "null",
+			"s_tilde": "~",
+			"s_empty": "",
+			"b_true":  true,
+			"b_false": false,
+			"int64":   int64(9007199254740993),
+			"float":   3.14,
+		},
+		"html and unicode": map[string]interface{}{
+			"html":    "<script>a & b > c</script>",
+			"unicode": "café 界",
+		},
+		"multiline": map[string]interface{}{
+			"block": "line1\nline2\n  indented\n",
+			"plain": "a\nb\nc",
+		},
+		"json struct tags": taggedStruct{Host: "db.internal", Port: 5432},
+		"top-level list":   []interface{}{"yes", 1, true, nil, map[string]interface{}{"b": 2, "a": 1}},
+		"top-level scalar": "yes",
+	}
+
+	for name, val := range cases {
+		t.Run("parity/"+name, func(t *testing.T) {
+			got, err := toYAML(val)
+			if err != nil {
+				t.Fatalf("toYAML failed: %v", err)
+			}
+			wantBytes, err := yaml.Marshal(val)
+			if err != nil {
+				t.Fatalf("yaml.Marshal failed: %v", err)
+			}
+			want := strings.TrimSuffix(string(wantBytes), "\n")
+			if got != want {
+				t.Fatalf("toYAML mismatch:\ngot:\n%q\nwant:\n%q", got, want)
+			}
+		})
+	}
+
+	t.Run("deeply nested multiline payload aborts promptly with bounded allocation", func(t *testing.T) {
+		var leaf interface{} = strings.Repeat("a\n", 1800000)
+		nested := leaf
+		for range 60 {
+			nested = map[string]interface{}{"a": nested}
+		}
+		var before, after runtime.MemStats
+		runtime.ReadMemStats(&before)
+		start := time.Now()
+		_, err := toYAML(nested)
+		runtime.ReadMemStats(&after)
+		if err == nil || !errors.Is(err, ErrLimit) {
+			t.Fatalf("expected ErrLimit on indented multiline YAML amplification, got %v", err)
+		}
+		// Unbounded yaml.Marshal allocated ~480 MiB+ on this payload; streaming stays well under 128 MiB cumulative TotalAlloc.
+		if allocDelta := after.TotalAlloc - before.TotalAlloc; allocDelta > 128<<20 {
+			t.Fatalf("streaming toYAML allocated %d bytes (> 128 MiB)", allocDelta)
+		}
+		if elapsed := time.Since(start); elapsed > 10*time.Second {
+			t.Fatalf("streaming toYAML took too long: %s", elapsed)
+		}
+	})
+
+	t.Run("escaped control characters abort at JSON intermediate bound", func(t *testing.T) {
+		ctrl := strings.Repeat("\x01", 2000000)
+		_, err := toYAML(ctrl)
+		if err == nil || !errors.Is(err, ErrLimit) {
+			t.Fatalf("expected ErrLimit on control-character JSON expansion, got %v", err)
+		}
+	})
+}
+
+func TestResolveDNSDeterministicOrdering(t *testing.T) {
+	origLookup := lookupIPAddr
+	t.Cleanup(func() { lookupIPAddr = origLookup })
+
+	t.Run("prefers IPv4 over IPv6 and compares numerically across permutations", func(t *testing.T) {
+		orders := [][]net.IPAddr{
+			{
+				{IP: net.ParseIP("2001:db8::1")},
+				{IP: net.ParseIP("10.0.0.10")},
+				{IP: net.ParseIP("::1")},
+				{IP: net.ParseIP("10.0.0.2")},
+			},
+			{
+				{IP: net.ParseIP("::1")},
+				{IP: net.ParseIP("10.0.0.2")},
+				{IP: net.ParseIP("2001:db8::1")},
+				{IP: net.ParseIP("10.0.0.10")},
+			},
+			{
+				{IP: net.ParseIP("10.0.0.10")},
+				{IP: net.ParseIP("10.0.0.2")},
+				{IP: net.ParseIP("2001:db8::1")},
+			},
+		}
+		for idx, addrs := range orders {
+			snapshot := slices.Clone(addrs)
+			lookupIPAddr = func(_ context.Context, _ string) ([]net.IPAddr, error) {
+				return addrs, nil
+			}
+			got, err := resolveDNS("svc.example.local")
+			if err != nil {
+				t.Fatalf("order %d failed: %v", idx, err)
+			}
+			if got != "10.0.0.2" {
+				t.Fatalf("order %d: got %q, want 10.0.0.2", idx, got)
+			}
+			if !slices.EqualFunc(addrs, snapshot, func(a, b net.IPAddr) bool {
+				return a.IP.Equal(b.IP) && a.Zone == b.Zone
+			}) {
+				t.Fatalf("order %d: resolveDNS mutated the slice returned by lookupIPAddr", idx)
+			}
+		}
+	})
+
+	t.Run("orders IPv6-only responses deterministically", func(t *testing.T) {
+		lookupIPAddr = func(_ context.Context, _ string) ([]net.IPAddr, error) {
+			return []net.IPAddr{
+				{IP: net.ParseIP("2001:db8::2")},
+				{IP: net.ParseIP("2001:db8::1")},
+				{IP: net.ParseIP("::1")},
+			}, nil
+		}
+		got, err := resolveDNS("ipv6.example.local")
+		if err != nil || got != "::1" {
+			t.Fatalf("got %q (%v), want ::1", got, err)
+		}
+	})
 }

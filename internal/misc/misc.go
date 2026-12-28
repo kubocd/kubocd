@@ -109,8 +109,12 @@ func ObjectToMap(obj interface{}) (map[string]interface{}, error) {
 }
 
 func RemoveDuplicates(elements []string) []string {
-	slices.Sort(elements)
-	return slices.Compact(elements)
+	if elements == nil {
+		return nil
+	}
+	cloned := slices.Clone(elements)
+	slices.Sort(cloned)
+	return slices.Compact(cloned)
 }
 
 //

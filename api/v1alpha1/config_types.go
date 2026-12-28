@@ -60,10 +60,10 @@ type ImageRedirectSpec struct {
 
 	// +kubebuilder:validation:Enum=IfNotPresent;Always;Never
 	// +kubebuilder:validation:Optional
-	ImagePullPolicy string `json:"imagePullPolicy"`
+	ImagePullPolicy string `json:"imagePullPolicy,omitempty"`
 
 	// +kubebuilder:validation:Optional
-	ImagePullSecrets []string `json:"imagePullSecrets"`
+	ImagePullSecrets []string `json:"imagePullSecrets,omitempty"`
 }
 
 type OnFailureStrategySpec struct {

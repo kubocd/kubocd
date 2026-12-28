@@ -37,6 +37,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/Masterminds/sprig/v3"
+	yamlv2 "go.yaml.in/yaml/v2"
 	"sigs.k8s.io/yaml"
 )
 
@@ -54,7 +55,10 @@ var (
 	sprigTrimAffixFuncs      = []string{"trimPrefix", "trimSuffix"}
 )
 
-const fnToJSON = "toJson"
+const (
+	fnToJSON = "toJson"
+	fnToYAML = "toYaml"
+)
 
 // releaseSprigFunctions lists the scalar and read-only sprig functions allowed
 // in Tier 1 Release parameter templates.
@@ -96,7 +100,7 @@ var releaseKubocdFunctions = template.FuncMap{
 	"replace":       replace,
 	"required":      required,
 	fnToJSON:        toJSON,
-	"toYaml":        toYAML,
+	fnToYAML:        toYAML,
 	"trimAll":       trimAllBounded,
 	"urlParse":      urlParse,
 }
@@ -588,6 +592,7 @@ func packageFuncs(base template.FuncMap, state *PackageState, allowDNS bool) tem
 		}
 		return v, nil
 	}
+	bindPackageReadOnlyGuardedFuncs(base, funcs, state)
 	if state == nil {
 		return funcs
 	}
@@ -618,6 +623,42 @@ func packageFuncs(base template.FuncMap, state *PackageState, allowDNS bool) tem
 	bindPackageRetainedSprigStringFuncs(base, funcs, state)
 	bindPackageRetainedKubocdFuncs(base, funcs, state)
 	return funcs
+}
+
+func bindPackageReadOnlyGuardedFuncs(base, funcs template.FuncMap, state *PackageState) {
+	origHas := mustFunc[func(interface{}, interface{}) bool](base, "has")
+	funcs["has"] = func(needle, haystack interface{}) (bool, error) {
+		if err := state.checkDeadline(); err != nil {
+			return false, err
+		}
+		if _, err := checkContainerValueSize("has", needle, 0, 0, maxRenderedText); err != nil {
+			return false, err
+		}
+		if _, err := checkContainerValueSize("has", haystack, 0, 0, maxRenderedText); err != nil {
+			return false, err
+		}
+		return origHas(needle, haystack), nil
+	}
+	origDeepEqual := mustFunc[func(interface{}, interface{}) bool](base, "deepEqual")
+	funcs["deepEqual"] = func(a, b interface{}) (bool, error) {
+		if err := state.checkDeadline(); err != nil {
+			return false, err
+		}
+		if _, err := checkContainerValueSize("deepEqual", a, 0, 0, maxRenderedText); err != nil {
+			return false, err
+		}
+		if _, err := checkContainerValueSize("deepEqual", b, 0, 0, maxRenderedText); err != nil {
+			return false, err
+		}
+		return origDeepEqual(a, b), nil
+	}
+	origDig := mustFunc[func(...interface{}) (interface{}, error)](base, "dig")
+	funcs["dig"] = func(ps ...interface{}) (interface{}, error) {
+		if err := state.checkDeadline(); err != nil {
+			return nil, err
+		}
+		return origDig(ps...)
+	}
 }
 
 func bindPackageRetainedSprigStringFuncs(base, funcs template.FuncMap, state *PackageState) {
@@ -1200,6 +1241,9 @@ func makeDict(v ...interface{}) (map[string]interface{}, error) {
 }
 
 func makeDictWithState(pkg *PackageState, v ...interface{}) (map[string]interface{}, error) {
+	if err := pkg.checkDeadline(); err != nil {
+		return nil, err
+	}
 	pairs := (len(v) + 1) / 2
 	if pairs > maxContainerEntries {
 		return nil, &limitError{msg: fmt.Sprintf("dict: exceeds the maximum of %d entries", maxContainerEntries)}
@@ -1214,9 +1258,12 @@ func makeDictWithState(pkg *PackageState, v ...interface{}) (map[string]interfac
 	for i := 0; i < len(v); i += 2 {
 		ks := plainSize(reflect.ValueOf(v[i]), formatDirective{verb: 'v'}).size
 		if ks > maxRenderedText {
-			return nil, textBoundLimit("dict")
+			return nil, textResultLimit("dict")
 		}
 		keyBytes = boundAdd(keyBytes, ks)
+		if keyBytes > maxRenderedText {
+			return nil, textResultLimit("dict")
+		}
 		if i+1 < len(v) {
 			if err := state.walk("dict", reflect.ValueOf(v[i+1]), 1); err != nil {
 				return nil, err
@@ -1263,6 +1310,9 @@ func setDictWithState(
 ) (map[string]interface{}, error) {
 	if d == nil {
 		return nil, shownf("set: target dictionary is nil")
+	}
+	if len(key) > maxRenderedText {
+		return nil, textResultLimit("set")
 	}
 	if _, exists := d[key]; !exists && len(d) >= maxContainerEntries {
 		return nil, &limitError{msg: fmt.Sprintf("set: exceeds the maximum of %d entries", maxContainerEntries)}
@@ -1458,6 +1508,9 @@ func uniqListWithState(pkg *PackageState, list interface{}) ([]interface{}, erro
 	if rv.Len() > maxContainerEntries {
 		return nil, &limitError{msg: fmt.Sprintf("uniq: exceeds the maximum of %d items", maxContainerEntries)}
 	}
+	if _, err := checkContainerValueSize("uniq", list, 0, 0, maxRenderedText); err != nil {
+		return nil, err
+	}
 	seen := make(map[interface{}]struct{})
 	var complexSeen []interface{}
 	out := make([]interface{}, 0, rv.Len())
@@ -1477,7 +1530,20 @@ func uniqListWithState(pkg *PackageState, list interface{}) ([]interface{}, erro
 			out = append(out, item)
 			continue
 		}
-		if slices.ContainsFunc(complexSeen, func(prev interface{}) bool { return reflect.DeepEqual(item, prev) }) {
+		if err := pkg.checkDeadline(); err != nil {
+			return nil, err
+		}
+		found := false
+		for _, prev := range complexSeen {
+			if reflect.DeepEqual(item, prev) {
+				found = true
+				break
+			}
+			if err := pkg.checkDeadline(); err != nil {
+				return nil, err
+			}
+		}
+		if found {
 			continue
 		}
 		if len(complexSeen) >= maxUniqComplexItems {
@@ -2079,7 +2145,26 @@ func resolveDNSWithDeadline(host string, state *PackageState) (string, error) {
 	if len(addrs) == 0 {
 		return "", shownf("resolveDNS: no address")
 	}
-	return addrs[0].IP.String(), nil
+	sorted := slices.Clone(addrs)
+	slices.SortFunc(sorted, compareIPAddr)
+	return sorted[0].IP.String(), nil
+}
+
+// compareIPAddr orders IPv4 addresses before IPv6 addresses and compares
+// addresses byte-wise within each family so resolveDNS returns a deterministic
+// address regardless of DNS response rotation.
+func compareIPAddr(a, b net.IPAddr) int {
+	a4, b4 := a.IP.To4(), b.IP.To4()
+	switch {
+	case a4 != nil && b4 == nil:
+		return -1
+	case a4 == nil && b4 != nil:
+		return 1
+	}
+	if c := bytes.Compare(a.IP.To16(), b.IP.To16()); c != 0 {
+		return c
+	}
+	return strings.Compare(a.Zone, b.Zone)
 }
 
 // toYAML, fromYAML, toJSON and fromJSON come from Helm (pkg/engine/funcs.go),
@@ -2092,29 +2177,124 @@ func toYAML(v interface{}) (string, error) {
 }
 
 func toYAMLWithLimit(v interface{}, limit int, state *ReleaseState) (string, error) {
-	size, err := checkContainerValueSize("toYaml", v, 0, 0, limit)
+	size, err := checkContainerValueSize(fnToYAML, v, 0, 0, limit)
 	if err != nil {
 		return "", err
 	}
-	if err := state.chargeScan("toYaml", size); err != nil {
+	if err := state.chargeScan(fnToYAML, size); err != nil {
 		return "", err
 	}
-	if err := state.chargeAlloc("toYaml", size); err != nil {
+	if err := state.chargeAlloc(fnToYAML, size); err != nil {
 		return "", err
 	}
-	data, err := yaml.Marshal(v)
+	jsonW := &limitedBytesWriter{limit: limit*2 + 4096 + 1, reportLimit: limit, name: fnToYAML}
+	jsonEnc := json.NewEncoder(jsonW)
+	jsonEnc.SetEscapeHTML(false)
+	if err := jsonEnc.Encode(v); err != nil {
+		if jsonW.err != nil {
+			return "", jsonW.err
+		}
+		if errors.Is(err, ErrLimit) {
+			return "", err
+		}
+		return "", shownf("toYaml: unable to marshal value")
+	}
+	yamlObj, err := decodeJSONValueForYAML(jsonW.buf.Bytes())
 	if err != nil {
 		return "", shownf("toYaml: unable to marshal value")
 	}
-	if len(data) > limit {
-		return "", textResultLimitFor("toYaml", limit)
+	jsonW = nil
+	yamlW := &limitedBytesWriter{limit: limit + 1, reportLimit: limit, name: fnToYAML}
+	yamlEnc := yamlv2.NewEncoder(yamlW)
+	if err := yamlEnc.Encode(yamlObj); err != nil {
+		if yamlW.err != nil {
+			return "", yamlW.err
+		}
+		return "", shownf("toYaml: unable to marshal value")
 	}
-	if extra := len(data) - size; extra > 0 {
-		if err := state.chargeAlloc("toYaml", extra); err != nil {
+	if err := yamlEnc.Close(); err != nil {
+		if yamlW.err != nil {
+			return "", yamlW.err
+		}
+		return "", shownf("toYaml: unable to marshal value")
+	}
+	out := strings.TrimSuffix(yamlW.buf.String(), "\n")
+	if len(out) > limit {
+		return "", textResultLimitFor(fnToYAML, limit)
+	}
+	if extra := len(out) - size; extra > 0 {
+		if err := state.chargeAlloc(fnToYAML, extra); err != nil {
 			return "", err
 		}
 	}
-	return strings.TrimSuffix(string(data), "\n"), nil
+	return out, nil
+}
+
+func decodeJSONValueForYAML(data []byte) (interface{}, error) {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.UseNumber()
+	return readJSONTokenForYAML(dec, 0)
+}
+
+func readJSONTokenForYAML(dec *json.Decoder, depth int) (interface{}, error) {
+	if depth > maxTemplateDepth+2 {
+		return nil, &limitError{msg: fmt.Sprintf("toYaml: value exceeds the maximum nesting depth of %d", maxTemplateDepth)}
+	}
+	tok, err := dec.Token()
+	if err != nil {
+		return nil, err
+	}
+	switch v := tok.(type) {
+	case json.Delim:
+		switch v {
+		case '{':
+			m := make(map[string]interface{})
+			for dec.More() {
+				kt, err := dec.Token()
+				if err != nil {
+					return nil, err
+				}
+				key, ok := kt.(string)
+				if !ok {
+					return nil, errors.New("non-string JSON object key")
+				}
+				val, err := readJSONTokenForYAML(dec, depth+1)
+				if err != nil {
+					return nil, err
+				}
+				m[key] = val
+			}
+			if _, err := dec.Token(); err != nil {
+				return nil, err
+			}
+			return m, nil
+		case '[':
+			items := []interface{}{}
+			for dec.More() {
+				item, err := readJSONTokenForYAML(dec, depth+1)
+				if err != nil {
+					return nil, err
+				}
+				items = append(items, item)
+			}
+			if _, err := dec.Token(); err != nil {
+				return nil, err
+			}
+			return items, nil
+		default:
+			return nil, errors.New("unexpected JSON delimiter")
+		}
+	case json.Number:
+		if iv, err := v.Int64(); err == nil {
+			return iv, nil
+		}
+		if uv, err := strconv.ParseUint(v.String(), 10, 64); err == nil {
+			return uv, nil
+		}
+		return v.Float64()
+	default:
+		return v, nil
+	}
 }
 
 // fromYAML converts a YAML document into a map[string]interface{}.
@@ -2148,14 +2328,21 @@ func fromYAML(str string) (map[string]interface{}, error) {
 }
 
 type limitedBytesWriter struct {
-	buf   bytes.Buffer
-	limit int
-	name  string
+	buf         bytes.Buffer
+	limit       int
+	reportLimit int
+	name        string
+	err         error
 }
 
 func (w *limitedBytesWriter) Write(p []byte) (int, error) {
 	if len(p) > w.limit-w.buf.Len() {
-		return 0, textResultLimitFor(w.name, w.limit-1)
+		report := w.reportLimit
+		if report <= 0 {
+			report = w.limit - 1
+		}
+		w.err = textResultLimitFor(w.name, report)
+		return 0, w.err
 	}
 	return w.buf.Write(p)
 }
@@ -2251,7 +2438,8 @@ func imageRedirectWithLimit(url string, scope map[string]interface{}, limit int,
 	if !ok {
 		return nil, shownf("imageRedirect: the scope has no image redirect table, pass the root context ('.' or '$')")
 	}
-	newURL := url
+	cleanURL := v1alpha1.StripOCIScheme(url)
+	newURL := cleanURL
 	var imagePullSecrets []string
 	imagePullPolicy := ""
 	for idx, entry := range table {
@@ -2263,7 +2451,8 @@ func imageRedirectWithLimit(url string, scope map[string]interface{}, limit int,
 		if !ok {
 			return nil, shownf("imageRedirect: entry %d of the image redirect table has no oldPrefix", idx)
 		}
-		if !strings.HasPrefix(url, oldPrefix) {
+		matched, suffix := v1alpha1.MatchOCIRedirectPrefix(cleanURL, oldPrefix)
+		if !matched {
 			continue
 		}
 		newPrefix, err := optionalString(redirect, "newPrefix")
@@ -2271,7 +2460,15 @@ func imageRedirectWithLimit(url string, scope map[string]interface{}, limit int,
 			return nil, shownf("imageRedirect: entry %d of the image redirect table: %v", idx, err)
 		}
 		if newPrefix != "" {
-			newURL = newPrefix + url[len(oldPrefix):]
+			newURL = v1alpha1.StripOCIScheme(newPrefix) + suffix
+			if len(newURL) > limit {
+				return nil, textResultLimitFor("imageRedirect", limit)
+			}
+			if extra := len(newURL) - len(url); extra > 0 {
+				if err := state.chargeAlloc("imageRedirect", extra); err != nil {
+					return nil, err
+				}
+			}
 		}
 		if imagePullPolicy, err = optionalString(redirect, "imagePullPolicy"); err != nil {
 			return nil, shownf("imageRedirect: entry %d of the image redirect table: %v", idx, err)
@@ -2281,9 +2478,9 @@ func imageRedirectWithLimit(url string, scope map[string]interface{}, limit int,
 		}
 		break
 	}
-	repo, tag, err := misc.DecodeImageUrl(newURL)
+	repo, parsedTag, digest, err := misc.DecodeOCIReference(newURL)
 	if err != nil {
-		if newURL != url {
+		if newURL != cleanURL {
 			return nil, shownf("imageRedirect: the redirected image reference is invalid, check the newPrefix of the matching redirect")
 		}
 		return nil, shownf("imageRedirect: the image reference is invalid")
@@ -2292,12 +2489,23 @@ func imageRedirectWithLimit(url string, scope map[string]interface{}, limit int,
 	registry := sa[0]
 	baseRepository := strings.Join(sa[1:], "/")
 
+	outRepo, outTag := repo, parsedTag
+	if digest != "" {
+		if parsedTag != "" {
+			outTag = parsedTag + "@" + digest
+		} else {
+			alg, hex, _ := strings.Cut(digest, ":")
+			outRepo = repo + "@" + alg
+			outTag = hex
+		}
+	}
+
 	return map[string]interface{}{
 		"url":              newURL,
 		"imagePullPolicy":  imagePullPolicy,
 		"imagePullSecrets": imagePullSecrets,
-		"repository":       repo,
-		"tag":              tag,
+		"repository":       outRepo,
+		"tag":              outTag,
 		"registry":         registry,
 		"baseRepository":   baseRepository,
 	}, nil

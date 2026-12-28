@@ -19,6 +19,7 @@ package v1alpha1
 
 import (
 	kubocdv1alpha1 "kubocd/api/v1alpha1"
+	"time"
 
 	"github.com/go-logr/logr"
 	. "github.com/onsi/ginkgo/v2"
@@ -43,12 +44,16 @@ const (
 )
 
 var _ = Describe("Release webhook", func() {
-	DescribeTable("checks spec.protected, then the protection that the status of a deleted Release holds",
-		func(spec *bool, printProtected string, refusal string) {
+	DescribeTable("checks spec.protected, observedGeneration, and computed status protection on delete",
+		func(spec *bool, generation, observed int64, protected bool, printProtected string, refusal string) {
 			release := &kubocdv1alpha1.Release{
-				ObjectMeta: metav1.ObjectMeta{Name: "demo", Namespace: "apps"},
+				ObjectMeta: metav1.ObjectMeta{Name: "demo", Namespace: "apps", Generation: generation},
 				Spec:       kubocdv1alpha1.ReleaseSpec{Protected: spec},
-				Status:     kubocdv1alpha1.ReleaseStatus{Protected: printProtected == "X", PrintProtected: printProtected},
+				Status: kubocdv1alpha1.ReleaseStatus{
+					ObservedGeneration: observed,
+					Protected:          protected,
+					PrintProtected:     printProtected,
+				},
 			}
 			_, err := (&ReleaseCustomValidator{logger: logr.Discard()}).ValidateDelete(ctx, release)
 			if refusal != "" {
@@ -57,15 +62,61 @@ var _ = Describe("Release webhook", func() {
 				Expect(err).NotTo(HaveOccurred())
 			}
 		},
-		Entry("spec true, protection not computed yet", protection(true), "", protectedDemo),
-		Entry("spec true, status protected (control)", protection(true), "X", protectedDemo),
-		Entry("spec false, protection not computed yet", protection(false), "", ""),
-		Entry("spec false, status not computed again since spec was true", protection(false), "X", ""),
-		Entry("spec false, status unprotected (control)", protection(false), "-", ""),
-		Entry("spec unset, protection not computed yet", nil, "", notComputedDemo),
-		Entry("spec unset, status protected", nil, "X", protectedDemo),
-		Entry("spec unset, status unprotected", nil, "-", ""),
+		Entry("spec true, protection not computed yet", protection(true), int64(1), int64(0), false, "", protectedDemo),
+		Entry("spec true, status protected (control)", protection(true), int64(1), int64(1), true, "X", protectedDemo),
+		Entry("spec true, status unprotected (spec authoritative)", protection(true), int64(1), int64(1), false, "-", protectedDemo),
+		Entry("spec false, protection not computed yet", protection(false), int64(1), int64(0), false, "", ""),
+		Entry("spec false, status not computed again since spec was true", protection(false), int64(2), int64(1), true, "X", ""),
+		Entry("spec false, status unprotected (control)", protection(false), int64(1), int64(1), false, "-", ""),
+		Entry("spec unset, protection not computed yet", nil, int64(1), int64(0), false, "", notComputedDemo),
+		Entry("spec unset, status protected", nil, int64(1), int64(1), true, "X", protectedDemo),
+		Entry("spec unset, status unprotected at matching generation", nil, int64(2), int64(2), false, "-", ""),
+		Entry("spec unset, status unprotected from stale generation", nil, int64(2), int64(1), false, "-",
+			"release demo may be protected by its package, and the controller has not computed its protection yet for generation 2 (observed 1): set spec.protected to false to delete it anyway"),
+		Entry("spec unset, status protected from stale generation", nil, int64(2), int64(1), true, "X",
+			"release demo may be protected by its package, and the controller has not computed its protection yet for generation 2 (observed 1): set spec.protected to false to delete it anyway"),
+		Entry("spec unset, inconsistent printProtected marker refused", nil, int64(2), int64(2), false, "?", protectedDemo),
 	)
+
+	It("refuses deleting a Release whose spec generation advanced ahead of status.observedGeneration", func() {
+		release := &kubocdv1alpha1.Release{
+			ObjectMeta: metav1.ObjectMeta{Name: "stale-gen", Namespace: "default"},
+			Spec: kubocdv1alpha1.ReleaseSpec{
+				Package: kubocdv1alpha1.PackageSourceSpec{Repository: "registry.example/packages/demo", Tag: "0.1.0"},
+			},
+		}
+		Expect(k8sClient.Create(ctx, release)).To(Succeed())
+		key := types.NamespacedName{Namespace: "default", Name: "stale-gen"}
+		Expect(k8sClient.Get(ctx, key, release)).To(Succeed())
+		gen1 := release.Generation
+		release.Status = kubocdv1alpha1.ReleaseStatus{
+			ObservedGeneration:        gen1,
+			Protected:                 false,
+			PrintProtected:            "-",
+			HelmReleaseStates:         map[string]kubocdv1alpha1.HelmReleaseState{},
+			Dependencies:              []string{},
+			Roles:                     []string{},
+			WatchedInputConnections:   []kubocdv1alpha1.InputConnectionReference{},
+			EffectiveInputConnections: []kubocdv1alpha1.InputConnectionReference{},
+		}
+		Expect(k8sClient.Status().Update(ctx, release)).To(Succeed())
+
+		// Update spec.package.tag to advance generation ahead of status.observedGeneration.
+		Expect(k8sClient.Get(ctx, key, release)).To(Succeed())
+		release.Spec.Package.Tag = "0.2.0"
+		Expect(k8sClient.Update(ctx, release)).To(Succeed())
+		Expect(k8sClient.Get(ctx, key, release)).To(Succeed())
+		Expect(release.Generation).To(BeNumerically(">", gen1))
+		Expect(release.Status.ObservedGeneration).To(Equal(gen1))
+
+		Expect(k8sClient.Delete(ctx, release)).To(MatchError(ContainSubstring("has not computed its protection yet for generation")))
+
+		// Once controller observes the current generation with PrintProtected "-", deletion succeeds.
+		release.Status.ObservedGeneration = release.Generation
+		Expect(k8sClient.Status().Update(ctx, release)).To(Succeed())
+		Expect(k8sClient.Delete(ctx, release)).To(Succeed())
+		Expect(apierrors.IsNotFound(k8sClient.Get(ctx, key, release))).To(BeTrue())
+	})
 
 	// The suite installs the webhook configurations of config/webhook, and runs
 	// no controller: the status of a Release stays empty.
@@ -143,8 +194,8 @@ var _ = Describe("Release webhook", func() {
 					"spec": map[string]interface{}{"package": map[string]interface{}{
 						"repository": "registry.example/packages/demo", "tag": "0.1.0", "interval": "9999999h"}},
 				}}
-				return apierrors.IsInvalid(k8sClient.Create(ctx, probe))
-			}).Should(BeTrue())
+				return apierrors.IsInvalid(k8sClient.Create(ctx, probe, client.DryRunAll))
+			}).WithTimeout(10 * time.Second).Should(BeTrue())
 		}
 		defer restoreCRD()
 
@@ -157,7 +208,7 @@ var _ = Describe("Release webhook", func() {
 
 		Eventually(func() error {
 			return k8sClient.Create(ctx, release.DeepCopy())
-		}).Should(Succeed())
+		}).WithTimeout(10 * time.Second).Should(Succeed())
 
 		// Upgrade back to the v0.6.0 CRD with CEL duration validation enabled.
 		restoreCRD()

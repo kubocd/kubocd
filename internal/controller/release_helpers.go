@@ -91,8 +91,14 @@ func HandleParametersWithOptions(
 	return parameters, nil
 }
 
+// maxReleaseContexts caps Release.spec.contexts entries to bound per-reconcile API lookups.
+const maxReleaseContexts = 256
+
 // ComputeContext is aimed to be called by this reconciler, but also by the render CLI command
 func ComputeContext(ctx context.Context, k8sClient client.Client, release *kv1alpha1.Release, store configstore.ConfigStore, defaultContext map[string]interface{}) (map[string]interface{}, []kv1alpha1.NamespacedName, ReconcileError) {
+	if len(release.Spec.Contexts) > maxReleaseContexts {
+		return nil, nil, NewReconcileError(fmt.Errorf("spec.contexts exceeds maximum of %d entries", maxReleaseContexts), true, "TooManyContexts")
+	}
 	type contextEntry struct {
 		ref               kv1alpha1.NamespacedName
 		optional          bool
@@ -192,13 +198,6 @@ func clampMinInterval(d metav1.Duration) metav1.Duration {
 	return d
 }
 
-func clampPositiveInterval(d metav1.Duration) metav1.Duration {
-	if d.Duration > 0 && d.Duration < MinReconcileInterval {
-		return metav1.Duration{Duration: MinReconcileInterval}
-	}
-	return d
-}
-
 // GroomRelease is aimed to be called by this reconciler, but also by the render CLI command
 func GroomRelease(release *kv1alpha1.Release, logger logr.Logger, configStore configstore.ConfigStore) {
 	if release.Spec.TargetNamespace == "" {
@@ -220,7 +219,7 @@ func GroomRelease(release *kv1alpha1.Release, logger logr.Logger, configStore co
 	if release.Spec.Debug == nil {
 		release.Spec.Debug = &kv1alpha1.ReleaseDebug{}
 	}
-	if misc.IsZero(release.Spec.Package.Interval) {
+	if release.Spec.Package.Interval.Duration <= 0 {
 		release.Spec.Package.Interval = kv1alpha1.NewDuration(configStore.GetDefaultPackageInterval())
 	} else if release.Spec.Package.Interval.Duration < MinReconcileInterval {
 		release.Spec.Package.Interval = kv1alpha1.NewDuration(MinReconcileInterval)

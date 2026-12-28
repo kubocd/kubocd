@@ -517,6 +517,81 @@ entries:
 	})
 }
 
+func TestPreFirstReadyRapidRevisionsPruneUnservedDigests(t *testing.T) {
+	validPkgYAML := "apiVersion: v1alpha1\nname: demo\ntag: 0.1.0\nmodules:\n  - name: main\n    source:\n      local:\n        path: ./chart\n"
+	validStatusYAML := "apiVersion: v1alpha1\nchartByModule:\n  main:\n    name: demo\n    version: 1.0.0\n"
+	bigChart := makeTestChartArchive(t, "demo", 8192)
+	archive := buildPackageTgz(t, []testarchive.Entry{
+		{Name: "original.yaml", Data: validPkgYAML},
+		{Name: "status.yaml", Data: validStatusYAML},
+		{Name: "demo-1.0.0.tgz", Data: string(bigChart)},
+	})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write(archive)
+	}))
+	t.Cleanup(srv.Close)
+
+	d := digest.FromBytes(archive).String()
+	tb := newReleaseTestbed(t, validPkgYAML, "", "")
+	_ = os.RemoveAll(filepath.Join(tb.reconciler.ServerRoot, "hr"))
+	_ = os.RemoveAll(filepath.Join(tb.reconciler.ServerRoot, "meta"))
+	hr := &sourcev1.HelmRepository{ObjectMeta: metav1.ObjectMeta{Name: fmt.Sprintf(HelmRepositoryNameFormat, "demo"), Namespace: sourceOwnerNamespace}}
+	if err := tb.client.Delete(context.Background(), hr); err != nil {
+		t.Fatal(err)
+	}
+	ociKey := types.NamespacedName{Namespace: sourceOwnerNamespace, Name: fmt.Sprintf(OciRepositoryNameFormat, "demo")}
+	oci := &sourcev1.OCIRepository{}
+	if err := tb.client.Get(context.Background(), ociKey, oci); err != nil {
+		t.Fatal(err)
+	}
+	oci.Status.Artifact = &meta.Artifact{
+		Revision:       "0.1.0@sha256:" + strings.Repeat("1", 64),
+		Digest:         d,
+		Path:           "demo.tgz",
+		URL:            srv.URL + "/demo.tgz",
+		LastUpdateTime: metav1.Now(),
+	}
+	if err := tb.client.Update(context.Background(), oci); err != nil {
+		t.Fatal(err)
+	}
+	tb.reconciler.Fetcher = NewPackageFetcher(DefaultPackageLimits, 0, "")
+	tb.reconciler.MaxServerPublishedBytes = int64(len(bigChart))*2 + 4096
+
+	for i, ch := range []string{"1", "2", "3", "4", "5"} {
+		rev := fmt.Sprintf("0.%d.0@sha256:%s", i+1, strings.Repeat(ch, 64))
+		if err := tb.client.Get(context.Background(), ociKey, oci); err != nil {
+			t.Fatal(err)
+		}
+		oci.Status.Artifact.Revision = rev
+		if err := tb.client.Update(context.Background(), oci); err != nil {
+			t.Fatal(err)
+		}
+		rec := tb.reconcile(t)
+		if rec.err != nil {
+			t.Fatalf("revision %d reconcile returned error: %v (status=%q)", i+1, rec.err, rec.status)
+		}
+		rel := demoRelease(t, tb)
+		if rel.Status.Phase != kv1alpha1.ReleasePhaseWaitHelmRepo {
+			t.Fatalf("revision %d phase=%q msg=%q, want WAIT_HELM_REPO", i+1, rel.Status.Phase, rel.Status.Message)
+		}
+	}
+
+	relHRDir := filepath.Join(tb.reconciler.ServerRoot, "hr", sourceOwnerNamespace, "demo")
+	entries, err := os.ReadDir(relHRDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	digestDirs := 0
+	for _, e := range entries {
+		if e.IsDir() && isDigestDirName(e.Name()) {
+			digestDirs++
+		}
+	}
+	if digestDirs > 2 {
+		t.Fatalf("expected at most 2 digest directories on disk after 5 pre-first-Ready revisions, got %d", digestDirs)
+	}
+}
+
 func verifyRevision2Prune(t *testing.T, tb *releaseTestbed, oldPubDir string) {
 	t.Helper()
 	const rev2 = "0.2.0@sha256:fedcba9876543210fedcba9876543210"

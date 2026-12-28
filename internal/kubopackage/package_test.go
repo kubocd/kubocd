@@ -18,10 +18,12 @@ package kubopackage
 
 import (
 	"fmt"
+	kv1alpha1 "kubocd/api/v1alpha1"
 	"kubocd/internal/tmpl"
 	"strings"
 	"testing"
 
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/yaml"
 )
 
@@ -146,5 +148,61 @@ modules:
 				t.Fatalf("got error %v, want %q", err, want)
 			}
 		})
+	}
+}
+
+func TestConditionalEmptyRolesAndDependenciesReturnNonNilSlices(t *testing.T) {
+	pck := groomedPackage(t, `
+apiVersion: v1alpha1
+name: demo
+tag: 0.1.0
+roles: "{{- if false }}\n- x\n{{- end }}"
+dependencies: "{{- if false }}\n- y\n{{- end }}"
+outputs: "{{- if false }}\n- name: out\n  contract: db\n{{- end }}"
+inputs: "{{- if false }}\n- contract: db\n{{- end }}"
+provisioners: "{{- if false }}\n- name: prov\n  contract: db\n  namespaces: [tenant-a]\n{{- end }}"
+modules:
+  - name: main
+    dependsOn: "{{- if false }}\n- other\n{{- end }}"
+    values: "{{- if false }}\nfoo: bar\n{{- end }}"
+    source:
+      helmRepository:
+        url: https://example.com/charts
+        chart: demo
+        version: 1.0.0
+`)
+	release := &kv1alpha1.Release{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "cond-ns", Name: "cond-rel"},
+	}
+	model := renderModel(t, release)
+	rendered, err := pck.Render(model, release)
+	if err != nil {
+		t.Fatalf("Render failed: %v", err)
+	}
+	if rendered.Roles == nil || len(rendered.Roles) != 0 {
+		t.Fatalf("Roles = %#v, want non-nil empty slice", rendered.Roles)
+	}
+	if rendered.Dependencies == nil || len(rendered.Dependencies) != 0 {
+		t.Fatalf("Dependencies = %#v, want non-nil empty slice", rendered.Dependencies)
+	}
+	if rendered.Outputs == nil || len(rendered.Outputs) != 0 {
+		t.Fatalf("Outputs = %#v, want non-nil empty slice", rendered.Outputs)
+	}
+	if rendered.Provisioners == nil || len(rendered.Provisioners) != 0 {
+		t.Fatalf("Provisioners = %#v, want non-nil empty slice", rendered.Provisioners)
+	}
+	mod := rendered.ModuleRenderedByName["main"]
+	if mod.DependsOn == nil || len(mod.DependsOn) != 0 {
+		t.Fatalf("module DependsOn = %#v, want non-nil empty slice", mod.DependsOn)
+	}
+	if mod.Values == nil || len(mod.Values) != 0 {
+		t.Fatalf("module Values = %#v, want non-nil empty map", mod.Values)
+	}
+	inputs, err := pck.RenderInputs(model, release.Namespace)
+	if err != nil {
+		t.Fatalf("RenderInputs failed: %v", err)
+	}
+	if inputs == nil || len(inputs) != 0 {
+		t.Fatalf("Inputs = %#v, want non-nil empty slice", inputs)
 	}
 }

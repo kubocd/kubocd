@@ -19,6 +19,8 @@ package kuboschema
 import (
 	"fmt"
 	"kubocd/internal/misc"
+	"maps"
+	"slices"
 )
 
 func Defaulter(schema KuboSchema) (map[string]interface{}, error) {
@@ -71,7 +73,8 @@ func defaulterHandleNode(path string, node map[string]interface{}, depth int, no
 			return nil, fmt.Errorf("node '%s': properties is not a map", path)
 		}
 		result := make(map[string]interface{})
-		for k, v := range propertiesMap {
+		for _, k := range slices.Sorted(maps.Keys(propertiesMap)) {
+			v := propertiesMap[k]
 			property, ok := v.(map[string]interface{})
 			if !ok {
 				return nil, fmt.Errorf("node '%s': properties is not a map", path)
@@ -111,7 +114,8 @@ func cloneDefaultValue(val interface{}, depth int, nodes *int) (interface{}, err
 	switch v := val.(type) {
 	case map[string]interface{}:
 		out := make(map[string]interface{}, len(v))
-		for k, item := range v {
+		for _, k := range slices.Sorted(maps.Keys(v)) {
+			item := v[k]
 			*nodes++
 			if *nodes > MaxSchemaNodes {
 				return nil, fmt.Errorf("schema exceeds maximum node limit of %d", MaxSchemaNodes)

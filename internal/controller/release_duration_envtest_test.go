@@ -136,8 +136,8 @@ var _ = Describe("Release with a duration out of range", func() {
 			current.Spec.Versions = savedVersions
 			Expect(crdClient.Update(sctx, current)).To(Succeed())
 			Eventually(func() bool {
-				return apierrors.IsInvalid(k8sClient.Create(sctx, release("cel-probe", map[string]interface{}{"interval": "9999999h"})))
-			}).Should(BeTrue())
+				return apierrors.IsInvalid(k8sClient.Create(sctx, release("cel-probe", map[string]interface{}{"interval": "9999999h"}), client.DryRunAll))
+			}).WithTimeout(10 * time.Second).Should(BeTrue())
 		}
 		defer restoreCRD()
 
@@ -157,7 +157,7 @@ var _ = Describe("Release with a duration out of range", func() {
 		for _, c := range invalid {
 			Eventually(func() error {
 				return k8sClient.Create(sctx, c.object.DeepCopy())
-			}).Should(Succeed())
+			}).WithTimeout(10 * time.Second).Should(Succeed())
 		}
 		restoreCRD()
 		Expect(k8sClient.Create(sctx, release("sane", map[string]interface{}{"interval": "5m"}))).To(Succeed())

@@ -46,9 +46,10 @@ type ContextReconciler struct {
 
 // Just a container to avoid messy parameters passing
 type contextOperation struct {
-	ctx      context.Context
-	logger   logr.Logger
-	kcontext *kv1alpha1.Context
+	ctx        context.Context
+	logger     logr.Logger
+	kcontext   *kv1alpha1.Context
+	prevStatus *kv1alpha1.ContextStatus
 }
 
 // +kubebuilder:rbac:groups=kubocd.kubotal.io,resources=contexts,verbs=get;list;watch
@@ -82,14 +83,16 @@ func (r *ContextReconciler) reconcile2(ctx context.Context, req ctrl.Request, lo
 	read := kcontext.Status.DeepCopy()
 
 	op := &contextOperation{
-		ctx:      ctx,
-		logger:   logger,
-		kcontext: kcontext,
+		ctx:        ctx,
+		logger:     logger,
+		kcontext:   kcontext,
+		prevStatus: read,
 	}
 
 	// We have nothing to cleanup with this kind. So no need to setup a finalizer
 	rErr := groomContext(kcontext, logger)
 	if rErr != nil {
+		kcontext.Status.Parents = ""
 		return r.reportError(op, rErr)
 	}
 	if len(kcontext.Spec.Parents) == 0 {
@@ -124,6 +127,10 @@ func (r *ContextReconciler) reconcile2(ctx context.Context, req ctrl.Request, lo
 		base := make(map[string]interface{})
 		for _, parent := range kcontext.Spec.Parents {
 			parentContext, ok := fetchedParents[parent]
+			if ok && parentContext == nil {
+				// Negatively cached NotFound from parentCycle.
+				return r.reportError(op, NewReconcileError(fmt.Errorf("parent '%s' not found or not accessible", parent.String()), true, "MissingParent"))
+			}
 			if !ok {
 				parentContext = &kv1alpha1.Context{}
 				err = r.Get(ctx, parent.ToObjectKey(), parentContext)
@@ -170,6 +177,7 @@ func (r *ContextReconciler) reconcile2(ctx context.Context, req ctrl.Request, lo
 }
 
 const (
+	maxContextParents      = 256
 	maxContextParentDepth  = 32
 	maxContextVisitedNodes = 256
 )
@@ -217,7 +225,8 @@ func parentCycle(ctx context.Context, reader client.Reader, kcontext *kv1alpha1.
 			}
 			switch colors[parent] {
 			case colorVisited:
-				if cachedCtx := fetched[parent]; cachedCtx != nil && !cachedCtx.AllowsNamespace(childNamespace) {
+				cachedCtx := fetched[parent]
+				if cachedCtx == nil || !cachedCtx.AllowsNamespace(childNamespace) {
 					continue
 				}
 				subHeight := maxBelow[parent]
@@ -243,6 +252,8 @@ func parentCycle(ctx context.Context, reader client.Reader, kcontext *kv1alpha1.
 				parentContext = &kv1alpha1.Context{}
 				if err := reader.Get(ctx, parent.ToObjectKey(), parentContext); err != nil {
 					if errors.IsNotFound(err) {
+						fetched[parent] = nil
+						colors[parent] = colorVisited
 						continue
 					}
 					walkErr = fmt.Errorf("could not get parent '%s': %s", parent.String(), apiError(err))
@@ -250,8 +261,12 @@ func parentCycle(ctx context.Context, reader client.Reader, kcontext *kv1alpha1.
 				}
 				fetched[parent] = parentContext
 			}
-			if !parentContext.AllowsNamespace(childNamespace) {
+			if parentContext == nil || !parentContext.AllowsNamespace(childNamespace) {
 				continue
+			}
+			if len(parentContext.Spec.Parents) > maxContextParents {
+				walkErr = fmt.Errorf("parent '%s' exceeds maximum of %d parents: %w", parent.String(), maxContextParents, errContextParentLimit)
+				return true, 0
 			}
 			colors[parent] = colorVisiting
 			path = append(path, parent)
@@ -293,6 +308,9 @@ func groomContext(kcontext *kv1alpha1.Context, logger logr.Logger) ReconcileErro
 	if err := kv1alpha1.ValidateAllowedNamespaces(kcontext.Spec.AllowedNamespaces); err != nil {
 		return NewReconcileError(err, true, "InvalidAllowedNamespaces")
 	}
+	if len(kcontext.Spec.Parents) > maxContextParents {
+		return NewReconcileError(fmt.Errorf("spec.parents exceeds maximum of %d entries", maxContextParents), true, "TooManyParents")
+	}
 	for i := range kcontext.Spec.Parents {
 		child := &kcontext.Spec.Parents[i]
 		if child.Namespace == "" {
@@ -315,16 +333,20 @@ func groomContext(kcontext *kv1alpha1.Context, logger logr.Logger) ReconcileErro
 // If error is 'fatal', this means it is due to something which can't be fixed with retry (i.e: invalid image).
 // In such case, set status.phase = ERROR, clear any stale merged status.context, log and don't retry.
 func (r *ContextReconciler) reportError(op *contextOperation, rErr ReconcileError) (ctrl.Result, error) {
-	force := false
+	statusChanged := op.prevStatus == nil ||
+		op.prevStatus.Phase != kv1alpha1.ContextPhaseError ||
+		op.prevStatus.Parents != op.kcontext.Status.Parents ||
+		op.prevStatus.Context != nil
+	force := op.kcontext.Status.Context != nil ||
+		(op.prevStatus != nil && op.prevStatus.Parents != op.kcontext.Status.Parents)
 	if op.kcontext.Status.Context != nil {
 		op.kcontext.Status.Context = nil
-		force = true
 	}
 	err2 := r.updatePhase(op, kv1alpha1.ContextPhaseError, force)
 	if err2 != nil {
 		return ctrl.Result{}, rErr // Will retry
 	}
-	if rErr.GetEventReason() != "" && rErr.GetBaseError() != nil {
+	if rErr.GetEventReason() != "" && rErr.GetBaseError() != nil && (rErr.GetEventReason() != "MissingParent" || statusChanged) {
 		r.Event(op.kcontext, "Warning", rErr.GetEventReason(), truncateStatusMessage(rErr.Error()))
 	}
 	if rErr.IsFatal() {

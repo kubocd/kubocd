@@ -119,6 +119,8 @@ func (r *ClaimReconciler) bindingError(ctx context.Context, claim *kv1alpha1.Cla
 		return fmt.Sprintf("contract '%s' not found", connection.Spec.Contract), nil
 	} else if contract.GetStatusPhase() != kv1alpha1.ContractPhaseReady {
 		return fmt.Sprintf("contract '%s' is not ready", claim.Spec.Contract), nil
+	} else if connection.Status.ContractGeneration != contract.GetGeneration() {
+		return fmt.Sprintf("connection '%s' has not observed the current generation of contract '%s'", name, claim.Spec.Contract), nil
 	}
 	defaults, _, _, err := resolveContract(contract)
 	if err != nil {

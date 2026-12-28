@@ -25,6 +25,7 @@ import (
 	"kubocd/internal/misc"
 	"strings"
 
+	fluxmeta "github.com/fluxcd/pkg/apis/meta"
 	sourcev1 "github.com/fluxcd/source-controller/api/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
@@ -70,6 +71,49 @@ func (*releaseProviderNotAllowedError) Error() string {
 // errReleaseProviderNotAllowed is the sentinel for unredirected non-generic OCI providers when executionIdentity is set.
 var errReleaseProviderNotAllowed = &releaseProviderNotAllowedError{}
 
+// releaseCustomTransportNotAllowedError identifies Release-defined TLS or proxy transport overrides
+// rejected under --restrictPackageSources without a matching packageRedirect.
+type releaseCustomTransportNotAllowedError struct{}
+
+// Error returns the fixed policy diagnostic without leaking repository or secret data.
+func (*releaseCustomTransportNotAllowedError) Error() string {
+	return "release-defined certSecretRef and proxySecretRef are not permitted when --restrictPackageSources is enabled without a matching packageRedirect"
+}
+
+// errReleaseCustomTransportNotAllowed is the sentinel for unredirected certSecretRef or proxySecretRef under --restrictPackageSources.
+var errReleaseCustomTransportNotAllowed = &releaseCustomTransportNotAllowedError{}
+
+// invalidPackageSourceError wraps malformed package repository or tag values so reconciliation
+// fails closed without infinite retry loops.
+type invalidPackageSourceError struct {
+	err error
+}
+
+func (e *invalidPackageSourceError) Error() string { return e.err.Error() }
+func (e *invalidPackageSourceError) Unwrap() error { return e.err }
+
+func newInvalidPackageSourceError(format string, err error) error {
+	return &invalidPackageSourceError{err: fmt.Errorf(format, err)}
+}
+
+func ociRepositoryPolicyError(err error) ReconcileError {
+	var invalidSrc *invalidPackageSourceError
+	switch {
+	case errors.As(err, &invalidSrc):
+		return NewReconcileError(invalidSrc, true, "InvalidPackageSource")
+	case errors.Is(err, errReleaseInsecureSource):
+		return NewReconcileError(errReleaseInsecureSource, true, "ReleaseInsecureSource")
+	case errors.Is(err, errReleaseProviderNotAllowed):
+		return NewReconcileError(errReleaseProviderNotAllowed, true, "ReleaseProviderNotAllowed")
+	case errors.Is(err, errReleaseCustomTransportNotAllowed):
+		return NewReconcileError(errReleaseCustomTransportNotAllowed, true, "ReleaseCustomTransportNotAllowed")
+	case errors.Is(err, errPackageSourceNotAllowed):
+		return NewReconcileError(errPackageSourceNotAllowed, true, "PackageSourceNotAllowed")
+	default:
+		return nil
+	}
+}
+
 // +kubebuilder:rbac:groups=source.toolkit.fluxcd.io,resources=ocirepositories,verbs=get;list;watch;create;patch;delete
 
 // handleOciRepository returns the OCIRepository of the Release once ready, or
@@ -87,14 +131,8 @@ func (r *ReleaseReconciler) handleOciRepository(op *releaseOperation) (*sourcev1
 		op.logger.V(0).Info("Will create associated OCIRepository", "name", op.ociRepositoryName, "namespace", op.release.Namespace)
 		err := r.createOciRepository(op, global.PackageContentMediaType, sourcev1.OCILayerExtract)
 		if err != nil {
-			if errors.Is(err, errReleaseInsecureSource) {
-				return nil, "", NewReconcileError(errReleaseInsecureSource, true, "ReleaseInsecureSource")
-			}
-			if errors.Is(err, errReleaseProviderNotAllowed) {
-				return nil, "", NewReconcileError(errReleaseProviderNotAllowed, true, "ReleaseProviderNotAllowed")
-			}
-			if errors.Is(err, errPackageSourceNotAllowed) {
-				return nil, "", NewReconcileError(errPackageSourceNotAllowed, true, "PackageSourceNotAllowed")
+			if policyErr := ociRepositoryPolicyError(err); policyErr != nil {
+				return nil, "", policyErr
 			}
 			return nil, "", NewReconcileError(err, false, "OCIRepositoryCreateFailed")
 		}
@@ -106,16 +144,14 @@ func (r *ReleaseReconciler) handleOciRepository(op *releaseOperation) (*sourcev1
 			return nil, "", NewReconcileError(fmt.Errorf("OCIRepository '%s' exists and is not controlled by this Release", op.ociRepositoryName),
 				false, "OCIRepositoryOwner")
 		}
+		if !ociRepository.DeletionTimestamp.IsZero() {
+			// Its deletion, once Flux removes its finalizer, reconciles the Release again
+			return nil, waitOciRepository, nil
+		}
 		changed, err := r.patchOciRepository(op, ociRepository, global.PackageContentMediaType, sourcev1.OCILayerExtract)
 		if err != nil {
-			if errors.Is(err, errReleaseInsecureSource) {
-				return nil, "", NewReconcileError(errReleaseInsecureSource, true, "ReleaseInsecureSource")
-			}
-			if errors.Is(err, errReleaseProviderNotAllowed) {
-				return nil, "", NewReconcileError(errReleaseProviderNotAllowed, true, "ReleaseProviderNotAllowed")
-			}
-			if errors.Is(err, errPackageSourceNotAllowed) {
-				return nil, "", NewReconcileError(errPackageSourceNotAllowed, true, "PackageSourceNotAllowed")
+			if policyErr := ociRepositoryPolicyError(err); policyErr != nil {
+				return nil, "", policyErr
 			}
 			return nil, "", NewReconcileError(err, false, "OCIRepositoryPatchFailed")
 		}
@@ -207,67 +243,261 @@ func PopulateOciRepository(
 	if err := ValidateExecutionIdentity(options.ExecutionIdentity); err != nil {
 		return err
 	}
-	var packageRedirectSpec *kv1alpha1.PackageRedirectSpec
-	newUrl := fmt.Sprintf("%s:%s", release.Spec.Package.Repository, release.Spec.Package.Tag)
-	if configStore != nil {
-		packageRedirectSpec, newUrl = configStore.GetPackageRedirect(newUrl)
+	normRepo, packageRedirectSpec, newUrl, err := resolvePackageRedirect(release, configStore)
+	if err != nil {
+		return err
 	}
+	candidate := ociRepository.Spec
 	if packageRedirectSpec != nil {
-		repo, tag, err := misc.DecodeImageUrl(newUrl)
+		normRedirectRepo, tag, digest, err := parseRedirectTarget(newUrl)
 		if err != nil {
-			return fmt.Errorf("invalid OCI repository URL: %w", err)
+			return err
 		}
-		ociRepository.Spec.URL = fmt.Sprintf("oci://%s", repo)
-		ociRepository.Spec.Reference = &sourcev1.OCIRepositoryRef{
-			Tag: tag,
+		candidate.URL = fmt.Sprintf("oci://%s", normRedirectRepo)
+		candidate.Reference = &sourcev1.OCIRepositoryRef{
+			Tag:    tag,
+			Digest: digest,
 		}
-		ociRepository.Spec.Provider = packageRedirectSpec.Provider
-		ociRepository.Spec.SecretRef = packageRedirectSpec.SecretRef
-		ociRepository.Spec.Verify = packageRedirectSpec.Verify
-		if ociRepository.Spec.Verify == nil && !options.AllowRedirectVerifyDrop {
-			ociRepository.Spec.Verify = release.Spec.Package.Verify
+		candidate.Provider = packageRedirectSpec.Provider
+		candidate.SecretRef = packageRedirectSpec.SecretRef
+		candidate.Verify = packageRedirectSpec.Verify
+		if candidate.Verify == nil && !options.AllowRedirectVerifyDrop {
+			candidate.Verify = release.Spec.Package.Verify
 		}
-		ociRepository.Spec.ServiceAccountName = packageRedirectSpec.ServiceAccountName
-		ociRepository.Spec.CertSecretRef = packageRedirectSpec.CertSecretRef
-		ociRepository.Spec.ProxySecretRef = packageRedirectSpec.ProxySecretRef
-		ociRepository.Spec.Interval = clampPositiveInterval(packageRedirectSpec.Interval.MetaV1())
-		ociRepository.Spec.Timeout = packageRedirectSpec.Timeout.MetaV1Ptr()
-		ociRepository.Spec.Ignore = packageRedirectSpec.Ignore
-		ociRepository.Spec.Insecure = packageRedirectSpec.Insecure
-		ociRepository.Spec.Suspend = packageRedirectSpec.Suspend
+		candidate.ServiceAccountName = packageRedirectSpec.ServiceAccountName
+		candidate.CertSecretRef = packageRedirectSpec.CertSecretRef
+		candidate.ProxySecretRef = packageRedirectSpec.ProxySecretRef
+		if packageRedirectSpec.Interval.Duration <= 0 {
+			candidate.Interval = clampMinInterval(release.Spec.Package.Interval.MetaV1())
+		} else {
+			candidate.Interval = clampMinInterval(packageRedirectSpec.Interval.MetaV1())
+		}
+		candidate.Timeout = packageRedirectSpec.Timeout.MetaV1Ptr()
+		candidate.Ignore = packageRedirectSpec.Ignore
+		candidate.Insecure = packageRedirectSpec.Insecure
+		candidate.Suspend = packageRedirectSpec.Suspend
 	} else {
+		if _, _, _, err := misc.DecodeOCIReference(normRepo + ":" + release.Spec.Package.Tag); err != nil {
+			return newInvalidPackageSourceError("invalid OCI package repository: %w", err)
+		}
 		if release.Spec.Package.Insecure && !options.AllowReleaseInsecureSource {
 			return errReleaseInsecureSource
 		}
 		if options.ExecutionIdentity != "" && release.Spec.Package.Provider != "" && release.Spec.Package.Provider != sourcev1.GenericOCIProvider {
 			return errReleaseProviderNotAllowed
 		}
-		ociRepository.Spec.URL = fmt.Sprintf("oci://%s", release.Spec.Package.Repository)
-		ociRepository.Spec.Reference = &sourcev1.OCIRepositoryRef{
+		if options.RestrictPackageSources && (release.Spec.Package.CertSecretRef != nil || release.Spec.Package.ProxySecretRef != nil) {
+			return errReleaseCustomTransportNotAllowed
+		}
+		candidate.URL = fmt.Sprintf("oci://%s", normRepo)
+		candidate.Reference = &sourcev1.OCIRepositoryRef{
 			Tag: release.Spec.Package.Tag,
 		}
-		ociRepository.Spec.Provider = release.Spec.Package.Provider
-		ociRepository.Spec.SecretRef = release.Spec.Package.SecretRef
-		ociRepository.Spec.Verify = release.Spec.Package.Verify
-		ociRepository.Spec.ServiceAccountName = release.Spec.Package.ServiceAccountName
-		ociRepository.Spec.CertSecretRef = release.Spec.Package.CertSecretRef
-		ociRepository.Spec.ProxySecretRef = release.Spec.Package.ProxySecretRef
-		ociRepository.Spec.Interval = clampMinInterval(release.Spec.Package.Interval.MetaV1())
-		ociRepository.Spec.Timeout = release.Spec.Package.Timeout.MetaV1Ptr()
-		ociRepository.Spec.Ignore = release.Spec.Package.Ignore
-		ociRepository.Spec.Insecure = release.Spec.Package.Insecure
-		ociRepository.Spec.Suspend = release.Spec.Package.Suspend
+		candidate.Provider = release.Spec.Package.Provider
+		candidate.SecretRef = release.Spec.Package.SecretRef
+		candidate.Verify = release.Spec.Package.Verify
+		candidate.ServiceAccountName = release.Spec.Package.ServiceAccountName
+		candidate.CertSecretRef = release.Spec.Package.CertSecretRef
+		candidate.ProxySecretRef = release.Spec.Package.ProxySecretRef
+		candidate.Interval = clampMinInterval(release.Spec.Package.Interval.MetaV1())
+		candidate.Timeout = release.Spec.Package.Timeout.MetaV1Ptr()
+		candidate.Ignore = release.Spec.Package.Ignore
+		candidate.Insecure = release.Spec.Package.Insecure
+		candidate.Suspend = release.Spec.Package.Suspend
 	}
 	if options.RestrictPackageSources {
-		finalRepo := strings.TrimPrefix(ociRepository.Spec.URL, "oci://")
+		finalRepo := strings.TrimPrefix(candidate.URL, "oci://")
 		if configStore == nil || !configStore.IsPackageSourceAllowed(finalRepo) {
 			return errPackageSourceNotAllowed
 		}
 	}
-	//ociRepository.Spec.LayerSelector = nil // Wll take the first one
-	ociRepository.Spec.LayerSelector = &sourcev1.OCILayerSelector{
+	candidate.LayerSelector = &sourcev1.OCILayerSelector{
 		MediaType: mediaType,
 		Operation: ociOperation,
+	}
+	ociRepository.Spec = candidate
+	return nil
+}
+
+func resolvePackageRedirect(
+	release *kv1alpha1.Release, store configstore.ConfigStore,
+) (normRepo string, redirectSpec *kv1alpha1.PackageRedirectSpec, newUrl string, err error) {
+	normRepo, err = kv1alpha1.NormalizePackageSource(release.Spec.Package.Repository)
+	if err != nil {
+		return "", nil, "", newInvalidPackageSourceError("invalid OCI package repository: %w", err)
+	}
+	if err := kv1alpha1.ValidateOCITag(release.Spec.Package.Tag); err != nil {
+		return "", nil, "", newInvalidPackageSourceError("invalid OCI package tag: %w", err)
+	}
+	newUrl = normRepo + ":" + release.Spec.Package.Tag
+	if store != nil {
+		redirectSpec, newUrl = store.GetPackageRedirect(newUrl)
+	}
+	return normRepo, redirectSpec, newUrl, nil
+}
+
+func parseRedirectTarget(newUrl string) (normRepo, tag, digest string, err error) {
+	repo, tag, digest, err := misc.DecodeOCIReference(newUrl)
+	if err != nil {
+		return "", "", "", newInvalidPackageSourceError("invalid OCI repository URL: %w", err)
+	}
+	normRepo, err = kv1alpha1.NormalizePackageSource(repo)
+	if err != nil {
+		return "", "", "", newInvalidPackageSourceError("invalid redirected OCI repository URL: %w", err)
+	}
+	if tag != "" {
+		if err := kv1alpha1.ValidateOCITag(tag); err != nil {
+			return "", "", "", newInvalidPackageSourceError("invalid redirected OCI tag: %w", err)
+		}
+	}
+	return normRepo, tag, digest, nil
+}
+
+// redirectAppliesToExisting verifies that existing actually points to the resolved redirect
+// target repository (and pinned digest, when present) before exempting redirect-granted
+// transport, provider, or insecure settings during early sanitization.
+func redirectAppliesToExisting(
+	release *kv1alpha1.Release, store configstore.ConfigStore, existing *sourcev1.OCIRepository,
+) *kv1alpha1.PackageRedirectSpec {
+	_, redirectSpec, newUrl, err := resolvePackageRedirect(release, store)
+	if err != nil || redirectSpec == nil {
+		return nil
+	}
+	normRedirectRepo, _, digest, err := parseRedirectTarget(newUrl)
+	if err != nil {
+		return nil
+	}
+	if kv1alpha1.LowercaseOCIHost(kv1alpha1.StripOCIScheme(existing.Spec.URL)) != normRedirectRepo {
+		return nil
+	}
+	if digest != "" && (existing.Spec.Reference == nil || existing.Spec.Reference.Digest != digest) {
+		return nil
+	}
+	return redirectSpec
+}
+
+func localObjRefEqual(a, b *fluxmeta.LocalObjectReference) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return a.Name == b.Name
+}
+
+type ociSanitization struct {
+	clearInsecure bool
+	clearCert     bool
+	clearProxy    bool
+	setSuspend    bool
+}
+
+func (s ociSanitization) needed() bool {
+	return s.clearInsecure || s.clearCert || s.clearProxy || s.setSuspend
+}
+
+func evaluateOciSanitization(
+	opts OCIRepositoryOptions,
+	store configstore.ConfigStore,
+	existing *sourcev1.OCIRepository,
+	redirectSpec *kv1alpha1.PackageRedirectSpec,
+	populateErr error,
+) ociSanitization {
+	redirectInsecure := redirectSpec != nil && redirectSpec.Insecure
+	clearInsecure := existing.Spec.Insecure &&
+		((!opts.AllowReleaseInsecureSource && !redirectInsecure) || errors.Is(populateErr, errReleaseInsecureSource))
+
+	disallowedProvider := opts.ExecutionIdentity != "" &&
+		existing.Spec.Provider != "" && existing.Spec.Provider != sourcev1.GenericOCIProvider &&
+		(redirectSpec == nil || redirectSpec.Provider != existing.Spec.Provider)
+
+	disallowedSource := opts.RestrictPackageSources &&
+		(store == nil || !store.IsPackageSourceAllowed(kv1alpha1.StripOCIScheme(existing.Spec.URL)))
+
+	clearCert := existing.Spec.CertSecretRef != nil && (errors.Is(populateErr, errReleaseCustomTransportNotAllowed) ||
+		(opts.RestrictPackageSources && (redirectSpec == nil || !localObjRefEqual(existing.Spec.CertSecretRef, redirectSpec.CertSecretRef))))
+
+	clearProxy := existing.Spec.ProxySecretRef != nil && (errors.Is(populateErr, errReleaseCustomTransportNotAllowed) ||
+		(opts.RestrictPackageSources && (redirectSpec == nil || !localObjRefEqual(existing.Spec.ProxySecretRef, redirectSpec.ProxySecretRef))))
+
+	policyFailure := errors.Is(populateErr, errPackageSourceNotAllowed) ||
+		errors.Is(populateErr, errReleaseProviderNotAllowed) ||
+		errors.Is(populateErr, errReleaseCustomTransportNotAllowed) ||
+		disallowedProvider || disallowedSource || clearCert || clearProxy
+
+	return ociSanitization{
+		clearInsecure: clearInsecure,
+		clearCert:     clearCert,
+		clearProxy:    clearProxy,
+		setSuspend:    !existing.Spec.Suspend && policyFailure,
+	}
+}
+
+// sanitizeDisallowedOciRepository suspends or strips disallowed transport fields on a
+// Release-controlled OCIRepository whenever its stored spec violates current platform policy
+// or populateErr indicates a rejected transport, provider, or package source.
+func (r *ReleaseReconciler) sanitizeDisallowedOciRepository(op *releaseOperation, existing *sourcev1.OCIRepository, populateErr error) error {
+	if !metav1.IsControlledBy(existing, op.release) || !existing.DeletionTimestamp.IsZero() {
+		return nil
+	}
+	redirectSpec := redirectAppliesToExisting(op.release, r.ConfigStore, existing)
+	act := evaluateOciSanitization(r.OCIRepositoryOptions, r.ConfigStore, existing, redirectSpec, populateErr)
+	if !act.needed() {
+		return nil
+	}
+	base := existing.DeepCopy()
+	base.UID = ""
+	secured := existing.DeepCopy()
+	if act.clearInsecure {
+		secured.Spec.Insecure = false
+	}
+	if act.clearCert {
+		secured.Spec.CertSecretRef = nil
+	}
+	if act.clearProxy {
+		secured.Spec.ProxySecretRef = nil
+	}
+	if act.setSuspend {
+		secured.Spec.Suspend = true
+	}
+	if patchErr := r.Patch(op.ctx, secured, client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{})); patchErr != nil {
+		if apierrors.IsNotFound(patchErr) && populateErr == nil {
+			return nil
+		}
+		if act.setSuspend {
+			return errors.New("could not suspend disallowed associated OCIRepository")
+		}
+		if act.clearCert || act.clearProxy {
+			return errors.New("could not clear disallowed custom transport on associated OCIRepository")
+		}
+		return errors.New("could not disable insecure transport on associated OCIRepository")
+	}
+	return nil
+}
+
+// syncOwnedOciRepositoryPolicy enforces platform OCIRepository transport, provider, and
+// source policies early in reconciliation so early returns such as validation errors,
+// disabled feature gates, Suspended, or pending deletion cannot leave a non-compliant
+// owned OCIRepository polling.
+func (r *ReleaseReconciler) syncOwnedOciRepositoryPolicy(op *releaseOperation) ReconcileError {
+	if op.ociRepositoryName == "" {
+		return nil
+	}
+	getReader := client.Reader(r.Client)
+	if !op.release.DeletionTimestamp.IsZero() {
+		getReader = r.reader()
+	}
+	if getReader == nil {
+		return nil
+	}
+	existing := &sourcev1.OCIRepository{}
+	err := getReader.Get(op.ctx, types.NamespacedName{Name: op.ociRepositoryName, Namespace: op.release.Namespace}, existing)
+	if err != nil {
+		if apierrors.IsNotFound(err) || absentKind(err) {
+			return nil
+		}
+		return NewReconcileError(fmt.Errorf("could not get OCIRepository '%s': %s", op.ociRepositoryName, apiError(err)), false, "OCIRepositoryAccess")
+	}
+	if err := r.sanitizeDisallowedOciRepository(op, existing, nil); err != nil {
+		return NewReconcileError(err, false, "OCIRepositoryPatchFailed")
 	}
 	return nil
 }
@@ -297,32 +527,8 @@ func (r *ReleaseReconciler) patchOciRepository(op *releaseOperation, ociReposito
 	opts := r.OCIRepositoryOptions
 	err := PopulateOciRepository(ociRepository, op.release, mediaType, ociOperation, r.ConfigStore, opts)
 	if err != nil {
-		if metav1.IsControlledBy(existing, op.release) {
-			clearInsecure := errors.Is(err, errReleaseInsecureSource) && existing.Spec.Insecure
-			existingDisallowedProvider := opts.ExecutionIdentity != "" &&
-				existing.Spec.Provider != "" && existing.Spec.Provider != sourcev1.GenericOCIProvider
-			existingDisallowedSource := opts.RestrictPackageSources &&
-				(r.ConfigStore == nil || !r.ConfigStore.IsPackageSourceAllowed(strings.TrimPrefix(existing.Spec.URL, "oci://")))
-			setSuspend := !existing.Spec.Suspend && (errors.Is(err, errPackageSourceNotAllowed) ||
-				errors.Is(err, errReleaseProviderNotAllowed) ||
-				(errors.Is(err, errReleaseInsecureSource) && (existingDisallowedProvider || existingDisallowedSource)))
-			if clearInsecure || setSuspend {
-				base := existing.DeepCopy()
-				base.UID = ""
-				secured := existing.DeepCopy()
-				if clearInsecure {
-					secured.Spec.Insecure = false
-				}
-				if setSuspend {
-					secured.Spec.Suspend = true
-				}
-				if patchErr := r.Patch(op.ctx, secured, client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{})); patchErr != nil {
-					if setSuspend {
-						return false, errors.New("could not suspend disallowed associated OCIRepository")
-					}
-					return false, errors.New("could not disable insecure transport on associated OCIRepository")
-				}
-			}
+		if repairErr := r.sanitizeDisallowedOciRepository(op, existing, err); repairErr != nil {
+			return false, repairErr
 		}
 		return false, fmt.Errorf("error while patching OCIRepository '%s': %w", ociRepository.Name, err)
 	}

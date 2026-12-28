@@ -24,7 +24,6 @@ import (
 	"reflect"
 	"slices"
 	"sort"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -185,47 +184,19 @@ func (cfg *configuration) IsPackageSourceAllowed(repository string) bool {
 	return v1alpha1.MatchAllowedPackageSource(repository, cfg.allowedPackageSources)
 }
 
-// GetPackageRedirect return a redirected url
-// oldUrl and NewUrl must be without scheme (oci:// or other)
+// GetPackageRedirect returns the matching redirect specification and rewritten
+// OCI reference without scheme, lowercasing the registry host while preserving
+// repository path and tag casing.
 func (cfg *configuration) GetPackageRedirect(oldUrl string) (packageRedirectSpec *v1alpha1.PackageRedirectSpec, newUrl string) {
 	for _, redirect := range cfg.packageRedirects {
-		if hasPackageRedirectPrefix(oldUrl, redirect.OldPrefix) {
+		if matched, suffix := v1alpha1.MatchOCIRedirectPrefix(oldUrl, redirect.OldPrefix); matched {
 			if redirect.NewPrefix == "" {
-				// We don't want to change the URL. Just add some addOns
-				return redirect.DeepCopy(), oldUrl
-			} else {
-				return redirect.DeepCopy(), redirect.NewPrefix + oldUrl[len(redirect.OldPrefix):]
+				return redirect.DeepCopy(), v1alpha1.LowercaseOCIHost(oldUrl)
 			}
+			return redirect.DeepCopy(), v1alpha1.LowercaseOCIHost(redirect.NewPrefix + suffix)
 		}
 	}
 	return nil, oldUrl
-}
-
-// hasPackageRedirectPrefix matches oldPrefix against oldUrl on OCI repository
-// or tag segment boundaries so a registry, repository, or pinned tag prefix
-// cannot match a look-alike sibling host, port, repository, or tag suffix.
-func hasPackageRedirectPrefix(oldUrl, oldPrefix string) bool {
-	if oldPrefix == "" {
-		return true
-	}
-	if !strings.HasPrefix(oldUrl, oldPrefix) {
-		return false
-	}
-	if len(oldUrl) == len(oldPrefix) {
-		return true
-	}
-	_, afterSlash, hasSlash := strings.Cut(oldPrefix, "/")
-	if strings.HasSuffix(oldPrefix, "/") {
-		return !strings.Contains(afterSlash, ":")
-	}
-	if strings.HasSuffix(oldPrefix, ":") {
-		return hasSlash && !strings.Contains(afterSlash[:len(afterSlash)-1], ":")
-	}
-	if hasSlash && strings.Contains(afterSlash, ":") {
-		return false
-	}
-	next := oldUrl[len(oldPrefix)]
-	return next == '/' || (next == ':' && hasSlash)
 }
 
 // GetImageRedirects returns a copy of the image redirects of all Configs, in

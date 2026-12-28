@@ -19,11 +19,13 @@ package controller
 import (
 	"bytes"
 	"cmp"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
+	kv1alpha1 "kubocd/api/v1alpha1"
 	"kubocd/internal/archiveio"
 	"kubocd/internal/kubopackage"
 	"kubocd/internal/misc"
@@ -36,11 +38,13 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"time"
 	"unicode"
 
 	"github.com/Masterminds/semver/v3"
 	"github.com/fluxcd/pkg/apis/meta"
 	sourcev1 "github.com/fluxcd/source-controller/api/v1"
+	"github.com/go-logr/logr"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
@@ -297,7 +301,7 @@ func (r *ReleaseReconciler) stageAndPublishPackage(
 	incomingDigest := filepath.Base(publishedDir)
 	var liveDigests []string
 	canReclaim := false
-	if len(findReclaimablePublishedDirs(releaseHRDir, releaseMetaDir, incomingDigest)) > 0 {
+	if hasOtherPublishedDirs(releaseHRDir, incomingDigest) {
 		liveDigests, canReclaim = r.liveHelmRepositoryDigests(op)
 	}
 
@@ -354,7 +358,7 @@ func (r *ReleaseReconciler) stageAndPublishPackage(
 
 	var reclaimableDirs []string
 	if canReclaim {
-		reclaimableDirs = findReclaimablePublishedDirs(releaseHRDir, releaseMetaDir, incomingDigest, liveDigests...)
+		reclaimableDirs = findReclaimableDirsForStage(releaseHRDir, releaseMetaDir, incomingDigest, liveDigests...)
 	}
 	chartsAlreadyPublished := publishedChartsMatch(publishedDir, sortedFiles, indexBytes)
 
@@ -555,29 +559,60 @@ func extractHelmRepositoryURLDigest(rawURL string) string {
 	return digest
 }
 
-// findReclaimablePublishedDirs returns stale digest directories under
-// releaseHRDir that are not protected by meta/<ns>/<rel>/served-revision.txt,
-// incomingDigest, or any extraProtectedDigests (such as the digest currently
-// referenced by the live HelmRepository). If served-revision.txt is missing,
-// unreadable, or invalid, no directory is marked reclaimable so a currently
-// served digest cannot 404 before HelmRepository switches.
-func findReclaimablePublishedDirs(
+func isDigestDirName(name string) bool {
+	if name == "" || strings.HasPrefix(name, ".") {
+		return false
+	}
+	_, digest, err := kubopackage.ExtractRevisionDigest("0@sha256:" + name)
+	return err == nil && digest == name
+}
+
+func hasOtherPublishedDirs(releaseHRDir, incomingDigest string) bool {
+	entries, err := os.ReadDir(releaseHRDir)
+	if err != nil {
+		return false
+	}
+	for _, entry := range entries {
+		name := entry.Name()
+		if name == incomingDigest || strings.HasPrefix(name, ".") {
+			continue
+		}
+		if entry.IsDir() {
+			return true
+		}
+	}
+	return false
+}
+
+// findReclaimableDirsForStage returns unserved digest directories under
+// releaseHRDir that can be reclaimed before publishing incomingDigest. When
+// served-revision.txt does not exist yet (before the Release reaches its first
+// Ready), every unserved hex digest directory other than incomingDigest and any
+// digest currently referenced by the live HelmRepository is reclaimable so rapid
+// revision changes before first Ready cannot exhaust the global storage budget.
+func findReclaimableDirsForStage(
 	releaseHRDir, releaseMetaDir, incomingDigest string, extraProtectedDigests ...string,
 ) []string {
 	raw, err := os.ReadFile(filepath.Join(releaseMetaDir, servedRevisionFileName))
-	if err != nil {
+	if err == nil {
+		_, servedDigest, parseErr := kubopackage.ExtractRevisionDigest(strings.TrimSpace(string(raw)))
+		if parseErr != nil || servedDigest == "" {
+			return nil
+		}
+		return collectUnprotectedPublishedDirs(releaseHRDir, incomingDigest, append([]string{servedDigest}, extraProtectedDigests...)...)
+	}
+	if !os.IsNotExist(err) {
 		return nil
 	}
-	_, servedDigest, err := kubopackage.ExtractRevisionDigest(strings.TrimSpace(string(raw)))
-	if err != nil || servedDigest == "" {
-		return nil
-	}
+	return collectUnprotectedPublishedDirs(releaseHRDir, incomingDigest, extraProtectedDigests...)
+}
+
+func collectUnprotectedPublishedDirs(releaseHRDir, incomingDigest string, extraProtectedDigests ...string) []string {
 	entries, err := os.ReadDir(releaseHRDir)
 	if err != nil {
 		return nil
 	}
-	protected := make(map[string]bool, 2+len(extraProtectedDigests))
-	protected[servedDigest] = true
+	protected := make(map[string]bool, 1+len(extraProtectedDigests))
 	protected[incomingDigest] = true
 	for _, d := range extraProtectedDigests {
 		if d != "" {
@@ -587,7 +622,7 @@ func findReclaimablePublishedDirs(
 	var reclaimable []string
 	for _, entry := range entries {
 		name := entry.Name()
-		if protected[name] || name == ".transient" {
+		if !entry.IsDir() || protected[name] || !isDigestDirName(name) {
 			continue
 		}
 		reclaimable = append(reclaimable, filepath.Join(releaseHRDir, name))
@@ -675,10 +710,96 @@ func (r *ReleaseReconciler) checkPublishedStorageBudget(
 		return NewReconcileError(fmt.Errorf("unable to measure published metadata storage: %w", err), false, "LocalFS")
 	}
 	if hrBytes > limit || metaBytes > limit-hrBytes || newBytes > limit-hrBytes-metaBytes {
-		return NewReconcileError(
-			fmt.Errorf("published chart storage exceeds limit of %d bytes", limit), false, "ChartStorageLimit")
+		if r.pruneOrphanedPublishedDirs() {
+			hrBytes, err = publishedDiskUsageExcluding(hrRoot, hrExcludes)
+			if err != nil {
+				return NewReconcileError(fmt.Errorf("unable to measure published chart storage: %w", err), false, "LocalFS")
+			}
+			metaBytes, err = publishedDiskUsageExcluding(metaRoot, nil)
+			if err != nil {
+				return NewReconcileError(fmt.Errorf("unable to measure published metadata storage: %w", err), false, "LocalFS")
+			}
+		}
+		if hrBytes > limit || metaBytes > limit-hrBytes || newBytes > limit-hrBytes-metaBytes {
+			return NewReconcileError(
+				fmt.Errorf("published chart storage exceeds limit of %d bytes", limit), false, "ChartStorageLimit")
+		}
 	}
 	return nil
+}
+
+func (r *ReleaseReconciler) cleanupReleaseServerDirs(logger logr.Logger, helmRepositoryFolder, metaFolder string) {
+	r.publishMu.Lock()
+	defer r.publishMu.Unlock()
+	if helmRepositoryFolder != "" {
+		if err := misc.SafeRemove(helmRepositoryFolder); err != nil {
+			logger.Error(err, "Failed to remove helm repository folder", "folder", helmRepositoryFolder)
+		}
+	}
+	if metaFolder != "" {
+		if err := misc.SafeRemove(metaFolder); err != nil {
+			logger.Error(err, "Failed to remove package metadata folder", "folder", metaFolder)
+		}
+	}
+}
+
+func (r *ReleaseReconciler) hasActiveDifferentServedRevision(metaFolder, revision string) bool {
+	if metaFolder == "" {
+		return false
+	}
+	data, err := os.ReadFile(filepath.Join(metaFolder, servedRevisionFileName))
+	if err != nil {
+		return false
+	}
+	served := strings.TrimSpace(string(data))
+	return served != "" && served != revision
+}
+
+// pruneOrphanedPublishedDirs sweeps hr/<ns>/<rel> and meta/<ns>/<rel> directories whose Release
+// object no longer exists in Kubernetes (for example after finalizer tampering). Caller holds publishMu.
+func (r *ReleaseReconciler) pruneOrphanedPublishedDirs() bool {
+	reader := r.reader()
+	if r.ServerRoot == "" || reader == nil {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	removed := false
+	seen := make(map[types.NamespacedName]bool)
+	for _, sub := range []string{"hr", "meta"} {
+		root := filepath.Join(r.ServerRoot, sub)
+		nsEntries, err := os.ReadDir(root)
+		if err != nil {
+			continue
+		}
+		for _, nsEntry := range nsEntries {
+			if !nsEntry.IsDir() {
+				continue
+			}
+			relEntries, err := os.ReadDir(filepath.Join(root, nsEntry.Name()))
+			if err != nil {
+				continue
+			}
+			for _, relEntry := range relEntries {
+				if !relEntry.IsDir() {
+					continue
+				}
+				key := types.NamespacedName{Namespace: nsEntry.Name(), Name: relEntry.Name()}
+				orphan, checked := seen[key]
+				if !checked {
+					rel := &kv1alpha1.Release{}
+					orphan = apierrors.IsNotFound(reader.Get(ctx, key, rel))
+					seen[key] = orphan
+				}
+				if orphan {
+					if err := misc.SafeRemove(filepath.Join(root, key.Namespace, key.Name)); err == nil {
+						removed = true
+					}
+				}
+			}
+		}
+	}
+	return removed
 }
 
 func publishedDiskUsageExcluding(rootDir string, excludeDirs map[string]bool) (int64, error) {
@@ -789,6 +910,17 @@ func (r *ReleaseReconciler) persistPackageMetadata(
 ) ReconcileError {
 	if err := ensureTransientDir(releaseMetaDir); err != nil {
 		return NewReconcileError(fmt.Errorf("unable to prepare package metadata folder: %w", err), false, "LocalFS")
+	}
+	metaRoot, err := os.OpenRoot(releaseMetaDir)
+	if err != nil {
+		return NewReconcileError(fmt.Errorf("unable to open package metadata folder: %w", err), false, "LocalFS")
+	}
+	if err := metaRoot.Remove("revision.txt"); err != nil && !os.IsNotExist(err) {
+		_ = metaRoot.Close()
+		return NewReconcileError(fmt.Errorf("unable to clear stale revision marker: %w", err), false, "LocalFS")
+	}
+	if err := metaRoot.Close(); err != nil {
+		return NewReconcileError(fmt.Errorf("unable to close package metadata folder: %w", err), false, "LocalFS")
 	}
 	for _, name := range []string{"original.yaml", "status.yaml"} {
 		data, err := readFileFromRoot(stageRoot, name, r.Fetcher.limits.ManifestSize)

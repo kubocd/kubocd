@@ -109,9 +109,11 @@ func init() {
 	SchemeBuilder.Register(&Connection{}, &ConnectionList{})
 }
 
-// IsReady reports whether the Connection is READY for its current spec generation.
+// IsReady reports whether the Connection is READY for its current spec generation and not terminating.
 func (cnx *Connection) IsReady() bool {
-	return cnx.Status.Phase == ConnectionPhaseReady && cnx.Status.ObservedGeneration == cnx.Generation
+	return cnx.DeletionTimestamp.IsZero() &&
+		cnx.Status.Phase == ConnectionPhaseReady &&
+		cnx.Status.ObservedGeneration == cnx.Generation
 }
 
 // AllowsNamespace reports whether consumerNamespace is permitted to read this Connection.

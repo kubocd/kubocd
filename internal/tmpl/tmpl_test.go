@@ -119,6 +119,7 @@ func TestExecutionErrorsDoNotQuoteTheData(t *testing.T) {
 		"comparison of maps":         {"{{ if eq .other .db }}x{{ end }}", "line 1, column 7: error calling eq, " + withheld},
 		"invalid pattern":            {`{{ regexReplaceAll .pattern "x" "y" }}`, "line 1, column 4: error calling regexReplaceAll, " + withheld},
 		"recovered panic":            {"{{ explode .secret }}", "line 1, column 4: error calling explode, " + withheld},
+		"sprig runtime panic":        {"{{ div 1 0 }}", "line 1, column 4: error calling div, " + withheld},
 		"index out of range":         {"{{ index .list 5 }}", "line 1, column 4: error calling index, " + withheld},
 		"argument of the wrong type": {"{{ upper .db }}", "line 1, column 10: argument of the wrong type, " + withheld},
 		"field of a string":          {"{{ .secret.port }}", "line 1, column 11: field of a value that is not a map, " + withheld},
@@ -233,4 +234,54 @@ func renderBool(tt Tmpl, model map[string]interface{}) error {
 func renderDuration(tt Tmpl, model map[string]interface{}) error {
 	_, err := tt.RenderToDuration(model)
 	return err
+}
+
+func TestConditionalEmptyTemplatesReturnNonNilCollections(t *testing.T) {
+	listInputs := map[string]string{
+		"conditional empty": "{{- if false }}\n- x\n{{- end }}",
+		"whitespace":        "   \n   ",
+		"comment only":      "# nothing\n",
+		"explicit null":     "null",
+		"explicit empty":    "[]",
+	}
+	for name, src := range listInputs {
+		t.Run("list/"+name, func(t *testing.T) {
+			tt, err := New("", src, "", PackageFunctions(false))
+			if err != nil {
+				t.Fatal(err)
+			}
+			gotDirect, err := tt.RenderToStringList(map[string]interface{}{})
+			if err != nil || gotDirect == nil || len(gotDirect) != 0 {
+				t.Fatalf("tmpl.RenderToStringList: got %#v (%v), want non-nil empty slice", gotDirect, err)
+			}
+			gotRenderer, err := NewPackageRenderer().RenderToStringList(tt, map[string]interface{}{})
+			if err != nil || gotRenderer == nil || len(gotRenderer) != 0 {
+				t.Fatalf("PackageRenderer.RenderToStringList: got %#v (%v), want non-nil empty slice", gotRenderer, err)
+			}
+		})
+	}
+
+	mapInputs := map[string]string{
+		"conditional empty": "{{- if false }}\na: 1\n{{- end }}",
+		"whitespace":        "   \n   ",
+		"comment only":      "# nothing\n",
+		"explicit null":     "null",
+		"explicit empty":    "{}",
+	}
+	for name, src := range mapInputs {
+		t.Run("map/"+name, func(t *testing.T) {
+			tt, err := New("", src, "", PackageFunctions(false))
+			if err != nil {
+				t.Fatal(err)
+			}
+			gotDirect, err := tt.RenderToMap(map[string]interface{}{})
+			if err != nil || gotDirect == nil || len(gotDirect) != 0 {
+				t.Fatalf("tmpl.RenderToMap: got %#v (%v), want non-nil empty map", gotDirect, err)
+			}
+			gotRenderer, err := NewPackageRenderer().RenderToMap(tt, map[string]interface{}{})
+			if err != nil || gotRenderer == nil || len(gotRenderer) != 0 {
+				t.Fatalf("PackageRenderer.RenderToMap: got %#v (%v), want non-nil empty map", gotRenderer, err)
+			}
+		})
+	}
 }

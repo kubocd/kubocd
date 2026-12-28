@@ -106,3 +106,31 @@ func TestAHelmReleaseThatStartsAnUpgradeGivesNoWarningWithThePreviousMessage(t *
 		t.Fatalf("got the events %q, want none about the HelmRelease", got.events)
 	}
 }
+
+func TestTerminatingHelmReleaseIsNeverCountedReady(t *testing.T) {
+	hr := readyHelmRelease()
+	hr.Finalizers = []string{"test.kubocd.io/hold"}
+	testbed := newReleaseTestbed(t, fmt.Sprintf(afterRenderPackage, "", ""), "", afterRenderContext, withObjects(t, hr))
+	if got := testbed.reconcile(t); got.err != nil || phaseOf(t, testbed) != kv1alpha1.ReleasePhaseReady {
+		t.Fatalf("initial reconcile: err=%v phase=%q, want READY", got.err, phaseOf(t, testbed))
+	}
+
+	liveHR := getDemoMain(t, testbed)
+	if err := testbed.client.Delete(context.Background(), liveHR); err != nil {
+		t.Fatal(err)
+	}
+	got := testbed.reconcile(t)
+	if got.err != nil {
+		t.Fatalf("reconcile with terminating HelmRelease returned error: %v", got.err)
+	}
+	rel := demoRelease(t, testbed)
+	if rel.Status.Phase != kv1alpha1.ReleasePhaseWaitHelmReleases {
+		t.Fatalf("phase = %q, want %q while HelmRelease is terminating", rel.Status.Phase, kv1alpha1.ReleasePhaseWaitHelmReleases)
+	}
+	if rel.Status.ReadyReleases != "0/1" {
+		t.Fatalf("readyReleases = %q, want 0/1 while HelmRelease is terminating", rel.Status.ReadyReleases)
+	}
+	if st := rel.Status.HelmReleaseStates["main"]; st.Ready != metav1.ConditionUnknown {
+		t.Fatalf("helmReleaseStates[main] = %+v, want Ready=Unknown", st)
+	}
+}

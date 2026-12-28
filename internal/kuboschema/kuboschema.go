@@ -19,6 +19,7 @@ package kuboschema
 import (
 	"fmt"
 	"maps"
+	"slices"
 )
 
 type KuboSchema map[string]interface{}
@@ -90,7 +91,7 @@ func handleNode(path string, node2 map[string]interface{}, additionalProperties 
 	if !ok {
 		return nil, false, fmt.Errorf("unknown type '%s' for node '%s'", typ, path)
 	}
-	for prop := range node {
+	for _, prop := range slices.Sorted(maps.Keys(node)) {
 		_, allowed := allowedProperties[prop]
 		if !allowed {
 			return nil, false, fmt.Errorf("unknown property '%s' for node '%s'", prop, path)
@@ -160,7 +161,8 @@ func handleObjectNode(
 	if !ok {
 		return nil, false, fmt.Errorf("invalid 'properties' attribute for node '%s' (type is not a map)", path)
 	}
-	for k, v := range kuboPropertiesMap {
+	for _, k := range slices.Sorted(maps.Keys(kuboPropertiesMap)) {
+		v := kuboPropertiesMap[k]
 		vMap, ok := v.(map[string]interface{})
 		if !ok {
 			return nil, false, fmt.Errorf("invalid 'properties.%s' value for node '%s' (type is not a map)", k, path)

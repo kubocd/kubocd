@@ -555,3 +555,109 @@ func TestGetPackageRedirectEnforcesSegmentBoundaries(t *testing.T) {
 		})
 	}
 }
+
+//nolint:goconst // test table literals read clearer inline
+func TestGetPackageRedirectMatchesCaseInsensitiveHost(t *testing.T) {
+	cases := []struct {
+		name      string
+		oldPrefix string
+		newPrefix string
+		oldURL    string
+		wantMatch bool
+		wantURL   string
+	}{
+		{
+			name:      "uppercase host matches lowercase mirror rewrite",
+			oldPrefix: "quay.io/kubocd/",
+			newPrefix: "mirror.internal/kubocd/",
+			oldURL:    "QUAY.IO/kubocd/demo:0.1.0",
+			wantMatch: true,
+			wantURL:   "mirror.internal/kubocd/demo:0.1.0",
+		},
+		{
+			name:      "uppercase host matches addons-only cosign rule and lowercases host",
+			oldPrefix: "ghcr.io/kubocd/",
+			newPrefix: "",
+			oldURL:    "GHCR.IO/kubocd/packages/demo:0.1.0",
+			wantMatch: true,
+			wantURL:   "ghcr.io/kubocd/packages/demo:0.1.0",
+		},
+		{
+			name:      "uppercase prefixes normalize rewritten host while preserving path and tag case",
+			oldPrefix: "QUAY.IO/kubocd",
+			newPrefix: "MIRROR.INTERNAL/kubocd",
+			oldURL:    "Quay.Io/kubocd/MyApp:v1.0-RC1",
+			wantMatch: true,
+			wantURL:   "mirror.internal/kubocd/MyApp:v1.0-RC1",
+		},
+		{
+			name:      "addons-only redirect preserves path and tag case while lowercasing host",
+			oldPrefix: "ghcr.io/kubocd",
+			newPrefix: "",
+			oldURL:    "GHCR.IO/kubocd/MyPkg:v2.0-Alpha",
+			wantMatch: true,
+			wantURL:   "ghcr.io/kubocd/MyPkg:v2.0-Alpha",
+		},
+		{
+			name:      "path segment matching remains case sensitive",
+			oldPrefix: "quay.io/kubocd/",
+			newPrefix: "mirror.internal/kubocd/",
+			oldURL:    "QUAY.IO/KUBOCD/demo:0.1.0",
+			wantMatch: false,
+			wantURL:   "QUAY.IO/KUBOCD/demo:0.1.0",
+		},
+		{
+			name:      "uppercase host still rejects look-alike domain suffix",
+			oldPrefix: "ghcr.io",
+			newPrefix: "mirror.internal",
+			oldURL:    "GHCR.IO.evil.tld/kubocd/demo:0.1.0",
+			wantMatch: false,
+			wantURL:   "GHCR.IO.evil.tld/kubocd/demo:0.1.0",
+		},
+		{
+			name:      "uppercase host still rejects sibling org prefix",
+			oldPrefix: "ghcr.io/kubocd",
+			newPrefix: "mirror.internal/kubocd",
+			oldURL:    "GHCR.IO/kubocd-evil/demo:0.1.0",
+			wantMatch: false,
+			wantURL:   "GHCR.IO/kubocd-evil/demo:0.1.0",
+		},
+		{
+			name:      "uppercase host with explicit port matches matching port prefix",
+			oldPrefix: "registry.local:5000/kubocd/",
+			newPrefix: "",
+			oldURL:    "REGISTRY.LOCAL:5000/kubocd/demo:0.1.0",
+			wantMatch: true,
+			wantURL:   "registry.local:5000/kubocd/demo:0.1.0",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			store := loadedStore(t, &v1alpha1.ConfigList{
+				Items: []v1alpha1.Config{{
+					ObjectMeta: metav1.ObjectMeta{Name: "case-redirect-cfg"},
+					Spec: v1alpha1.ConfigSpec{
+						PackageRedirects: []*v1alpha1.PackageRedirectSpec{{
+							OldPrefix: tc.oldPrefix,
+							NewPrefix: tc.newPrefix,
+							OciAddOn: v1alpha1.OciAddOn{
+								SecretRef: &fluxmeta.LocalObjectReference{Name: "cosign-pub"},
+							},
+						}},
+					},
+				}},
+			})
+			spec, gotURL := store.GetPackageRedirect(tc.oldURL)
+			if (spec != nil) != tc.wantMatch {
+				t.Fatalf("GetPackageRedirect(%q) match=%v, want %v", tc.oldURL, spec != nil, tc.wantMatch)
+			}
+			if gotURL != tc.wantURL {
+				t.Fatalf("GetPackageRedirect(%q) newURL=%q, want %q", tc.oldURL, gotURL, tc.wantURL)
+			}
+			if tc.wantMatch && (spec.SecretRef == nil || spec.SecretRef.Name != "cosign-pub") {
+				t.Fatalf("GetPackageRedirect(%q) lost redirect addon fields: %+v", tc.oldURL, spec)
+			}
+		})
+	}
+}

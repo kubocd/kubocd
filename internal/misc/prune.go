@@ -40,6 +40,12 @@ func pruneMap(m map[string]interface{}, depth int, ancestors map[treeVisitKey]bo
 			continue
 		}
 		if nested, ok := v.(map[string]interface{}); ok {
+			if len(nested) == 0 {
+				if depth+1 <= maxTreeDepth {
+					result[k] = map[string]interface{}{}
+				}
+				continue
+			}
 			pruned := pruneMap(nested, depth+1, ancestors)
 			if len(pruned) > 0 {
 				result[k] = pruned
@@ -73,6 +79,12 @@ func pruneSlice(s []interface{}, depth int, ancestors map[treeVisitKey]bool) []i
 			continue
 		}
 		if nested, ok := v.(map[string]interface{}); ok {
+			if len(nested) == 0 {
+				if depth+1 <= maxTreeDepth {
+					result = append(result, map[string]interface{}{})
+				}
+				continue
+			}
 			pruned := pruneMap(nested, depth+1, ancestors)
 			if len(pruned) > 0 {
 				result = append(result, pruned)

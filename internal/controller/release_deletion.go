@@ -80,14 +80,7 @@ func (r *ReleaseReconciler) reconcileDelete(op *releaseOperation, helmRepository
 		return r.waitDeletion(op, fmt.Sprintf("Waiting for the deletion of %s", strings.Join(children, ", ")), forceUpdate)
 	}
 
-	if err := misc.SafeRemove(helmRepositoryFolder); err != nil {
-		op.logger.Error(err, "Failed to remove helm repository folder", "folder", helmRepositoryFolder)
-	}
-	if metaFolder != "" {
-		if err := misc.SafeRemove(metaFolder); err != nil {
-			op.logger.Error(err, "Failed to remove package metadata folder", "folder", metaFolder)
-		}
-	}
+	r.cleanupReleaseServerDirs(op.logger, helmRepositoryFolder, metaFolder)
 	controllerutil.RemoveFinalizer(op.release, global.FinalizerName)
 	op.logger.V(1).Info(">-> Update resource (Remove finalizer)")
 	if err := r.Update(op.ctx, op.release); err != nil && !apierrors.IsNotFound(err) {

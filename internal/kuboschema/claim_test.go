@@ -138,3 +138,112 @@ func TestCollectClaimDeclsPositions(t *testing.T) {
 		t.Errorf("in array items: got %v", err)
 	}
 }
+
+func TestOpenAPIClaimParityAndInvalidSegments(t *testing.T) {
+	const draft = "http://json-schema.org/schema#"
+	rejected := map[string]struct {
+		schema KuboSchema
+		want   string
+	}{
+		"empty object default": {
+			schema: KuboSchema{
+				"$schema": draft,
+				"type":    "object",
+				"properties": map[string]interface{}{
+					"db": map[string]interface{}{
+						"type":      "object",
+						"default":   map[string]interface{}{},
+						MarkerClaim: map[string]interface{}{"contract": "database-v1"},
+					},
+				},
+			},
+			want: "cannot have a default",
+		},
+		"hardcoded connection default": {
+			schema: KuboSchema{
+				"$schema": draft,
+				"type":    "object",
+				"properties": map[string]interface{}{
+					"db": map[string]interface{}{
+						"type":      "object",
+						"default":   map[string]interface{}{"connection": "ext-pg"},
+						MarkerClaim: map[string]interface{}{"contract": "database-v1"},
+					},
+				},
+			},
+			want: "cannot have a default",
+		},
+		"non-map requirements": {
+			schema: KuboSchema{
+				"$schema": draft,
+				"type":    "object",
+				"properties": map[string]interface{}{
+					"db": map[string]interface{}{
+						"type":      "object",
+						MarkerClaim: map[string]interface{}{"contract": "database-v1", "requirements": ">=15"},
+					},
+				},
+			},
+			want: "'requirements' must be a map",
+		},
+		"non-object claim marker": {
+			schema: KuboSchema{
+				"$schema": draft,
+				"type":    "object",
+				"properties": map[string]interface{}{
+					"db": map[string]interface{}{
+						"type":      "object",
+						MarkerClaim: true,
+					},
+				},
+			},
+			want: "must be an object",
+		},
+	}
+
+	for name, c := range rejected {
+		t.Run(name, func(t *testing.T) {
+			if _, err := Kubo2openAPI(c.schema, false); err == nil || !strings.Contains(err.Error(), c.want) {
+				t.Errorf("Kubo2openAPI: got %v, want error containing %q", err, c.want)
+			}
+			if _, err := CollectClaimDecls(c.schema, false); err == nil || !strings.Contains(err.Error(), c.want) {
+				t.Errorf("CollectClaimDecls: got %v, want error containing %q", err, c.want)
+			}
+		})
+	}
+
+	for _, badKey := range []string{"[]", "0", "+0", "-1", ""} {
+		t.Run("bad-segment/"+badKey, func(t *testing.T) {
+			simplified := KuboSchema{
+				"properties": map[string]interface{}{
+					badKey: map[string]interface{}{"type": TypeClaim, "contract": "database-v1"},
+				},
+			}
+			openAPI, err := Kubo2openAPI(simplified, false)
+			if err != nil {
+				t.Fatalf("Kubo2openAPI simplified failed: %v", err)
+			}
+			if _, err := CollectClaimDecls(openAPI, false); err == nil {
+				t.Fatalf("simplified: expected CollectClaimDecls to reject property %q", badKey)
+			}
+
+			raw := KuboSchema{
+				"$schema": draft,
+				"type":    "object",
+				"properties": map[string]interface{}{
+					badKey: map[string]interface{}{
+						"type":      "object",
+						MarkerClaim: map[string]interface{}{"contract": "database-v1"},
+					},
+				},
+			}
+			rawOpenAPI, err := Kubo2openAPI(raw, false)
+			if err != nil {
+				t.Fatalf("Kubo2openAPI raw failed: %v", err)
+			}
+			if _, err := CollectClaimDecls(rawOpenAPI, false); err == nil {
+				t.Fatalf("raw: expected CollectClaimDecls to reject property %q", badKey)
+			}
+		})
+	}
+}

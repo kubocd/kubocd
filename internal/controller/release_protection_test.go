@@ -25,6 +25,8 @@ import (
 	"strings"
 	"testing"
 
+	sourcev1 "github.com/fluxcd/source-controller/api/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
@@ -133,5 +135,107 @@ func TestAProtectionWhoseStatusWriteFailedIsWrittenByTheNextReconciliation(t *te
 	testbed.reconcile(t)
 	if got := demoRelease(t, testbed).Status.PrintProtected; got != "-" {
 		t.Fatalf("got printProtected %q after the retry, want -", got)
+	}
+}
+
+func TestStalePrintProtectedIsClearedAcrossGenerationChange(t *testing.T) {
+	testbed := newReleaseTestbed(t, fmt.Sprintf(reconciledPackage, "replicaCount: 1"), "", "")
+	// Reconcile initial generation to compute PrintProtected="-".
+	changeRelease(t, testbed, func(r *kv1alpha1.Release) { r.Generation = 1 })
+	gen1 := demoRelease(t, testbed).Generation
+	settle(t, testbed)
+	rel := demoRelease(t, testbed)
+	if rel.Status.ObservedGeneration != gen1 || rel.Status.PrintProtected != "-" {
+		t.Fatalf("gen %d status = (obs=%d, print=%q), want (%d, -)", gen1, rel.Status.ObservedGeneration, rel.Status.PrintProtected, gen1)
+	}
+
+	// Simulate spec update to next generation while OCIRepository is not ready yet (WAIT_OCI).
+	oci := &sourcev1.OCIRepository{}
+	ociKey := types.NamespacedName{Namespace: "apps", Name: fmt.Sprintf(OciRepositoryNameFormat, "demo")}
+	if err := testbed.client.Get(context.Background(), ociKey, oci); err != nil {
+		t.Fatal(err)
+	}
+	oci.Status.Conditions = []metav1.Condition{{Type: "Ready", Status: metav1.ConditionUnknown, Reason: "Progressing", LastTransitionTime: metav1.Now()}}
+	if err := testbed.client.Update(context.Background(), oci); err != nil {
+		t.Fatal(err)
+	}
+	changeRelease(t, testbed, func(r *kv1alpha1.Release) {
+		r.Generation = gen1 + 1
+		r.Spec.Package.Tag = "0.2.0"
+	})
+	gen2 := demoRelease(t, testbed).Generation
+	if gen2 <= gen1 {
+		t.Fatalf("expected generation to advance past %d, got %d", gen1, gen2)
+	}
+
+	testbed.reconcile(t)
+	rel = demoRelease(t, testbed)
+	if rel.Status.Phase != kv1alpha1.ReleasePhaseWaitOci {
+		t.Fatalf("gen %d WAIT_OCI phase = %q, want WAIT_OCI", gen2, rel.Status.Phase)
+	}
+	if rel.Status.ObservedGeneration != gen2 || rel.Status.PrintProtected != "" {
+		t.Fatalf("gen %d WAIT_OCI must clear stale PrintProtected: got obs=%d print=%q", gen2, rel.Status.ObservedGeneration, rel.Status.PrintProtected)
+	}
+
+	// Once OCIRepository becomes ready again, package protection is recomputed for generation 2.
+	if err := testbed.client.Get(context.Background(), ociKey, oci); err != nil {
+		t.Fatal(err)
+	}
+	oci.Status.ObservedGeneration = oci.Generation
+	oci.Status.Conditions = []metav1.Condition{{Type: "Ready", Status: metav1.ConditionTrue, ObservedGeneration: oci.Generation, Reason: "Succeeded", LastTransitionTime: metav1.Now()}}
+	if err := testbed.client.Update(context.Background(), oci); err != nil {
+		t.Fatal(err)
+	}
+	testbed.reconcile(t)
+	rel = demoRelease(t, testbed)
+	if rel.Status.ObservedGeneration != gen2 || rel.Status.PrintProtected != "-" {
+		t.Fatalf("gen %d ready status = (obs=%d, print=%q), want (%d, -)", gen2, rel.Status.ObservedGeneration, rel.Status.PrintProtected, gen2)
+	}
+}
+
+func TestSuspendedReleasePreservesHelmReleaseStatusWithoutSteadyStateRewrites(t *testing.T) {
+	testbed := newReleaseTestbed(t, fmt.Sprintf(afterRenderPackage, "", ""), "", afterRenderContext,
+		withObjects(t, readyHelmRelease()))
+	settle(t, testbed)
+	readyRel := demoRelease(t, testbed)
+	if readyRel.Status.Phase != kv1alpha1.ReleasePhaseReady || readyRel.Status.ReadyReleases != "1/1" ||
+		readyRel.Status.HelmReleaseStates["main"].Ready != metav1.ConditionTrue {
+		t.Fatalf("unexpected READY status before suspend: phase=%q ready=%q states=%+v",
+			readyRel.Status.Phase, readyRel.Status.ReadyReleases, readyRel.Status.HelmReleaseStates)
+	}
+
+	statusUpdates := 0
+	testbed.reconciler.Client = interceptor.NewClient(testbed.client, interceptor.Funcs{
+		SubResourceUpdate: func(ctx context.Context, c client.Client, subResourceName string, obj client.Object,
+			opts ...client.SubResourceUpdateOption) error {
+			if _, ok := obj.(*kv1alpha1.Release); ok && subResourceName == "status" {
+				statusUpdates++
+			}
+			return c.SubResource(subResourceName).Update(ctx, obj, opts...)
+		},
+	})
+
+	changeRelease(t, testbed, func(r *kv1alpha1.Release) { r.Spec.Suspended = true })
+	testbed.reconcile(t)
+	suspended := demoRelease(t, testbed)
+	if suspended.Status.Phase != kv1alpha1.ReleasePhaseSuspended {
+		t.Fatalf("phase = %q, want SUSPENDED", suspended.Status.Phase)
+	}
+	if suspended.Status.ReadyReleases != "1/1" {
+		t.Fatalf("suspended Release wiped readyReleases: got %q, want 1/1", suspended.Status.ReadyReleases)
+	}
+	if suspended.Status.HelmReleaseStates["main"].Ready != metav1.ConditionTrue {
+		t.Fatalf("suspended Release wiped helmReleaseStates: got %+v", suspended.Status.HelmReleaseStates)
+	}
+	if statusUpdates != 1 {
+		t.Fatalf("transition to SUSPENDED wrote status %d times, want 1", statusUpdates)
+	}
+
+	// Steady-state reconciles while suspended must perform zero status writes.
+	for range 3 {
+		testbed.reconcile(t)
+	}
+	if statusUpdates != 1 {
+		t.Fatalf("steady-state suspended reconciles performed %d status writes, want 1 total", statusUpdates)
 	}
 }

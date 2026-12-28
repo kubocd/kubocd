@@ -207,8 +207,18 @@ func (r *ReleaseReconciler) reconcile2(ctx context.Context, req ctrl.Request, lo
 	release := &kv1alpha1.Release{}
 	err := r.Get(ctx, req.NamespacedName, release)
 	if err != nil {
-		if apierrors.IsNotFound(err) && r.RoleStore != nil {
-			r.RoleStore.UnRegisterRelease(req.NamespacedName)
+		if apierrors.IsNotFound(err) {
+			if r.RoleStore != nil {
+				r.RoleStore.UnRegisterRelease(req.NamespacedName)
+			}
+			r.statusFailures.clear(req.NamespacedName)
+			if r.ServerRoot != "" && (r.APIReader == nil || apierrors.IsNotFound(r.reader().Get(ctx, req.NamespacedName, &kv1alpha1.Release{}))) {
+				r.cleanupReleaseServerDirs(
+					logger,
+					path.Join(r.ServerRoot, "hr", req.Namespace, req.Name),
+					path.Join(r.ServerRoot, "meta", req.Namespace, req.Name),
+				)
+			}
 		}
 		logger.V(1).Info("Unable to fetch resource. Seems deleted")
 		// we'll ignore not-found errors, since they can't be fixed by an immediate requeue
@@ -267,6 +277,21 @@ func (r *ReleaseReconciler) reconcile2(ctx context.Context, req ctrl.Request, lo
 		r.Event(op.release, "Warning", "DebugDumpsDisabled", "Debug dumps are disabled by controller configuration")
 	}
 
+	// Clear stale package protection marker whenever a new spec generation has not been
+	// evaluated yet so early returns cannot leave an outdated "-" paired with the new generation.
+	if release.DeletionTimestamp.IsZero() && release.Generation != release.Status.ObservedGeneration && op.release.Status.PrintProtected != "" {
+		op.release.Status.PrintProtected = ""
+		forceUpdate = true
+	}
+
+	if !release.DeletionTimestamp.IsZero() && !controllerutil.ContainsFinalizer(release, global.FinalizerName) {
+		_ = r.syncOwnedOutputConnectionGrants(op)
+		r.cleanupReleaseServerDirs(logger, helmRepositoryFolder, metaFolder)
+		r.RoleStore.UnRegisterRelease(req.NamespacedName)
+		r.statusFailures.clear(req.NamespacedName)
+		return ctrl.Result{}, nil
+	}
+
 	// Sync output Connection grants before deletion, finalizer, validation, Suspended, or WAIT_*
 	// returns so revocations and drift corrections propagate immediately, including while a
 	// terminating Release is waiting on child finalizers.
@@ -274,12 +299,15 @@ func (r *ReleaseReconciler) reconcile2(ctx context.Context, req ctrl.Request, lo
 		return r.reportError(op, reconcileError, forceUpdate)
 	}
 
+	if reconcileError := r.syncOwnedOciRepositoryPolicy(op); reconcileError != nil {
+		return r.reportError(op, reconcileError, forceUpdate)
+	}
+	if reconcileError := r.syncOwnedHelmReleaseExecutionIdentity(op); reconcileError != nil {
+		return r.reportError(op, reconcileError, forceUpdate)
+	}
+
 	if !release.DeletionTimestamp.IsZero() {
 		r.RoleStore.UnRegisterRelease(req.NamespacedName)
-		if !controllerutil.ContainsFinalizer(release, global.FinalizerName) {
-			r.statusFailures.clear(req.NamespacedName)
-			return ctrl.Result{}, nil
-		}
 		return r.reconcileDelete(op, helmRepositoryFolder, metaFolder, forceUpdate)
 	}
 
@@ -294,13 +322,14 @@ func (r *ReleaseReconciler) reconcile2(ctx context.Context, req ctrl.Request, lo
 		return ctrl.Result{}, nil // we reschedule, to avoid an 'object has been modified' on next status update
 	}
 
-	if reconcileError := r.syncOwnedHelmReleaseExecutionIdentity(op); reconcileError != nil {
-		return r.reportError(op, reconcileError, forceUpdate)
-	}
-
-	// Validate user durations and output allowlists before grooming and reconciliation
+	// Validate user durations, context bounds, and output allowlists before grooming and reconciliation
 	if err := release.Spec.ValidateDurations(); err != nil {
 		return r.reportError(op, NewReconcileError(err, true, "InvalidDuration"), forceUpdate)
+	}
+	if len(release.Spec.Contexts) > maxReleaseContexts {
+		return r.reportError(op, NewReconcileError(
+			fmt.Errorf("spec.contexts exceeds maximum of %d entries", maxReleaseContexts),
+			true, "TooManyContexts"), forceUpdate)
 	}
 	if err := ValidateOutputAllowedNamespacesSyntax(release); err != nil {
 		return r.reportError(op, NewReconcileError(err, true, "InvalidOutputAllowedNamespaces"), forceUpdate)
@@ -359,20 +388,24 @@ func (r *ReleaseReconciler) reconcile2(ctx context.Context, req ctrl.Request, lo
 	}
 
 	// ----------------------------------------------------------Setup our companion HelmRepository and wait its readiness
-	repoURLPath := path.Join(helmRepositoryPath, revisionDigest)
-	repoUrl := fmt.Sprintf("http://%s/%s", r.HelmRepoAdvAddr, repoURLPath)
-	helmRepository, waitMessage, reconcileError := r.handleHelmRepository(op, revision, repoUrl)
-	if reconcileError != nil {
-		return r.reportError(op, reconcileError, forceUpdate)
-	}
-	if helmRepository == nil {
-		// set phase to WAIT_HELM_REPO
-		// No need to requeue, as we should be notified when the Helm repo status will change
-		return r.updateStatus(op, kv1alpha1.ReleasePhaseWaitHelmRepo, waitMessage, forceUpdate)
-	}
-	// Record the actively served revision and prune older digest directories only after HelmRepository is ready.
-	if rerr := r.markServedRevisionAndPrune(helmRepositoryFolder, metaFolder, revision, revisionDigest); rerr != nil {
-		return r.reportError(op, rerr, forceUpdate)
+	// When suspended after an active revision was already served, keep the existing HelmRepository and
+	// served chart digest untouched so frozen child HelmReleases stay reconcilable if a floating tag moves.
+	if !op.release.Spec.Suspended || !r.hasActiveDifferentServedRevision(metaFolder, revision) {
+		repoURLPath := path.Join(helmRepositoryPath, revisionDigest)
+		repoUrl := fmt.Sprintf("http://%s/%s", r.HelmRepoAdvAddr, repoURLPath)
+		helmRepository, waitMessage, reconcileError := r.handleHelmRepository(op, revision, repoUrl)
+		if reconcileError != nil {
+			return r.reportError(op, reconcileError, forceUpdate)
+		}
+		if helmRepository == nil {
+			// set phase to WAIT_HELM_REPO
+			// No need to requeue, as we should be notified when the Helm repo status will change
+			return r.updateStatus(op, kv1alpha1.ReleasePhaseWaitHelmRepo, waitMessage, forceUpdate)
+		}
+		// Record the actively served revision and prune older digest directories only after HelmRepository is ready.
+		if rerr := r.markServedRevisionAndPrune(helmRepositoryFolder, metaFolder, revision, revisionDigest); rerr != nil {
+			return r.reportError(op, rerr, forceUpdate)
+		}
 	}
 
 	// ---------------------------------------------------------- Retrieve package from cache, or load from unserved meta
@@ -633,6 +666,10 @@ func (r *ReleaseReconciler) reconcile2(ctx context.Context, req ctrl.Request, lo
 
 	// ------------------------------------------------------------------Prepare status update
 
+	if op.release.Spec.Suspended {
+		return r.updateStatus(op, kv1alpha1.ReleasePhaseSuspended, "", forceUpdate)
+	}
+
 	// ---------------------------------------------------------- Test if our dependencies are OK. If not, set status and loop back after 5s
 	missing := r.RoleStore.MissingDependency(req.NamespacedName, op.dependencies)
 	if missing != "" {
@@ -652,24 +689,21 @@ func (r *ReleaseReconciler) reconcile2(ctx context.Context, req ctrl.Request, lo
 	}
 
 	// -------------------------------------------------------- Now, we are ready to spawn the helmRelease(s)
-	var orphanHelmReleases []string
-	if !op.release.Spec.Suspended {
-		op.helmReleaseStates = make(map[string]kv1alpha1.HelmReleaseState)
-		enabledHelmReleases := make(map[string]struct{}, len(op.pckContainer.Package.Modules))
-		for _, module := range op.pckContainer.Package.Modules {
-			helmReleaseName := BuildHelmReleaseName(op.release.Name, module.Name)
-			if rendered.ModuleRenderedByName[module.Name].Enabled {
-				enabledHelmReleases[helmReleaseName] = struct{}{}
-			}
-			_, reconcileError := r.handleHelmRelease(op, rendered, helmReleaseName, module)
-			if reconcileError != nil {
-				return r.reportError(op, reconcileError, forceUpdate)
-			}
+	op.helmReleaseStates = make(map[string]kv1alpha1.HelmReleaseState)
+	enabledHelmReleases := make(map[string]struct{}, len(op.pckContainer.Package.Modules))
+	for _, module := range op.pckContainer.Package.Modules {
+		helmReleaseName := BuildHelmReleaseName(op.release.Name, module.Name)
+		if rendered.ModuleRenderedByName[module.Name].Enabled {
+			enabledHelmReleases[helmReleaseName] = struct{}{}
 		}
-		orphanHelmReleases, reconcileError = r.deleteOrphanHelmReleases(op, enabledHelmReleases)
+		_, reconcileError := r.handleHelmRelease(op, rendered, helmReleaseName, module)
 		if reconcileError != nil {
 			return r.reportError(op, reconcileError, forceUpdate)
 		}
+	}
+	orphanHelmReleases, reconcileError := r.deleteOrphanHelmReleases(op, enabledHelmReleases)
+	if reconcileError != nil {
+		return r.reportError(op, reconcileError, forceUpdate)
 	}
 	// -------------------------------------------------------- Adjust helmReleases status
 	// And store helmReleases status
@@ -709,9 +743,6 @@ func (r *ReleaseReconciler) reconcile2(ctx context.Context, req ctrl.Request, lo
 		}
 	}
 
-	if op.release.Spec.Suspended {
-		return r.updateStatus(op, kv1alpha1.ReleasePhaseSuspended, message, forceUpdate)
-	}
 	if len(orphanHelmReleases) > 0 {
 		allReady = false
 		if message == "" {
@@ -812,7 +843,11 @@ func (r *ReleaseReconciler) reconcile2(ctx context.Context, req ctrl.Request, lo
 				logger.V(0).Info("Deleting orphan connection", "name", connection.Name)
 				err := r.Delete(ctx, connection, client.Preconditions{UID: &connection.UID})
 				if err != nil && !apierrors.IsNotFound(err) {
-					logger.Error(errors.New(apiError(err)), "unable to delete connection", "connection", connection.Name)
+					apiMsg := apiError(err)
+					logger.Error(errors.New(apiMsg), "unable to delete connection", "connection", connection.Name)
+					return r.reportError(op, NewReconcileError(
+						fmt.Errorf("unable to delete orphan Connection '%s': %s", connection.Name, apiMsg),
+						false, "ConnectionDelete"), forceUpdate)
 				}
 			}
 		}
@@ -839,11 +874,12 @@ func computeReadyConnection(op *releaseOperation) (string, bool) {
 // In such case, set status.phase = ERROR, log and don't retry
 func (r *ReleaseReconciler) reportError(op *releaseOperation, rErr ReconcileError, forceUpdate bool) (ctrl.Result, error) {
 	msg := truncateStatusMessage(rErr.Error())
+	statusChanged := op.release.Status.Phase != kv1alpha1.ReleasePhaseError || op.release.Status.Message != msg
 	ctrlResult, err2 := r.updateStatus(op, kv1alpha1.ReleasePhaseError, msg, forceUpdate)
 	if err2 != nil {
 		return ctrl.Result{}, rErr // Will retry
 	}
-	if rErr.GetEventReason() != "" && rErr.GetBaseError() != nil {
+	if rErr.GetEventReason() != "" && rErr.GetBaseError() != nil && (rErr.GetEventReason() != "ContextNotFound" || statusChanged) {
 		r.Event(op.release, "Warning", rErr.GetEventReason(), msg)
 	}
 	if rErr.IsFatal() {
@@ -855,14 +891,15 @@ func (r *ReleaseReconciler) reportError(op *releaseOperation, rErr ReconcileErro
 
 func (r *ReleaseReconciler) updateStatus(op *releaseOperation, phase kv1alpha1.ReleasePhase, message string, force bool) (ctrl.Result, error) {
 	message = truncateStatusMessage(message)
-	if phase == kv1alpha1.ReleasePhaseReady {
-		r.RoleStore.RegisterRelease(op.request.NamespacedName, op.roles)
-	} else {
+	if phase != kv1alpha1.ReleasePhaseReady {
 		r.RoleStore.UnRegisterRelease(op.request.NamespacedName)
 	}
 	observed := op.release.Status.ObservedGeneration == op.release.Generation &&
 		readyConditionUpToDate(op.release.Status.Conditions, phase, message, op.release.Generation)
 	if op.release.Status.Phase == phase && op.release.Status.Message == message && observed && !force {
+		if phase == kv1alpha1.ReleasePhaseReady {
+			r.RoleStore.RegisterRelease(op.request.NamespacedName, op.roles)
+		}
 		op.logger.V(1).Info("Release phase and message are already up-to-date", "phase", phase, "message", message)
 		return ctrl.Result{}, nil
 	}
@@ -880,7 +917,9 @@ func (r *ReleaseReconciler) updateStatus(op *releaseOperation, phase kv1alpha1.R
 		op.logger.V(1).Info("Error updating status. Hidden as first one", "phase", phase)
 		return ctrl.Result{RequeueAfter: time.Millisecond * 200}, nil
 	}
-	//fmt.Printf("-----------------------: %s\n", phase)
+	if phase == kv1alpha1.ReleasePhaseReady {
+		r.RoleStore.RegisterRelease(op.request.NamespacedName, op.roles)
+	}
 	r.statusFailures.clear(op.request.NamespacedName)
 	return ctrl.Result{}, err
 }

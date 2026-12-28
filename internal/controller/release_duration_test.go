@@ -169,11 +169,16 @@ func TestShortIntervalsAreClampedToMinReconcileIntervalAndNotFoundClearsRoles(t 
 		t.Fatalf("HelmRelease upgrade retryInterval = %+v, want %v", hr.Spec.Upgrade, MinReconcileInterval)
 	}
 
-	// Verify NotFound reconciliation unregisters stale role entries even if finalizer was force-removed.
+	// Verify NotFound reconciliation unregisters stale role entries even if finalizer was force-removed,
+	// and a Release never satisfies its own role dependency.
 	rs := testbed.reconciler.RoleStore
+	peerKey := types.NamespacedName{Namespace: demoKey.Namespace, Name: "peer-consumer"}
 	rs.RegisterRelease(demoKey, []string{"db-provider"})
-	if got := rs.MissingDependency(demoKey, []string{"db-provider"}); got != "" {
-		t.Fatalf("expected pre-registered role to satisfy dependency, got missing=%q", got)
+	if got := rs.MissingDependency(demoKey, []string{"db-provider"}); got != "db-provider" {
+		t.Fatalf("expected Release not to satisfy its own role dependency, got missing=%q", got)
+	}
+	if got := rs.MissingDependency(peerKey, []string{"db-provider"}); got != "" {
+		t.Fatalf("expected pre-registered role to satisfy peer dependency, got missing=%q", got)
 	}
 	rel := &kv1alpha1.Release{}
 	if err := testbed.client.Get(context.Background(), demoKey, rel); err != nil {
@@ -189,7 +194,42 @@ func TestShortIntervalsAreClampedToMinReconcileIntervalAndNotFoundClearsRoles(t 
 	if _, err := testbed.reconciler.Reconcile(context.Background(), ctrl.Request{NamespacedName: demoKey}); err != nil {
 		t.Fatalf("NotFound reconcile failed: %v", err)
 	}
-	if got := rs.MissingDependency(demoKey, []string{"db-provider"}); got != "db-provider" {
+	if got := rs.MissingDependency(peerKey, []string{"db-provider"}); got != "db-provider" {
 		t.Fatalf("expected NotFound reconciliation to unregister stale Release roles, got missing=%q", got)
+	}
+}
+
+func TestZeroJSONDurationInheritsDefaultsInsteadOfClampingToMinimum(t *testing.T) {
+	testbed := newReleaseTestbed(t, fmt.Sprintf(afterRenderPackage, "", "    interval: 15m\n    timeout: 6m"), "", "")
+	changeRelease(t, testbed, func(r *kv1alpha1.Release) {
+		r.Spec.Package.Interval = *invalidDuration(t, "0s")
+		r.Spec.ModuleOverrides = []kv1alpha1.ModuleOverrideSpec{{
+			Module:   "main",
+			Interval: invalidDuration(t, "0s"),
+			Timeout:  invalidDuration(t, "0s"),
+		}}
+	})
+	if got := testbed.reconcile(t); got.err != nil {
+		t.Fatalf("reconcile with 0s JSON durations failed: %v (status=%q)", got.err, got.status)
+	}
+
+	wantPkgInterval := testbed.reconciler.ConfigStore.GetDefaultPackageInterval()
+	if wantPkgInterval != 30*time.Minute {
+		t.Fatalf("unexpected defaultPackageInterval %v, want 30m", wantPkgInterval)
+	}
+	oci := &sourcev1.OCIRepository{}
+	if err := testbed.client.Get(context.Background(), types.NamespacedName{Namespace: "apps", Name: "kcd-demo"}, oci); err != nil {
+		t.Fatal(err)
+	}
+	if oci.Spec.Interval.Duration != wantPkgInterval {
+		t.Fatalf("OCIRepository interval = %v, want default %v (not clamped 30s)", oci.Spec.Interval.Duration, wantPkgInterval)
+	}
+
+	hr := getDemoMain(t, testbed)
+	if hr.Spec.Interval.Duration != 15*time.Minute {
+		t.Fatalf("HelmRelease interval = %v, want inherited module interval 15m", hr.Spec.Interval.Duration)
+	}
+	if hr.Spec.Timeout == nil || hr.Spec.Timeout.Duration != 6*time.Minute {
+		t.Fatalf("HelmRelease timeout = %v, want inherited module timeout 6m", hr.Spec.Timeout)
 	}
 }

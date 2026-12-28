@@ -2,6 +2,7 @@
 package kuboschema
 
 import (
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -256,5 +257,235 @@ func TestAllDigitPropertyNameRejected(t *testing.T) {
 	if _, err := CollectConnectionDecls(openAPI, false); err == nil ||
 		!strings.Contains(err.Error(), "all-digit") {
 		t.Fatalf("expected an all-digit rejection, got %v", err)
+	}
+}
+
+func TestOpenAPIConnectionRefParity(t *testing.T) {
+	const draft = "http://json-schema.org/schema#"
+	rejected := map[string]struct {
+		schema KuboSchema
+		want   string
+	}{
+		"literal string default": {
+			schema: KuboSchema{
+				"$schema": draft,
+				"type":    "object",
+				"properties": map[string]interface{}{
+					"db": map[string]interface{}{
+						"type":              "string",
+						"default":           "hardcoded-pg",
+						MarkerConnectionRef: map[string]interface{}{"contract": "database-server"},
+					},
+				},
+			},
+			want: "template string",
+		},
+		"non-string default": {
+			schema: KuboSchema{
+				"$schema": draft,
+				"type":    "object",
+				"properties": map[string]interface{}{
+					"db": map[string]interface{}{
+						"type":              "string",
+						"default":           123,
+						MarkerConnectionRef: map[string]interface{}{"contract": "database-server"},
+					},
+				},
+			},
+			want: "template string",
+		},
+		"invalid kind": {
+			schema: KuboSchema{
+				"$schema": draft,
+				"type":    "object",
+				"properties": map[string]interface{}{
+					"db": map[string]interface{}{
+						"type":              "string",
+						MarkerConnectionRef: map[string]interface{}{"contract": "database-server", "kind": "ClusterConnection"},
+					},
+				},
+			},
+			want: "'kind' must be 'Connection'",
+		},
+		"missing contract": {
+			schema: KuboSchema{
+				"$schema": draft,
+				"type":    "object",
+				"properties": map[string]interface{}{
+					"db": map[string]interface{}{
+						"type":              "string",
+						MarkerConnectionRef: map[string]interface{}{},
+					},
+				},
+			},
+			want: "'contract' is required",
+		},
+		"non-object marker": {
+			schema: KuboSchema{
+				"$schema": draft,
+				"type":    "object",
+				"properties": map[string]interface{}{
+					"db": map[string]interface{}{
+						"type":              "string",
+						MarkerConnectionRef: "database-server",
+					},
+				},
+			},
+			want: "must be an object",
+		},
+		"dual connectionRef and claim markers": {
+			schema: KuboSchema{
+				"$schema": draft,
+				"type":    "object",
+				"properties": map[string]interface{}{
+					"db": map[string]interface{}{
+						"type":              "string",
+						MarkerConnectionRef: map[string]interface{}{"contract": "database-server"},
+						MarkerClaim:         map[string]interface{}{"contract": "database-server"},
+					},
+				},
+			},
+			want: "both",
+		},
+	}
+
+	for name, c := range rejected {
+		t.Run(name, func(t *testing.T) {
+			if _, err := Kubo2openAPI(c.schema, false); err == nil || !strings.Contains(err.Error(), c.want) {
+				t.Errorf("Kubo2openAPI: got %v, want error containing %q", err, c.want)
+			}
+			if _, err := CollectConnectionDecls(c.schema, false); err == nil || !strings.Contains(err.Error(), c.want) {
+				t.Errorf("CollectConnectionDecls: got %v, want error containing %q", err, c.want)
+			}
+		})
+	}
+
+	t.Run("template default accepted in OpenAPI parameters and rejected in context or array", func(t *testing.T) {
+		validOpenAPI := KuboSchema{
+			"$schema": draft,
+			"type":    "object",
+			"properties": map[string]interface{}{
+				"db": map[string]interface{}{
+					"type":              "string",
+					"default":           "{{ .Context.defaults.db }}",
+					MarkerConnectionRef: map[string]interface{}{"contract": "database-server"},
+				},
+			},
+		}
+		openAPI, err := Kubo2openAPI(validOpenAPI, false)
+		if err != nil {
+			t.Fatalf("Kubo2openAPI rejected valid template default: %v", err)
+		}
+		decls, err := CollectConnectionDecls(openAPI, false)
+		if err != nil || len(decls) != 1 || decls[0].Default != "{{ .Context.defaults.db }}" {
+			t.Fatalf("unexpected decls: %+v (%v)", decls, err)
+		}
+		if _, err := CollectConnectionDecls(openAPI, true); err == nil || !strings.Contains(err.Error(), "cannot have a default") {
+			t.Fatalf("expected context default rejection, got %v", err)
+		}
+	})
+}
+
+func TestInvalidRefPathSegmentsRejectedInBothModes(t *testing.T) {
+	const draft = "http://json-schema.org/schema#"
+	badKeys := []string{"[]", "0", "8080", "+0", "-1", ""}
+
+	for _, badKey := range badKeys {
+		t.Run("simplified/leaf/"+badKey, func(t *testing.T) {
+			schema := KuboSchema{
+				"properties": map[string]interface{}{
+					"nested": map[string]interface{}{
+						"properties": map[string]interface{}{
+							badKey: map[string]interface{}{"type": TypeConnectionRef, "contract": "db"},
+						},
+					},
+				},
+			}
+			openAPI, err := Kubo2openAPI(schema, false)
+			if err != nil {
+				t.Fatalf("Kubo2openAPI failed: %v", err)
+			}
+			if _, err := CollectConnectionDecls(openAPI, false); err == nil {
+				t.Fatalf("expected CollectConnectionDecls to reject property %q", badKey)
+			}
+		})
+
+		t.Run("openapi/parent/"+badKey, func(t *testing.T) {
+			schema := KuboSchema{
+				"$schema": draft,
+				"type":    "object",
+				"properties": map[string]interface{}{
+					badKey: map[string]interface{}{
+						"type": "object",
+						"properties": map[string]interface{}{
+							"db": map[string]interface{}{
+								"type":              "string",
+								MarkerConnectionRef: map[string]interface{}{"contract": "db"},
+							},
+						},
+					},
+				},
+			}
+			openAPI, err := Kubo2openAPI(schema, false)
+			if err != nil {
+				t.Fatalf("Kubo2openAPI failed: %v", err)
+			}
+			if _, err := CollectConnectionDecls(openAPI, false); err == nil {
+				t.Fatalf("expected CollectConnectionDecls to reject parent property %q", badKey)
+			}
+		})
+	}
+
+	t.Run("non-ref properties with numeric or bracket names remain allowed", func(t *testing.T) {
+		schema := KuboSchema{
+			"properties": map[string]interface{}{
+				"8080": map[string]interface{}{"type": "string"},
+				"+0":   map[string]interface{}{"type": "string"},
+				"-1":   map[string]interface{}{"type": "string"},
+				"[]":   map[string]interface{}{"type": "string"},
+				"db":   map[string]interface{}{"type": TypeConnectionRef, "contract": "db"},
+			},
+		}
+		openAPI, err := Kubo2openAPI(schema, false)
+		if err != nil {
+			t.Fatalf("Kubo2openAPI failed: %v", err)
+		}
+		decls, err := CollectConnectionDecls(openAPI, false)
+		if err != nil || len(decls) != 1 || !reflect.DeepEqual(decls[0].Path, []string{"db"}) {
+			t.Fatalf("unexpected decls: %+v (%v)", decls, err)
+		}
+	})
+}
+
+func TestCollectConnectionDeclsDeterministicOrder(t *testing.T) {
+	schema := KuboSchema{
+		"properties": map[string]interface{}{
+			"zeta":  map[string]interface{}{"type": TypeConnectionRef, "contract": "c", "required": true},
+			"alpha": map[string]interface{}{"type": TypeConnectionRef, "contract": "c", "required": true},
+			"mid":   map[string]interface{}{"type": TypeConnectionRef, "contract": "c", "required": true},
+			"beta":  map[string]interface{}{"type": TypeConnectionRef, "contract": "c", "required": true},
+		},
+	}
+	wantOrder := [][]string{{"alpha"}, {"beta"}, {"mid"}, {"zeta"}}
+	wantReq := []interface{}{"alpha", "beta", "mid", "zeta"}
+	for range 50 {
+		openAPI, err := Kubo2openAPI(schema, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !reflect.DeepEqual(openAPI["required"], wantReq) {
+			t.Fatalf("required order = %v, want %v", openAPI["required"], wantReq)
+		}
+		decls, err := CollectConnectionDecls(openAPI, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		gotOrder := make([][]string, len(decls))
+		for i, d := range decls {
+			gotOrder[i] = d.Path
+		}
+		if !reflect.DeepEqual(gotOrder, wantOrder) {
+			t.Fatalf("decl order = %v, want %v", gotOrder, wantOrder)
+		}
 	}
 }

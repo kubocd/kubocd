@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	kv1alpha1 "kubocd/api/v1alpha1"
+	"strings"
 	"testing"
 
 	"github.com/go-logr/logr"
@@ -103,13 +104,14 @@ func TestContextParentDepthExactBoundaryNodeCapAndTransientGetError(t *testing.T
 			})
 			parents = append(parents, kv1alpha1.NamespacedName{Name: name})
 		}
+		const ctxRootName = "root"
 		objs = append(objs, &kv1alpha1.Context{
-			ObjectMeta: metav1.ObjectMeta{Namespace: sourceOwnerNamespace, Name: "root"},
+			ObjectMeta: metav1.ObjectMeta{Namespace: sourceOwnerNamespace, Name: ctxRootName},
 			Spec:       kv1alpha1.ContextSpec{Parents: parents},
 		})
 		cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(objs...).WithStatusSubresource(&kv1alpha1.Context{}).Build()
 		rec := &ContextReconciler{Client: cl, EventRecorder: record.NewFakeRecorder(10), Logger: logr.Discard()}
-		if _, err := rec.Reconcile(context.Background(), ctrl.Request{NamespacedName: types.NamespacedName{Namespace: sourceOwnerNamespace, Name: "root"}}); err == nil {
+		if _, err := rec.Reconcile(context.Background(), ctrl.Request{NamespacedName: types.NamespacedName{Namespace: sourceOwnerNamespace, Name: ctxRootName}}); err == nil {
 			t.Fatal("expected recoverable error when parent graph exceeds 256 visited nodes")
 		}
 	})
@@ -156,6 +158,178 @@ func TestContextParentDepthExactBoundaryNodeCapAndTransientGetError(t *testing.T
 			NamespacedName: types.NamespacedName{Namespace: sourceOwnerNamespace, Name: ctxDepth33},
 		}); err == nil {
 			t.Fatal("DAG shortcut edge bypassed depth 32 cap")
+		}
+	})
+}
+
+func TestContextNegativeCacheBoundsAndEventDeduplication(t *testing.T) {
+	const (
+		ctxRootName    = "root"
+		ctxMissingLeaf = "missing-leaf"
+		ctxTooMany     = "too-many"
+		ctxOtherNS     = "other-ns"
+		ctxProbe       = "probe"
+	)
+	scheme := runtime.NewScheme()
+	if err := kv1alpha1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("missing diamond DAG queries missing parent once via negative cache", func(t *testing.T) {
+		// 10-layer binary diamond converging on a single missing leaf ("missing-leaf")
+		// has 2^10 = 1024 paths, and negative caching must keep Get("missing-leaf") at 1.
+		objs := make([]client.Object, 0, 25)
+		objs = append(objs, &kv1alpha1.Context{
+			ObjectMeta: metav1.ObjectMeta{Namespace: sourceOwnerNamespace, Name: "d-0-a"},
+			Spec:       kv1alpha1.ContextSpec{Parents: []kv1alpha1.NamespacedName{{Name: ctxMissingLeaf}}},
+		}, &kv1alpha1.Context{
+			ObjectMeta: metav1.ObjectMeta{Namespace: sourceOwnerNamespace, Name: "d-0-b"},
+			Spec:       kv1alpha1.ContextSpec{Parents: []kv1alpha1.NamespacedName{{Name: ctxMissingLeaf}}},
+		})
+		for layer := 1; layer <= 10; layer++ {
+			prevA := fmt.Sprintf("d-%d-a", layer-1)
+			prevB := fmt.Sprintf("d-%d-b", layer-1)
+			objs = append(objs, &kv1alpha1.Context{
+				ObjectMeta: metav1.ObjectMeta{Namespace: sourceOwnerNamespace, Name: fmt.Sprintf("d-%d-a", layer)},
+				Spec:       kv1alpha1.ContextSpec{Parents: []kv1alpha1.NamespacedName{{Name: prevA}, {Name: prevB}}},
+			}, &kv1alpha1.Context{
+				ObjectMeta: metav1.ObjectMeta{Namespace: sourceOwnerNamespace, Name: fmt.Sprintf("d-%d-b", layer)},
+				Spec:       kv1alpha1.ContextSpec{Parents: []kv1alpha1.NamespacedName{{Name: prevA}, {Name: prevB}}},
+			})
+		}
+		objs = append(objs, &kv1alpha1.Context{
+			ObjectMeta: metav1.ObjectMeta{Namespace: sourceOwnerNamespace, Name: ctxRootName},
+			Spec:       kv1alpha1.ContextSpec{Parents: []kv1alpha1.NamespacedName{{Name: "d-10-a"}, {Name: "d-10-b"}}},
+		})
+		base := fake.NewClientBuilder().WithScheme(scheme).WithObjects(objs...).WithStatusSubresource(&kv1alpha1.Context{}).Build()
+		missingGets := 0
+		wrapped := interceptor.NewClient(base, interceptor.Funcs{
+			Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+				if key.Name == ctxMissingLeaf {
+					missingGets++
+				}
+				return c.Get(ctx, key, obj, opts...)
+			},
+		})
+		rec := &ContextReconciler{Client: wrapped, EventRecorder: record.NewFakeRecorder(10), Logger: logr.Discard()}
+		_, _ = rec.Reconcile(context.Background(), ctrl.Request{NamespacedName: types.NamespacedName{Namespace: sourceOwnerNamespace, Name: ctxRootName}})
+		if missingGets != 1 {
+			t.Fatalf("missing diamond leaf queried %d times, want 1", missingGets)
+		}
+	})
+
+	t.Run("spec.parents over 256 is rejected fatally", func(t *testing.T) {
+		parents := make([]kv1alpha1.NamespacedName, maxContextParents+1)
+		for i := range parents {
+			parents[i] = kv1alpha1.NamespacedName{Name: "p"}
+		}
+		ctxObj := &kv1alpha1.Context{
+			ObjectMeta: metav1.ObjectMeta{Namespace: sourceOwnerNamespace, Name: ctxTooMany},
+			Spec:       kv1alpha1.ContextSpec{Parents: parents},
+		}
+		cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(ctxObj).WithStatusSubresource(&kv1alpha1.Context{}).Build()
+		recorder := record.NewFakeRecorder(10)
+		rec := &ContextReconciler{Client: cl, EventRecorder: recorder, Logger: logr.Discard()}
+		if _, err := rec.Reconcile(context.Background(), ctrl.Request{
+			NamespacedName: types.NamespacedName{Namespace: sourceOwnerNamespace, Name: ctxTooMany},
+		}); err != nil {
+			t.Fatalf("expected fatal non-retrying TooManyParents error, got %v", err)
+		}
+		got := &kv1alpha1.Context{}
+		if err := cl.Get(context.Background(), types.NamespacedName{Namespace: sourceOwnerNamespace, Name: ctxTooMany}, got); err != nil {
+			t.Fatal(err)
+		}
+		if got.Status.Phase != kv1alpha1.ContextPhaseError {
+			t.Fatalf("phase = %q, want ERROR", got.Status.Phase)
+		}
+		select {
+		case ev := <-recorder.Events:
+			if !strings.Contains(ev, "TooManyParents") {
+				t.Fatalf("unexpected event %q, want TooManyParents", ev)
+			}
+		default:
+			t.Fatal("expected TooManyParents Warning event")
+		}
+	})
+
+	t.Run("MissingParent events are deduplicated across unchanged reconciles", func(t *testing.T) {
+		secretParent := &kv1alpha1.Context{
+			ObjectMeta: metav1.ObjectMeta{Namespace: ctxOtherNS, Name: "private"},
+			Spec:       kv1alpha1.ContextSpec{Context: &apiextensionsv1.JSON{Raw: []byte(`{"secret":"v1"}`)}},
+			Status:     kv1alpha1.ContextStatus{Phase: kv1alpha1.ContextPhaseReady},
+		}
+		child := &kv1alpha1.Context{
+			ObjectMeta: metav1.ObjectMeta{Namespace: sourceOwnerNamespace, Name: ctxProbe},
+			Spec:       kv1alpha1.ContextSpec{Parents: []kv1alpha1.NamespacedName{{Namespace: ctxOtherNS, Name: "private"}}},
+		}
+		cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(secretParent, child).WithStatusSubresource(&kv1alpha1.Context{}).Build()
+		recorder := record.NewFakeRecorder(10)
+		rec := &ContextReconciler{Client: cl, EventRecorder: recorder, Logger: logr.Discard()}
+		req := ctrl.Request{NamespacedName: types.NamespacedName{Namespace: sourceOwnerNamespace, Name: ctxProbe}}
+
+		if _, err := rec.Reconcile(context.Background(), req); err != nil {
+			t.Fatalf("first reconcile error: %v", err)
+		}
+		if len(recorder.Events) != 1 {
+			t.Fatalf("first reconcile emitted %d events, want 1", len(recorder.Events))
+		}
+		<-recorder.Events
+
+		// Repeated reconciles triggered by cross-namespace parent edits must emit zero extra MissingParent events.
+		for range 3 {
+			if _, err := rec.Reconcile(context.Background(), req); err != nil {
+				t.Fatalf("repeat reconcile error: %v", err)
+			}
+		}
+		if len(recorder.Events) != 0 {
+			t.Fatalf("repeat reconciles emitted %d duplicate MissingParent events, want 0", len(recorder.Events))
+		}
+	})
+}
+
+func TestReleaseContextsCapAndContextNotFoundEventDeduplication(t *testing.T) {
+	t.Run("spec.contexts over 256 is rejected fatally", func(t *testing.T) {
+		tb := newReleaseTestbed(t, fmt.Sprintf(reconciledPackage, "replicas: 1"), "", "")
+		ctxs := make([]kv1alpha1.NamespacedName, maxReleaseContexts+1)
+		for i := range ctxs {
+			ctxs[i] = kv1alpha1.NamespacedName{Namespace: sourceOwnerNamespace, Name: "c"}
+		}
+		changeRelease(t, tb, func(r *kv1alpha1.Release) { r.Spec.Contexts = ctxs })
+		got := tb.reconcile(t)
+		if got.err != nil {
+			t.Fatalf("expected fatal non-retrying TooManyContexts error, got %v", got.err)
+		}
+		rel := demoRelease(t, tb)
+		if rel.Status.Phase != kv1alpha1.ReleasePhaseError || !strings.Contains(rel.Status.Message, "spec.contexts exceeds maximum of 256") {
+			t.Fatalf("unexpected status: phase=%q msg=%q", rel.Status.Phase, rel.Status.Message)
+		}
+	})
+
+	t.Run("ContextNotFound Warning events are deduplicated on unchanged status", func(t *testing.T) {
+		tb := newReleaseTestbed(t, fmt.Sprintf(reconciledPackage, "replicas: 1"), "", "", withMissingContext(t))
+		rec1 := tb.reconcile(t)
+		if rec1.err != nil {
+			t.Fatalf("reconcile 1 error: %v", rec1.err)
+		}
+		countContextNotFound := func(events []string) int {
+			n := 0
+			for _, ev := range events {
+				if strings.Contains(ev, "ContextNotFound") {
+					n++
+				}
+			}
+			return n
+		}
+		if n := countContextNotFound(rec1.events); n != 1 {
+			t.Fatalf("first reconcile emitted %d ContextNotFound events, want 1 (%v)", n, rec1.events)
+		}
+		// Subsequent reconciles with unchanged missing/denied context must emit 0 duplicate ContextNotFound events.
+		rec2 := tb.reconcile(t)
+		if rec2.err != nil {
+			t.Fatalf("reconcile 2 error: %v", rec2.err)
+		}
+		if n := countContextNotFound(rec2.events); n != 0 {
+			t.Fatalf("second reconcile emitted %d duplicate ContextNotFound events, want 0 (%v)", n, rec2.events)
 		}
 	})
 }

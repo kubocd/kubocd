@@ -75,6 +75,10 @@ func (r *ReleaseReconciler) handleHelmRelease(op *releaseOperation, rendered *ku
 		return nil, NewReconcileError(fmt.Errorf("HelmRelease '%s' exists and is not controlled by this Release", helmReleaseName),
 			false, "HelmReleaseOwner")
 	}
+	if !helmRelease.DeletionTimestamp.IsZero() {
+		op.helmReleaseStates[module.Name] = computeHelmReleaseState(helmRelease)
+		return helmRelease, nil
+	}
 	changed, err := patchHelmRelease(r, op, helmRelease, rendered, module)
 	if err != nil {
 		return nil, helmReleaseReconcileError(err, "HelmReleasePatch")
@@ -193,19 +197,45 @@ func ValidateExecutionIdentity(identity string) error {
 	return nil
 }
 
+func disallowedHelmReleaseReason(hr *fluxv2.HelmRelease, helmRepositoryName string) string {
+	switch {
+	case hr.Spec.KubeConfig != nil:
+		return "kubeConfig set"
+	case hr.Spec.ChartRef != nil:
+		return "chartRef set"
+	case hr.Spec.Chart != nil:
+		src := hr.Spec.Chart.Spec.SourceRef
+		if src.Namespace != "" && src.Namespace != hr.Namespace {
+			return "cross-namespace chart sourceRef set"
+		}
+		if src.Kind != sourcev1.HelmRepositoryKind || src.Name != helmRepositoryName ||
+			(src.APIVersion != "" && src.APIVersion != sourcev1.GroupVersion.String()) {
+			return "non-companion chart sourceRef set"
+		}
+	}
+	return ""
+}
+
 // syncOwnedHelmReleaseExecutionIdentity re-pins pre-existing controlled HelmReleases to the
 // configured execution identity and strips cross-namespace DependsOn entries before any early
-// return (invalid durations, WAIT_OCI, WAIT_HELM_REPO, or Suspended). If an existing controlled
-// HelmRelease carries a non-nil KubeConfig, it is suspended in place (so Flux stops reconciling it
-// without redirecting remote workloads onto the local cluster), sibling local-cluster HelmReleases
-// are still re-pinned, and reconciliation fails closed before advancing package sources.
+// return (deletion, invalid durations, WAIT_OCI, WAIT_HELM_REPO, or Suspended). If an existing
+// controlled HelmRelease carries kubeConfig, chartRef, or a cross-namespace chart sourceRef, it
+// is suspended in place, sibling local-cluster HelmReleases are still re-pinned, and
+// reconciliation fails closed before advancing package sources or deleting children.
 func (r *ReleaseReconciler) syncOwnedHelmReleaseExecutionIdentity(op *releaseOperation) ReconcileError {
 	execID := r.OCIRepositoryOptions.ExecutionIdentity
 	if execID == "" {
 		return nil
 	}
+	listReader := client.Reader(r.Client)
+	if !op.release.DeletionTimestamp.IsZero() {
+		listReader = r.reader()
+	}
+	if listReader == nil {
+		return nil
+	}
 	list := &fluxv2.HelmReleaseList{}
-	if err := r.List(op.ctx, list, client.InNamespace(op.release.Namespace)); err != nil {
+	if err := listReader.List(op.ctx, list, client.InNamespace(op.release.Namespace)); err != nil {
 		if apierrors.IsNotFound(err) || absentKind(err) {
 			return nil
 		}
@@ -217,17 +247,17 @@ func (r *ReleaseReconciler) syncOwnedHelmReleaseExecutionIdentity(op *releaseOpe
 		if !metav1.IsControlledBy(hr, op.release) || !hr.DeletionTimestamp.IsZero() {
 			continue
 		}
-		if hr.Spec.KubeConfig != nil {
+		if reason := disallowedHelmReleaseReason(hr, op.helmRepositoryName); reason != "" {
 			if !hr.Spec.Suspend {
 				patch := mergeFromWithUIDAndResourceVersion(hr)
 				hr.Spec.Suspend = true
 				if err := r.Patch(op.ctx, hr, patch); err != nil && !apierrors.IsNotFound(err) {
-					return NewReconcileError(fmt.Errorf("error while suspending HelmRelease '%s' with kubeConfig: %s", hr.Name, apiError(err)), false, "HelmReleasePatch")
+					return NewReconcileError(fmt.Errorf("error while suspending HelmRelease '%s' with %s: %s", hr.Name, reason, apiError(err)), false, "HelmReleasePatch")
 				}
 			}
 			if firstBoundaryErr == nil {
 				firstBoundaryErr = NewReconcileError(
-					fmt.Errorf("%w: existing HelmRelease '%s' has kubeConfig set", kubopackage.ErrNamespaceBoundary, hr.Name),
+					fmt.Errorf("%w: existing HelmRelease '%s' has %s", kubopackage.ErrNamespaceBoundary, hr.Name, reason),
 					true,
 					"NamespaceBoundary",
 				)
@@ -333,6 +363,9 @@ func validateHelmReleaseBoundary(
 // older generation gives Unknown and no status. A Ready Unknown gives no
 // status either while helm-controller runs an action or awaits tests.
 func computeHelmReleaseState(helmRelease *fluxv2.HelmRelease) kv1alpha1.HelmReleaseState {
+	if !helmRelease.DeletionTimestamp.IsZero() {
+		return kv1alpha1.HelmReleaseState{Ready: metav1.ConditionUnknown}
+	}
 	if staleReady(helmRelease.Status.Conditions, helmRelease.Status.ObservedGeneration, helmRelease.Generation) {
 		return kv1alpha1.HelmReleaseState{Ready: metav1.ConditionUnknown}
 	}
@@ -530,10 +563,10 @@ func helmReleaseSpec(
 				return nil, fmt.Errorf("failed to merge spec patch for module '%s': %w", module.Name, err)
 			}
 		}
-		if !misc.IsZero(override.Timeout) {
+		if override.Timeout != nil && override.Timeout.Duration > 0 {
 			spec["timeout"] = override.Timeout
 		}
-		if !misc.IsZero(override.Interval) {
+		if override.Interval != nil && override.Interval.Duration > 0 {
 			spec["interval"] = override.Interval
 		}
 	}

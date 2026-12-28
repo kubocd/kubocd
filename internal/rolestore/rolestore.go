@@ -50,6 +50,19 @@ func New(configStore configstore.ConfigStore, logger logr.Logger) RoleStore {
 	}
 }
 
+func hasProviderExcluding(providers map[string]struct{}, excludeSelf bool, selfName string) bool {
+	if len(providers) == 0 {
+		return false
+	}
+	if !excludeSelf {
+		return true
+	}
+	if _, hasSelf := providers[selfName]; !hasSelf {
+		return true
+	}
+	return len(providers) > 1
+}
+
 func (store *roleStore) isDependencyOK(configuration configstore.Configuration, requester types.NamespacedName, dependency string) bool {
 	if configuration.IsClusterRole(dependency) {
 		store.logger.V(1).Info("dependency OK (cluster role)", "dependency", dependency, "requester", requester.String())
@@ -59,12 +72,12 @@ func (store *roleStore) isDependencyOK(configuration configstore.Configuration, 
 	if len(byNamespace) == 0 {
 		return false
 	}
-	if len(byNamespace[requester.Namespace]) > 0 {
+	if hasProviderExcluding(byNamespace[requester.Namespace], true, requester.Name) {
 		store.logger.V(1).Info("dependency OK (same namespace)", "dependency", dependency, "namespace", requester.Namespace, "requester", requester.String())
 		return true
 	}
 	for _, ns := range configuration.GetTrustedRoleNamespaces() {
-		if len(byNamespace[ns]) > 0 {
+		if hasProviderExcluding(byNamespace[ns], ns == requester.Namespace, requester.Name) {
 			store.logger.V(1).Info("dependency OK (trusted namespace)", "dependency", dependency, "namespace", ns, "requester", requester.String())
 			return true
 		}

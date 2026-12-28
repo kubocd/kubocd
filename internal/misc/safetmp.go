@@ -109,7 +109,8 @@ func SafeRemoveAt(parent RootedDir, name string) error {
 	if _, err := parent.checked(filepath.Dir(name)); err != nil {
 		return err
 	}
-	info, err := parent.Root.Lstat(joinPathComponents(parent.Rel, name))
+	cleanName := filepath.Clean(name)
+	info, err := parent.Root.Lstat(joinPathComponents(parent.Rel, cleanName))
 	if os.IsNotExist(err) {
 		return nil
 	}

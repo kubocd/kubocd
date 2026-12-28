@@ -40,8 +40,15 @@ func (r *ReleaseReconciler) syncOwnedOutputConnectionGrants(op *releaseOperation
 	if !r.ConnectionsGate {
 		return nil
 	}
+	listReader := client.Reader(r.Client)
+	if !op.release.DeletionTimestamp.IsZero() {
+		listReader = r.reader()
+	}
+	if listReader == nil {
+		return nil
+	}
 	connections := &kv1alpha1.ConnectionList{}
-	if err := r.List(op.ctx, connections, client.InNamespace(op.release.Namespace)); err != nil {
+	if err := listReader.List(op.ctx, connections, client.InNamespace(op.release.Namespace)); err != nil {
 		if apierrors.IsNotFound(err) || absentKind(err) {
 			return nil
 		}
@@ -151,8 +158,18 @@ func (r *ReleaseReconciler) handleOutputConnection(op *releaseOperation, connect
 		//nolint:staticcheck // Kubernetes Kind name starts the message
 		return nil, NewReconcileError(fmt.Errorf("Connection '%s' exists and is not controlled by this Release", connectionName), false, "ConnectionOwner")
 	}
-	// Connection exists and is controlled by this Release. Update if needed.
+	// Connection exists and is controlled by this Release. Update if needed unless terminating.
 	op.outputConnectionK8sName[connectionName] = struct{}{} // Mark as non-orphan
+	if !connection.DeletionTimestamp.IsZero() {
+		op.outputConnectionByName[outputRendered.Name] = kv1alpha1.ReleaseOutputConnection{
+			Kind:      connection.GetKind(),
+			Name:      connection.Name,
+			Namespace: connection.Namespace,
+			Phase:     "",
+			Message:   "being removed",
+		}
+		return connection, nil
+	}
 	changed, err := patchConnection(r, op, connection, outputRendered, allowedNamespaces)
 	if err != nil {
 		return nil, NewReconcileError(err, false, "ConnectionPatch")

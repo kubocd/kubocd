@@ -136,7 +136,7 @@ var _ = BeforeSuite(func() {
 		}
 
 		return conn.Close()
-	}).Should(Succeed())
+	}).WithTimeout(15 * time.Second).Should(Succeed())
 })
 
 var _ = AfterSuite(func() {

@@ -106,13 +106,12 @@ func compileContract(contract *kv1alpha1.ClusterContract) (defaultValues map[str
 			return nil, nil, nil, fmt.Errorf("unable to parse empty schema")
 		}
 	}
-	sch, err = kuboschema.Kubo2openAPI(sch, false)
+	if len(sch) == 0 {
+		sch["properties"] = map[string]interface{}{}
+	}
+	goSchema, err = kuboschema.Kubo2openAPISchema(sch, false)
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("error on kubocd schema conversion: %w", err)
-	}
-	goSchema, err = kuboschema.CompileSchema(sch)
-	if err != nil {
-		return nil, nil, nil, fmt.Errorf("error on schema compilation: %w", err)
 	}
 	decoded := goSchema.Decoded()
 	defaultValues, err = kuboschema.Defaulter(decoded)

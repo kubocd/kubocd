@@ -256,12 +256,14 @@ func (r *ReleaseReconciler) deleteOrphanClaims(op *releaseOperation) ReconcileEr
 	}
 	for i := range claims.Items {
 		claim := &claims.Items[i]
-		if _, ok := op.claimNames[claim.Name]; ok || !metav1.IsControlledBy(claim, op.release) {
+		if _, ok := op.claimNames[claim.Name]; ok || !metav1.IsControlledBy(claim, op.release) || !claim.DeletionTimestamp.IsZero() {
 			continue
 		}
 		op.logger.V(0).Info("Deleting orphan claim", "name", claim.Name)
 		if err := client.IgnoreNotFound(r.Delete(op.ctx, claim, client.Preconditions{UID: &claim.UID})); err != nil {
-			op.logger.Error(errors.New(apiError(err)), "unable to delete claim", "claim", claim.Name)
+			apiMsg := apiError(err)
+			op.logger.Error(errors.New(apiMsg), "unable to delete claim", "claim", claim.Name)
+			return NewReconcileError(fmt.Errorf("unable to delete orphan Claim '%s': %s", claim.Name, apiMsg), false, "ClaimDelete")
 		}
 	}
 	return nil

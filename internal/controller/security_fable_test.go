@@ -299,12 +299,12 @@ func TestFableS3DisabledModuleUninstalledAndZeroSteadyStateAPIReaderList(t *test
 	}
 }
 
-func makeTestChartArchive(t *testing.T, name, version string, payloadSize int) []byte {
+func makeTestChartArchive(t *testing.T, name string, payloadSize int) []byte {
 	t.Helper()
 	var buf bytes.Buffer
 	gz := gzip.NewWriter(&buf)
 	tw := tar.NewWriter(gz)
-	chartYAML := fmt.Sprintf("apiVersion: v2\nname: %s\nversion: %s\n", name, version)
+	chartYAML := fmt.Sprintf("apiVersion: v2\nname: %s\nversion: %s\n", name, testPkgTag)
 	if err := tw.WriteHeader(&tar.Header{
 		Typeflag: tar.TypeReg,
 		Name:     name + "/Chart.yaml",
@@ -348,7 +348,7 @@ func TestFableS4AtomicPublishIdempotentAndCumulativeChartBudget(t *testing.T) {
 	if err := os.MkdirAll(stageDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	tgzBytes := makeTestChartArchive(t, "c1", "1.0.0", 64)
+	tgzBytes := makeTestChartArchive(t, "c1", 64)
 	if err := os.WriteFile(filepath.Join(stageDir, "c1-1.0.0.tgz"), tgzBytes, 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -384,7 +384,7 @@ func TestFableS4AtomicPublishIdempotentAndCumulativeChartBudget(t *testing.T) {
 	}
 	for i := 1; i <= 3; i++ {
 		name := fmt.Sprintf("chart%d", i)
-		b := makeTestChartArchive(t, name, "1.0.0", 2048)
+		b := makeTestChartArchive(t, name, 2048)
 		if err := os.WriteFile(filepath.Join(stage2, name+"-1.0.0.tgz"), b, 0o600); err != nil {
 			t.Fatal(err)
 		}
@@ -505,7 +505,7 @@ func TestFableSF2PublishedBudget(t *testing.T) {
 	if err := os.MkdirAll(stageDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	tgz := makeTestChartArchive(t, "app", "1.0.0", 2048)
+	tgz := makeTestChartArchive(t, "app", 2048)
 	if err := os.WriteFile(filepath.Join(stageDir, "app-1.0.0.tgz"), tgz, 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -538,9 +538,10 @@ func TestFableSF2PublishedBudget(t *testing.T) {
 		t.Fatalf("idempotent rel1 check failed: %v", rerr)
 	}
 
-	// D4 fail-safe: missing served-revision.txt must mark nothing reclaimable so active rev1 is preserved.
-	if reclaim := findReclaimablePublishedDirs(rel1HR, rel1Meta, rev2Digest); len(reclaim) != 0 {
-		t.Fatalf("D4 fail-safe violated: missing served-revision.txt marked %v reclaimable", reclaim)
+	// D4 fail-safe: missing served-revision.txt with live rev1 protected by HelmRepository marks nothing reclaimable,
+	// and unreadable served-revision.txt (non-ENOENT) also marks nothing reclaimable.
+	if reclaim := findReclaimableDirsForStage(rel1HR, rel1Meta, rev2Digest, rev1Digest); len(reclaim) != 0 {
+		t.Fatalf("D4 fail-safe violated: live HelmRepository digest marked %v reclaimable", reclaim)
 	}
 
 	// Mark rev1 as actively served via markServedRevisionAndPrune (simulating HelmRepository Ready on rev1).
@@ -563,7 +564,7 @@ func TestFableSF2PublishedBudget(t *testing.T) {
 
 	// Multi-step upgrade: rev3 arrives before rev2 HelmRepository is Ready.
 	// served-revision.txt still points to rev1, so rev2 (unserved) is reclaimable and rev1 stays protected.
-	reclaimForRev3 := findReclaimablePublishedDirs(rel1HR, rel1Meta, rev3Digest)
+	reclaimForRev3 := findReclaimableDirsForStage(rel1HR, rel1Meta, rev3Digest)
 	if len(reclaimForRev3) != 1 || reclaimForRev3[0] != rel1Pub2 {
 		t.Fatalf("expected only unserved rev2 to be reclaimable, got %v", reclaimForRev3)
 	}
@@ -673,10 +674,10 @@ func TestCodexPublishedReclamationProtectsLiveHelmRepositoryOnMarkerFailure(t *t
 	if !canReclaim || len(liveDigests) != 1 || liveDigests[0] != digestB {
 		t.Fatalf("liveHelmRepositoryDigests() = (%v, %v), want ([%s], true)", liveDigests, canReclaim, digestB)
 	}
-	reclaim := findReclaimablePublishedDirs(relHR, relMeta, digestC, liveDigests...)
+	reclaim := findReclaimableDirsForStage(relHR, relMeta, digestC, liveDigests...)
 	wantReclaim := filepath.Join(relHR, digestX)
 	if len(reclaim) != 1 || reclaim[0] != wantReclaim {
-		t.Fatalf("findReclaimablePublishedDirs() = %v, want only unserved [%s] (preserving A, live B, incoming C)",
+		t.Fatalf("findReclaimableDirsForStage() = %v, want only unserved [%s] (preserving A, live B, incoming C)",
 			reclaim, wantReclaim)
 	}
 	for _, staleDir := range reclaim {
@@ -714,5 +715,92 @@ func TestCodexPublishedReclamationProtectsLiveHelmRepositoryOnMarkerFailure(t *t
 	recErr := &ReleaseReconciler{Client: staleClient, APIReader: errReader, ServerRoot: serverRoot}
 	if _, ok := recErr.liveHelmRepositoryDigests(op); ok {
 		t.Fatal("expected liveHelmRepositoryDigests to fail safe (canReclaim=false) on transient Get error")
+	}
+}
+
+func TestPersistPackageMetadataClearsStaleRevisionBeforeOverwrite(t *testing.T) {
+	base := t.TempDir()
+	stageDir := filepath.Join(base, "stage")
+	metaDir := filepath.Join(base, "meta")
+	if err := os.MkdirAll(stageDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(metaDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	// Pre-populate rev1 metadata and revision.txt.
+	for name, body := range map[string]string{
+		"original.yaml": "name: rev1\n",
+		"status.yaml":   "chartByModule: {}\n",
+		"revision.txt":  "0.1.0@sha256:11111111111111111111111111111111",
+	} {
+		if err := os.WriteFile(filepath.Join(metaDir, name), []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Stage rev2 with original.yaml present but status.yaml missing to trigger mid-write failure.
+	if err := os.WriteFile(filepath.Join(stageDir, "original.yaml"), []byte("name: rev2\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	stageRoot, err := os.OpenRoot(stageDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = stageRoot.Close() }()
+
+	rec := &ReleaseReconciler{Fetcher: NewPackageFetcher(DefaultPackageLimits, 0, "")}
+	rerr := rec.persistPackageMetadata(stageRoot, metaDir, "0.2.0@sha256:22222222222222222222222222222222")
+	if rerr == nil {
+		t.Fatal("expected persistPackageMetadata to fail when staged status.yaml is missing")
+	}
+	if _, statErr := os.Stat(filepath.Join(metaDir, "revision.txt")); !os.IsNotExist(statErr) {
+		t.Fatalf("stale revision.txt must be removed before overwriting metadata, got stat err=%v", statErr)
+	}
+}
+
+func TestPreFirstReadyDigestPruningPreventsQuotaExhaustion(t *testing.T) {
+	serverRoot := t.TempDir()
+	relHR := filepath.Join(serverRoot, "hr", "apps", "demo")
+	relMeta := filepath.Join(serverRoot, "meta", "apps", "demo")
+	if err := os.MkdirAll(relHR, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(relMeta, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	// Verify 64-hex SHA-256 digests are pruned before served-revision.txt exists.
+	d1 := strings.Repeat("a", 64)
+	d2 := strings.Repeat("b", 64)
+	d3 := strings.Repeat("c", 64)
+	d4 := strings.Repeat("d", 64)
+	for _, d := range []string{d1, d2, d3} {
+		dir := filepath.Join(relHR, d)
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "index.yaml"), []byte("apiVersion: v1\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(relHR, ".transient"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Before any HelmRepository exists (liveDigests empty), all unserved digest dirs other than incoming d4 are reclaimable.
+	reclaimNoHR := findReclaimableDirsForStage(relHR, relMeta, d4)
+	if len(reclaimNoHR) != 3 {
+		t.Fatalf("expected all 3 unserved pre-first-Ready digest dirs reclaimable when no HelmRepository exists, got %v", reclaimNoHR)
+	}
+
+	// 2. When a live HelmRepository points to d1 before first Ready, d1 stays protected while unserved d2 and d3 are reclaimed.
+	reclaimWithLiveHR := findReclaimableDirsForStage(relHR, relMeta, d4, d1)
+	if len(reclaimWithLiveHR) != 2 {
+		t.Fatalf("expected 2 unserved digest dirs (d2, d3) reclaimable while keeping live d1 and incoming d4, got %v", reclaimWithLiveHR)
+	}
+	for _, p := range reclaimWithLiveHR {
+		base := filepath.Base(p)
+		if base == d1 || base == d4 || base == ".transient" {
+			t.Fatalf("protected path %q was unexpectedly marked reclaimable", p)
+		}
 	}
 }

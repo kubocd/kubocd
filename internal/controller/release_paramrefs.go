@@ -315,7 +315,7 @@ func setAtPath(tree map[string]interface{}, path []string, value interface{}) er
 	for _, seg := range path[:len(path)-1] {
 		if idx, err := strconv.Atoi(seg); err == nil {
 			list, ok := node.([]interface{})
-			if !ok || idx >= len(list) {
+			if !ok || idx < 0 || idx >= len(list) {
 				return fmt.Errorf("path step '%s': not a list or out of range", seg)
 			}
 			node = list[idx]
@@ -330,7 +330,7 @@ func setAtPath(tree map[string]interface{}, path []string, value interface{}) er
 	last := path[len(path)-1]
 	if idx, err := strconv.Atoi(last); err == nil {
 		list, ok := node.([]interface{})
-		if !ok || idx >= len(list) {
+		if !ok || idx < 0 || idx >= len(list) {
 			return fmt.Errorf("path step '%s': not a list or out of range", last)
 		}
 		list[idx] = value

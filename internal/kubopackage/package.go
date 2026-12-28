@@ -425,6 +425,9 @@ func (pck *Package) Render(model map[string]interface{}, release *kv1alpha1.Rele
 	if err != nil {
 		return nil, fmt.Errorf("could not render 'outputs' template: %w", err)
 	}
+	if a == nil {
+		a = make([]*OutputRendered, 0)
+	}
 	r.Outputs = a
 	// ------- Adjust each output
 	for idx, ro := range r.Outputs {
@@ -474,6 +477,9 @@ func (pck *Package) RenderInputs(model map[string]interface{}, defaultNamespace 
 	err := tmpl.NewPackageRenderer().RenderInto(pck.templates.inputs, model, &result)
 	if err != nil {
 		return nil, fmt.Errorf("could not render 'inputs' template: %w", err)
+	}
+	if result == nil {
+		result = make([]*InputRendered, 0)
 	}
 
 	for idx, ir := range result {
@@ -577,6 +583,9 @@ func (pck *Package) renderProvisioners(model map[string]interface{}, renderer *t
 	provisioners := make([]kv1alpha1.ReleaseProvisioner, 0)
 	if err := renderer.RenderInto(pck.templates.provisioners, model, &provisioners); err != nil {
 		return nil, fmt.Errorf("could not render 'provisioners' template: %w", err)
+	}
+	if provisioners == nil {
+		provisioners = make([]kv1alpha1.ReleaseProvisioner, 0)
 	}
 	declared := make(map[string]struct{})
 	for idx, p := range provisioners {

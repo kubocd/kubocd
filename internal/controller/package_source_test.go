@@ -34,15 +34,14 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 )
 
+const testPkgTag = "1.0.0"
+
 func TestRestrictPackageSourcesPopulateAndSuspendOnPatchDenial(t *testing.T) {
-	const (
-		testConfigNS = "kubocd"
-		testPkgTag   = "1.0.0"
-	)
+	const testConfigNS = "kubocd"
 	store := configstore.New()
 	if err := store.AddConfigs(&kv1alpha1.ConfigList{
 		Items: []kv1alpha1.Config{{
-			ObjectMeta: metav1.ObjectMeta{Namespace: testConfigNS, Name: "cfg"},
+			ObjectMeta: metav1.ObjectMeta{Namespace: testConfigNS, Name: "restrict-cfg"},
 			Spec: kv1alpha1.ConfigSpec{
 				AllowedPackageSources: []string{
 					"mirror.internal/approved/",

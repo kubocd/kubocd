@@ -24,8 +24,34 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"path"
 )
+
+const (
+	// compressedOverheadBytes provides headroom above StreamSize for small
+	// archives with gzip headers, framing, or incompressible payloads.
+	compressedOverheadBytes int64 = 4 << 20
+	// maxZeroOutputCompressed bounds compressed bytes consumed without producing
+	// any uncompressed tar bytes, stopping empty-member gzip floods while
+	// keeping RFC 1952 multistream support enabled.
+	maxZeroOutputCompressed int64 = 1 << 20
+)
+
+func maxCompressedBytes(streamSize int64) int64 {
+	if streamSize <= 0 {
+		return 0
+	}
+	doubled := int64(math.MaxInt64)
+	if streamSize <= math.MaxInt64/2 {
+		doubled = streamSize * 2
+	}
+	withOverhead := int64(math.MaxInt64)
+	if streamSize <= math.MaxInt64-compressedOverheadBytes {
+		withOverhead = streamSize + compressedOverheadBytes
+	}
+	return max(doubled, withOverhead)
+}
 
 type Reader struct {
 	ctx         context.Context
@@ -54,12 +80,19 @@ func NewWithContext(ctx context.Context, input io.Reader, options ...*Limits) (*
 	if err != nil {
 		return nil, err
 	}
-	gz, err := gzip.NewReader(input)
+	cr := &compressedReader{
+		ctx:       ctx,
+		input:     input,
+		disabled:  limits.Disabled,
+		maxTotal:  maxCompressedBytes(limits.StreamSize),
+		maxUnprod: maxZeroOutputCompressed,
+	}
+	gz, err := gzip.NewReader(cr)
 	if err != nil {
 		return nil, archiveError(err)
 	}
 	r := &Reader{ctx: ctx, gzip: gz, budget: budget{limits: limits}, directories: make(map[string]bool)}
-	r.stream = &streamReader{ctx: ctx, input: gz, budget: &r.budget, requireEnd: true}
+	r.stream = &streamReader{ctx: ctx, input: gz, compressed: cr, budget: &r.budget, requireEnd: true}
 	r.tar = tar.NewReader(r.stream)
 	return r, nil
 }
@@ -183,9 +216,69 @@ func (r *Reader) finish() error {
 	}
 }
 
+type compressedReader struct {
+	ctx          context.Context
+	input        io.Reader
+	disabled     bool
+	maxTotal     int64
+	maxUnprod    int64
+	total        int64
+	unproductive int64
+}
+
+func (r *compressedReader) noteOutput() {
+	r.unproductive = 0
+}
+
+func (r *compressedReader) Read(p []byte) (int, error) {
+	if r.ctx != nil {
+		if err := r.ctx.Err(); err != nil {
+			return 0, err
+		}
+	}
+	if len(p) == 0 {
+		return 0, nil
+	}
+	if !r.disabled {
+		if r.maxTotal > 0 {
+			remaining := r.maxTotal - r.total
+			if remaining < 0 {
+				return 0, &limitError{message: fmt.Sprintf("archive compressed stream exceeds %d bytes", r.maxTotal)}
+			}
+			if int64(len(p)) > remaining+1 {
+				p = p[:remaining+1]
+			}
+		}
+		if r.maxUnprod > 0 {
+			remaining := r.maxUnprod - r.unproductive
+			if remaining < 0 {
+				return 0, &limitError{message: fmt.Sprintf("archive compressed stream produced no output after %d bytes", r.maxUnprod)}
+			}
+			if int64(len(p)) > remaining+1 {
+				p = p[:remaining+1]
+			}
+		}
+	}
+	n, err := r.input.Read(p)
+	if !r.disabled && n > 0 {
+		if r.maxTotal > 0 && int64(n) > r.maxTotal-r.total {
+			r.total = r.maxTotal
+			return 0, &limitError{message: fmt.Sprintf("archive compressed stream exceeds %d bytes", r.maxTotal)}
+		}
+		r.total += int64(n)
+		if r.maxUnprod > 0 && int64(n) > r.maxUnprod-r.unproductive {
+			r.unproductive = r.maxUnprod
+			return 0, &limitError{message: fmt.Sprintf("archive compressed stream produced no output after %d bytes", r.maxUnprod)}
+		}
+		r.unproductive += int64(n)
+	}
+	return n, err
+}
+
 type streamReader struct {
 	ctx        context.Context
 	input      io.Reader
+	compressed *compressedReader
 	budget     *budget
 	requireEnd bool
 	pending    error
@@ -214,10 +307,13 @@ func (r *streamReader) Read(p []byte) (int, error) {
 		}
 	}
 	n, err := r.input.Read(p)
+	if n > 0 && r.compressed != nil {
+		r.compressed.noteOutput()
+	}
 	if limitErr := r.budget.reserveStream(int64(n)); limitErr != nil {
 		return 0, limitErr
 	}
-	// tar accepts a physical EOF without its two zero blocks; only its own end marker may end Next.
+	// tar accepts a physical EOF without its two zero blocks, so only its own end marker may end Next.
 	if n > 0 {
 		r.pending = err
 		return n, nil

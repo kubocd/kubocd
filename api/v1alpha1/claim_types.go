@@ -112,8 +112,10 @@ func init() {
 	SchemeBuilder.Register(&Claim{}, &ClaimList{})
 }
 
-// IsBound tells whether the status binds the claim, for its current spec.
+// IsBound tells whether the status binds the claim, for its current spec, while not terminating.
 func (claim *Claim) IsBound() bool {
-	return claim.Status.Phase == ClaimPhaseBound && claim.Status.Connection != "" &&
+	return claim.DeletionTimestamp.IsZero() &&
+		claim.Status.Phase == ClaimPhaseBound &&
+		claim.Status.Connection != "" &&
 		claim.Status.ObservedGeneration == claim.Generation
 }

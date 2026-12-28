@@ -2285,10 +2285,27 @@ func TestSyncOwnedHelmReleaseExecutionIdentityKubeConfigRecoveryAndDelete(t *tes
 		t.Fatalf("expected Release phase WAIT_OCI after removing kubeConfig HelmRelease, got %q", afterRel.Status.Phase)
 	}
 
-	// 2. Deleting the Release while a kubeConfig HelmRelease exists runs reconcileDelete without mutating spec mid-uninstall.
+	// 2. Deleting the Release while a non-terminating kubeConfig HelmRelease exists suspends it
+	// and fails closed before reconcileDelete can trigger Flux uninstall, while a sibling unpinned
+	// local HelmRelease is pinned to executionIdentity in the same pass.
 	heldRemote := remoteHR.DeepCopy()
 	heldRemote.ResourceVersion = ""
 	if err := baseClient.Create(context.Background(), heldRemote); err != nil {
+		t.Fatal(err)
+	}
+	unpinnedLocal := &fluxv2.HelmRelease{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace:       "apps",
+			Name:            "demo-z-local",
+			UID:             "hr-local-delete-uid",
+			Finalizers:      []string{"test.kubocd.io/hold"},
+			OwnerReferences: []metav1.OwnerReference{demoOwner},
+		},
+		Spec: fluxv2.HelmReleaseSpec{
+			ServiceAccountName: "",
+		},
+	}
+	if err := baseClient.Create(context.Background(), unpinnedLocal); err != nil {
 		t.Fatal(err)
 	}
 	hrPatches = 0
@@ -2296,19 +2313,375 @@ func TestSyncOwnedHelmReleaseExecutionIdentityKubeConfigRecoveryAndDelete(t *tes
 		t.Fatal(err)
 	}
 	if _, err := rec.Reconcile(context.Background(), req); err != nil {
-		t.Fatalf("delete reconcile failed: %v", err)
+		t.Fatalf("delete reconcile with kubeConfig HelmRelease failed unexpectedly: %v", err)
 	}
-	if hrPatches != 0 {
-		t.Fatalf("delete reconcile unexpectedly patched HelmRelease (%d patches)", hrPatches)
+	if hrPatches != 2 {
+		t.Fatalf("expected 2 HelmRelease patches (suspend kubeConfig + pin unpinned local), got %d", hrPatches)
 	}
 	afterHeld := &fluxv2.HelmRelease{}
 	if err := baseClient.Get(context.Background(), types.NamespacedName{Namespace: "apps", Name: "demo-a-remote"}, afterHeld); err != nil {
 		t.Fatal(err)
 	}
-	if afterHeld.DeletionTimestamp.IsZero() {
-		t.Fatal("expected reconcileDelete to issue Delete on child HelmRelease")
+	if !afterHeld.DeletionTimestamp.IsZero() {
+		t.Fatal("expected kubeConfig HelmRelease not to be deleted before admin intervention")
 	}
-	if afterHeld.Spec.Suspend || afterHeld.Spec.ServiceAccountName != "remote-sa" || afterHeld.Spec.KubeConfig == nil {
-		t.Fatalf("deleting HelmRelease spec was mutated mid-uninstall: %+v", afterHeld.Spec)
+	if !afterHeld.Spec.Suspend || afterHeld.Spec.ServiceAccountName != "remote-sa" || afterHeld.Spec.KubeConfig == nil {
+		t.Fatalf("expected non-terminating kubeConfig HelmRelease suspended in place, got %+v", afterHeld.Spec)
 	}
+	afterLocal := &fluxv2.HelmRelease{}
+	if err := baseClient.Get(context.Background(), types.NamespacedName{Namespace: "apps", Name: "demo-z-local"}, afterLocal); err != nil {
+		t.Fatal(err)
+	}
+	if afterLocal.Spec.ServiceAccountName != execID {
+		t.Fatalf("expected unpinned local HelmRelease pinned to %q before delete, got %q", execID, afterLocal.Spec.ServiceAccountName)
+	}
+
+	// 3. Once the offending kubeConfig HelmRelease is already terminating (admin initiated delete),
+	// reconcile does not mutate its spec mid-uninstall and deletes the now-pinned local HelmRelease.
+	if err := baseClient.Delete(context.Background(), afterHeld); err != nil {
+		t.Fatal(err)
+	}
+	hrPatches = 0
+	if _, err := rec.Reconcile(context.Background(), req); err != nil {
+		t.Fatalf("delete reconcile after terminating kubeConfig HelmRelease failed: %v", err)
+	}
+	if hrPatches != 0 {
+		t.Fatalf("expected 0 HelmRelease patches once local is pinned and remote is terminating, got %d", hrPatches)
+	}
+	if err := baseClient.Get(context.Background(), types.NamespacedName{Namespace: "apps", Name: "demo-z-local"}, afterLocal); err != nil {
+		t.Fatal(err)
+	}
+	if afterLocal.DeletionTimestamp.IsZero() {
+		t.Fatal("expected reconcileDelete to issue Delete on the pinned local HelmRelease")
+	}
+}
+
+func TestSyncOwnedHelmReleaseSuspendsChartRefAndCrossNamespaceSourceRef(t *testing.T) {
+	const execID = "kubocd-deployer"
+	ctrlTrue := true
+	demoOwner := metav1.OwnerReference{
+		APIVersion: kv1alpha1.GroupVersion.String(),
+		Kind:       "Release",
+		Name:       "demo",
+		UID:        "demo",
+		Controller: &ctrlTrue,
+	}
+	scheme := newKubeConfigGuardTestScheme(t)
+
+	for _, tc := range []struct {
+		name        string
+		offendingHR *fluxv2.HelmRelease
+		wantSubstr  string
+	}{
+		{
+			name: "chartRef set",
+			offendingHR: &fluxv2.HelmRelease{
+				ObjectMeta: metav1.ObjectMeta{
+					Namespace:       "apps",
+					Name:            "demo-a-chartref",
+					UID:             "hr-chartref-uid",
+					OwnerReferences: []metav1.OwnerReference{demoOwner},
+				},
+				Spec: fluxv2.HelmReleaseSpec{
+					ChartRef: &fluxv2.CrossNamespaceSourceReference{
+						Kind:      "OCIRepository",
+						Name:      "foreign-oci",
+						Namespace: "other-ns",
+					},
+				},
+			},
+			wantSubstr: "has chartRef set",
+		},
+		{
+			name: "cross-namespace chart sourceRef set",
+			offendingHR: &fluxv2.HelmRelease{
+				ObjectMeta: metav1.ObjectMeta{
+					Namespace:       "apps",
+					Name:            "demo-a-crossns",
+					UID:             "hr-crossns-uid",
+					OwnerReferences: []metav1.OwnerReference{demoOwner},
+				},
+				Spec: fluxv2.HelmReleaseSpec{
+					Chart: &fluxv2.HelmChartTemplate{
+						Spec: fluxv2.HelmChartTemplateSpec{
+							Chart: "demo",
+							SourceRef: fluxv2.CrossNamespaceObjectReference{
+								Kind:      sourcev1.HelmRepositoryKind,
+								Name:      "foreign-repo",
+								Namespace: "other-ns",
+							},
+						},
+					},
+				},
+			},
+			wantSubstr: "has cross-namespace chart sourceRef set",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rel := &kv1alpha1.Release{
+				ObjectMeta: metav1.ObjectMeta{
+					Namespace:  "apps",
+					Name:       "demo",
+					UID:        "demo",
+					Finalizers: []string{global.FinalizerName},
+				},
+				Spec: kv1alpha1.ReleaseSpec{
+					Package: kv1alpha1.PackageSourceSpec{
+						Repository: "ghcr.io/kubocd/demo",
+						Tag:        "0.1.0",
+						Interval:   kv1alpha1.NewDuration(5 * time.Minute),
+					},
+				},
+			}
+			siblingLocal := &fluxv2.HelmRelease{
+				ObjectMeta: metav1.ObjectMeta{
+					Namespace:       "apps",
+					Name:            "demo-z-local",
+					UID:             "hr-local-uid",
+					OwnerReferences: []metav1.OwnerReference{demoOwner},
+				},
+				Spec: fluxv2.HelmReleaseSpec{ServiceAccountName: "legacy-sa"},
+			}
+			cl := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(rel).
+				WithObjects(rel, tc.offendingHR, siblingLocal).Build()
+			store := configstore.New()
+			rec := &ReleaseReconciler{
+				Client:               cl,
+				EventRecorder:        record.NewFakeRecorder(10),
+				Logger:               logr.Discard(),
+				ConfigStore:          store,
+				RoleStore:            rolestore.New(store, logr.Discard()),
+				ServerRoot:           t.TempDir(),
+				OCIRepositoryOptions: OCIRepositoryOptions{ExecutionIdentity: execID},
+			}
+			req := ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "apps", Name: "demo"}}
+			if _, err := rec.Reconcile(context.Background(), req); err != nil {
+				t.Fatalf("expected fatal NamespaceBoundary error, got %v", err)
+			}
+			afterRel := &kv1alpha1.Release{}
+			if err := cl.Get(context.Background(), req.NamespacedName, afterRel); err != nil {
+				t.Fatal(err)
+			}
+			if afterRel.Status.Phase != kv1alpha1.ReleasePhaseError || !strings.Contains(afterRel.Status.Message, tc.wantSubstr) {
+				t.Fatalf("unexpected Release status: phase=%q message=%q", afterRel.Status.Phase, afterRel.Status.Message)
+			}
+			afterOffending := &fluxv2.HelmRelease{}
+			if err := cl.Get(context.Background(), types.NamespacedName{Namespace: "apps", Name: tc.offendingHR.Name}, afterOffending); err != nil {
+				t.Fatal(err)
+			}
+			if !afterOffending.Spec.Suspend {
+				t.Fatalf("expected offending HelmRelease %s to be suspended", tc.offendingHR.Name)
+			}
+			afterSibling := &fluxv2.HelmRelease{}
+			if err := cl.Get(context.Background(), types.NamespacedName{Namespace: "apps", Name: "demo-z-local"}, afterSibling); err != nil {
+				t.Fatal(err)
+			}
+			if afterSibling.Spec.ServiceAccountName != execID {
+				t.Fatalf("expected sibling local HelmRelease pinned to %q, got %q", execID, afterSibling.Spec.ServiceAccountName)
+			}
+
+			// Deleting the Release after normal migration suspended the offending chartRef/cross-ns sourceRef
+			// HelmRelease holds Release finalization fail-closed (preventing Flux from skipping helm uninstall
+			// on a suspended HelmRelease and silently orphaning workloads) until admin removes the offending HR.
+			if err := cl.Delete(context.Background(), afterRel); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := rec.Reconcile(context.Background(), req); err != nil {
+				t.Fatalf("delete reconcile error: %v", err)
+			}
+			stillPresentRel := &kv1alpha1.Release{}
+			if err := cl.Get(context.Background(), req.NamespacedName, stillPresentRel); err != nil {
+				t.Fatalf("expected Release deletion held fail-closed while offending %s HelmRelease exists: %v", tc.name, err)
+			}
+			if !slices.Contains(stillPresentRel.Finalizers, global.FinalizerName) {
+				t.Fatalf("expected Release finalizer retained while offending %s HelmRelease exists", tc.name)
+			}
+			afterDelHR := &fluxv2.HelmRelease{}
+			if err := cl.Get(context.Background(), types.NamespacedName{Namespace: "apps", Name: tc.offendingHR.Name}, afterDelHR); err != nil {
+				t.Fatal(err)
+			}
+			if !afterDelHR.Spec.Suspend || !afterDelHR.DeletionTimestamp.IsZero() {
+				t.Fatalf("expected offending %s HelmRelease kept suspended and not deleted before admin cleanup, got suspend=%t del=%v",
+					tc.name, afterDelHR.Spec.Suspend, afterDelHR.DeletionTimestamp)
+			}
+		})
+	}
+}
+
+func TestSyncOwnedOciRepositoryPolicyEnforcedBeforeEarlyReturns(t *testing.T) {
+	const execID = "kubocd-deployer"
+	ctrlTrue := true
+	demoOwner := metav1.OwnerReference{
+		APIVersion: kv1alpha1.GroupVersion.String(),
+		Kind:       "Release",
+		Name:       "demo",
+		UID:        "demo",
+		Controller: &ctrlTrue,
+	}
+	scheme := newKubeConfigGuardTestScheme(t)
+
+	for _, earlyPath := range []string{"connections-gate-disabled", "invalid-duration", "deleting"} {
+		t.Run(earlyPath, func(t *testing.T) {
+			rel := &kv1alpha1.Release{
+				ObjectMeta: metav1.ObjectMeta{
+					Namespace:  "apps",
+					Name:       "demo",
+					UID:        "demo",
+					Finalizers: []string{global.FinalizerName},
+				},
+				Spec: kv1alpha1.ReleaseSpec{
+					Package: kv1alpha1.PackageSourceSpec{
+						Repository: "ghcr.io/approved/demo",
+						Tag:        "0.1.0",
+						Interval:   kv1alpha1.NewDuration(5 * time.Minute),
+					},
+				},
+			}
+			switch earlyPath {
+			case "connections-gate-disabled":
+				rel.Spec.OutputAllowedNamespaces = map[string]kv1alpha1.AllowedNamespaces{"out": {"apps"}}
+			case "invalid-duration":
+				if err := json.Unmarshal([]byte(`"9999999h"`), &rel.Spec.Package.Interval); err != nil {
+					t.Fatal(err)
+				}
+			}
+			violatingOCI := &sourcev1.OCIRepository{
+				ObjectMeta: metav1.ObjectMeta{
+					Namespace:       "apps",
+					Name:            fmt.Sprintf(OciRepositoryNameFormat, "demo"),
+					UID:             "oci-violating-uid",
+					Finalizers:      []string{"test.kubocd.io/hold"},
+					OwnerReferences: []metav1.OwnerReference{demoOwner},
+				},
+				Spec: sourcev1.OCIRepositorySpec{
+					URL:            "oci://untrusted.example/evil",
+					Provider:       sourcev1.AmazonOCIProvider,
+					CertSecretRef:  &fluxmeta.LocalObjectReference{Name: "tenant-ca"},
+					ProxySecretRef: &fluxmeta.LocalObjectReference{Name: "tenant-proxy"},
+					Insecure:       true,
+					Suspend:        false,
+				},
+			}
+			cl := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(rel).
+				WithObjects(rel, violatingOCI).Build()
+			if earlyPath == "deleting" {
+				if err := cl.Delete(context.Background(), rel); err != nil {
+					t.Fatal(err)
+				}
+			}
+			store := configstore.New()
+			if err := store.AddConfigs(&kv1alpha1.ConfigList{
+				Items: []kv1alpha1.Config{{
+					ObjectMeta: metav1.ObjectMeta{Namespace: "kubocd", Name: "cfg"},
+					Spec:       kv1alpha1.ConfigSpec{AllowedPackageSources: []string{"ghcr.io/approved/"}},
+				}},
+			}, "kubocd"); err != nil {
+				t.Fatal(err)
+			}
+			rec := &ReleaseReconciler{
+				Client:          cl,
+				EventRecorder:   record.NewFakeRecorder(10),
+				Logger:          logr.Discard(),
+				ConfigStore:     store,
+				RoleStore:       rolestore.New(store, logr.Discard()),
+				ServerRoot:      t.TempDir(),
+				ConnectionsGate: false,
+				OCIRepositoryOptions: OCIRepositoryOptions{
+					ExecutionIdentity:      execID,
+					RestrictPackageSources: true,
+				},
+			}
+			_, err := rec.Reconcile(context.Background(), ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "apps", Name: "demo"}})
+			if err != nil {
+				t.Fatalf("unexpected error on %s: %v", earlyPath, err)
+			}
+			afterOCI := &sourcev1.OCIRepository{}
+			if err := cl.Get(context.Background(), types.NamespacedName{Namespace: "apps", Name: violatingOCI.Name}, afterOCI); err != nil {
+				t.Fatal(err)
+			}
+			if !afterOCI.Spec.Suspend || afterOCI.Spec.Insecure || afterOCI.Spec.CertSecretRef != nil || afterOCI.Spec.ProxySecretRef != nil {
+				t.Fatalf("%s: expected violating OCIRepository suspended and sanitized early, got %+v", earlyPath, afterOCI.Spec)
+			}
+		})
+	}
+
+	t.Run("redirect mismatch on existing OCIRepository does not exempt provider, insecure, or certSecretRef during early return", func(t *testing.T) {
+		rel := &kv1alpha1.Release{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace:  "apps",
+				Name:       "demo",
+				UID:        "demo",
+				Finalizers: []string{global.FinalizerName},
+			},
+			Spec: kv1alpha1.ReleaseSpec{
+				Package: kv1alpha1.PackageSourceSpec{
+					Repository: "corp-mirror/app",
+					Tag:        "1.0.0",
+					Interval:   kv1alpha1.NewDuration(5 * time.Minute),
+				},
+				OutputAllowedNamespaces: map[string]kv1alpha1.AllowedNamespaces{"out": {"apps"}},
+			},
+		}
+		mismatchedOCI := &sourcev1.OCIRepository{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace:       "apps",
+				Name:            fmt.Sprintf(OciRepositoryNameFormat, "demo"),
+				UID:             "oci-mismatch-uid",
+				OwnerReferences: []metav1.OwnerReference{demoOwner},
+			},
+			Spec: sourcev1.OCIRepositorySpec{
+				URL:            "oci://ghcr.io/approved/unrelated",
+				Provider:       sourcev1.AmazonOCIProvider,
+				CertSecretRef:  &fluxmeta.LocalObjectReference{Name: "corp-ca"},
+				ProxySecretRef: &fluxmeta.LocalObjectReference{Name: "corp-proxy"},
+				Insecure:       true,
+				Suspend:        false,
+			},
+		}
+		store := configstore.New()
+		if err := store.AddConfigs(&kv1alpha1.ConfigList{
+			Items: []kv1alpha1.Config{{
+				ObjectMeta: metav1.ObjectMeta{Namespace: "kubocd", Name: "cfg"},
+				Spec: kv1alpha1.ConfigSpec{
+					AllowedPackageSources: []string{"ghcr.io/approved/", "123456.dkr.ecr.eu-west-1.amazonaws.com/corp/"},
+					PackageRedirects: []*kv1alpha1.PackageRedirectSpec{{
+						OldPrefix: "corp-mirror/",
+						NewPrefix: "123456.dkr.ecr.eu-west-1.amazonaws.com/corp/",
+						OciAddOn: kv1alpha1.OciAddOn{
+							Provider:       sourcev1.AmazonOCIProvider,
+							CertSecretRef:  &fluxmeta.LocalObjectReference{Name: "corp-ca"},
+							ProxySecretRef: &fluxmeta.LocalObjectReference{Name: "corp-proxy"},
+							Insecure:       true,
+						},
+					}},
+				},
+			}},
+		}, "kubocd"); err != nil {
+			t.Fatal(err)
+		}
+		cl := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(rel).WithObjects(rel, mismatchedOCI).Build()
+		rec := &ReleaseReconciler{
+			Client:          cl,
+			EventRecorder:   record.NewFakeRecorder(10),
+			Logger:          logr.Discard(),
+			ConfigStore:     store,
+			RoleStore:       rolestore.New(store, logr.Discard()),
+			ServerRoot:      t.TempDir(),
+			ConnectionsGate: false,
+			OCIRepositoryOptions: OCIRepositoryOptions{
+				ExecutionIdentity:      execID,
+				RestrictPackageSources: true,
+			},
+		}
+		if _, err := rec.Reconcile(context.Background(), ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "apps", Name: "demo"}}); err != nil {
+			t.Fatalf("unexpected reconcile error: %v", err)
+		}
+		afterOCI := &sourcev1.OCIRepository{}
+		if err := cl.Get(context.Background(), types.NamespacedName{Namespace: "apps", Name: mismatchedOCI.Name}, afterOCI); err != nil {
+			t.Fatal(err)
+		}
+		if !afterOCI.Spec.Suspend || afterOCI.Spec.Insecure || afterOCI.Spec.CertSecretRef != nil || afterOCI.Spec.ProxySecretRef != nil {
+			t.Fatalf("expected redirect-mismatched OCIRepository to be suspended and stripped on early return, got %+v", afterOCI.Spec)
+		}
+	})
 }

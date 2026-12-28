@@ -21,7 +21,9 @@ import (
 	"errors"
 	"fmt"
 	"kubocd/internal/misc"
+	"maps"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -373,7 +375,8 @@ func validateSchemaNode(node interface{}, kind schemaNodeKind, depth int, nodes 
 				return err
 			}
 		}
-		for k, child := range v {
+		for _, k := range slices.Sorted(maps.Keys(v)) {
+			child := v[k]
 			childKind := nextChildKind(kind, k, child)
 			if err := validateSchemaNode(child, childKind, depth+1, nodes, regexes); err != nil {
 				return err
@@ -455,7 +458,7 @@ func validateSchemaObjectKeywords(v map[string]interface{}, regexes *schemaRegex
 		if !isMap {
 			return errors.New("schema patternProperties must be an object")
 		}
-		for pat := range patMap {
+		for _, pat := range slices.Sorted(maps.Keys(patMap)) {
 			if err := regexes.check("schema patternProperties", pat); err != nil {
 				return err
 			}
@@ -488,6 +491,25 @@ func validateSchemaObjectKeywords(v map[string]interface{}, regexes *schemaRegex
 		}
 		if hasKuboCDMarker(v) {
 			return errors.New("KuboCD schema markers are not allowed alongside $ref")
+		}
+	}
+	return validateKuboCDMarkers(v)
+}
+
+func validateKuboCDMarkers(v map[string]interface{}) error {
+	rawConnRef, hasConnRef := v[MarkerConnectionRef]
+	rawClaim, hasClaim := v[MarkerClaim]
+	if hasConnRef && hasClaim {
+		return fmt.Errorf("a schema node cannot declare both %s and %s", MarkerConnectionRef, MarkerClaim)
+	}
+	if hasConnRef {
+		if _, _, _, err := validateConnectionRefNode("schema", v, rawConnRef); err != nil {
+			return err
+		}
+	}
+	if hasClaim {
+		if _, _, err := validateClaimNode("schema", v, rawClaim); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -525,7 +547,8 @@ func scanSchemaPoolIDs(
 				return err
 			}
 		}
-		for k, child := range v {
+		for _, k := range slices.Sorted(maps.Keys(v)) {
+			child := v[k]
 			if !inDefaultOrExamples && !skipNameLevelMap {
 				switch k {
 				case "const", schemaKeyEnum:
@@ -633,7 +656,8 @@ func checkRefGraph(
 				childInRef = true
 			}
 		}
-		for k, child := range v {
+		for _, k := range slices.Sorted(maps.Keys(v)) {
+			child := v[k]
 			childKind := nextChildKind(kind, k, child)
 			if err := checkRefGraph(
 				root, child, childKind, depth+1, activePointers, activeTargets, expansions, expandedNodes, childInRef,
