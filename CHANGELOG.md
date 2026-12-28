@@ -18,8 +18,9 @@
 - BREAKING: The namespaced `Contract` CRD and controller are removed in favor of platform-wide `ClusterContract`
   resources. Every `Connection` (including one with empty `spec.values`) and `Claim` now requires a live `READY`
   `ClusterContract` and live schema validation against current `spec.values`. `ConnectionStatus` gains
-  `observedGeneration`, clears stale `contractKind`/`contractGeneration` when no contract exists, and
-  `Connection.IsReady()` verifies both `READY` phase and `observedGeneration == generation`. Unauthorized and
+  `observedGeneration` and `contractUID`, clears stale `contractKind`/`contractGeneration`/`contractUID` when no
+  contract exists, and `Connection.IsReady()` verifies both `READY` phase and `observedGeneration == generation`
+  (preventing deleted-and-recreated generation-1 `ClusterContract` reuse). Unauthorized and
   nonexistent cross-namespace `Connection` targets report identical `WAIT_ICNX` status
   (`input#<N>: waiting for connection`), and `MissingConnections` events are deduplicated on status change.
 - BREAKING: Cross-namespace sharing of Release-managed output `Connection`s is authorized exclusively by the `Release`
@@ -31,7 +32,8 @@
 - BREAKING: `Context` resources gain `spec.allowedNamespaces` (private by default, exact DNS-1123 namespace names).
   Cross-namespace `Context` reads are enforced in both `Release` context merging (`ComputeContext`, with an explicit
   exemption for platform `Config.spec.defaultContexts` whether merged implicitly or also named in `Release.spec.contexts`)
-  and `Context` inheritance (`spec.parents` and `parentCycle` traversal), with uniform `not found or not accessible`
+  and `Context` inheritance (`spec.parents` and `parentCycle` traversal, with `MaxItems=256` on both `Context.spec.parents`
+  and `Release.spec.contexts`), with uniform `not found or not accessible`
   errors and clearing of stale child `status.context` on missing or revoked parents. `helm/kubocd-ctrl` supports
   `allowedNamespaces` under `.Values.contexts[]`.
 - BREAKING: `Package.conditions`, `ReleasePhaseWaitConditions` (`WAIT_COND`), `--conditionCelCostLimit`,
@@ -115,15 +117,17 @@
   `controller.security.executionIdentity`, default `""`, and `kubocd render --executionIdentity`) uniformly stamps
   `HelmRelease.spec.serviceAccountName` across every namespace without exemption lists, enforces post-decode rejection
   of `kubeConfig`, divergent `serviceAccountName`, and cross-namespace `dependsOn` entries on `HelmRelease`, re-pins
-  pre-existing controlled `HelmRelease`s early in reconciliation (including before `Release` deletion) before advancing
-  chart sources (suspending any pre-existing controlled `HelmRelease` carrying `kubeConfig`, `chartRef`, or a
-  cross-namespace `chart.spec.sourceRef` in place on all reconciliations until an administrator deletes the offending
-  `HelmRelease`), and restricts unredirected
+  pre-existing controlled `HelmRelease`s early in reconciliation (and re-verifies live `APIReader` objects with `UID`
+  and `ResourceVersion` preconditions before every orphan or child deletion) before advancing chart sources (suspending
+  any pre-existing controlled `HelmRelease` carrying `chartRef`, a non-companion `chart.spec.sourceRef`, or
+  `kubeConfig` in place on all reconciliations until an administrator deletes the offending `HelmRelease`), and
+  restricts unredirected
   `OCIRepository` `spec.provider` values to empty or `generic` (suspending any pre-existing owned `OCIRepository` on
   violation, including upon redirect revocation).
-- BREAKING: `kubocd-wh` `ValidateDelete` now requires `status.observedGeneration == metadata.generation` in addition to
-  `status.printProtected == "-"` when `spec.protected` is unset (set `spec.protected: false` to force-delete an
-  unreconciled Release). When `--workDir` (`-w`) is omitted, `kubocd package`, `kubocd render`, and `kubocd dump` now
+- BREAKING: `kubocd-wh` `ValidateDelete` now requires `status.observedGeneration == metadata.generation` and
+  `status.protectedGeneration == metadata.generation` in addition to `status.printProtected == "-"` when
+  `spec.protected` is unset (closing stale protection windows across upgrades and floating-tag OCI revision changes;
+  set `spec.protected: false` to force-delete an unreconciled Release). When `--workDir` (`-w`) is omitted, `kubocd package`, `kubocd render`, and `kubocd dump` now
   use an isolated per-invocation temporary directory removed on exit instead of sharing `$HOME/.kubocd`, and CLI
   Kubernetes client resolution honors multi-file `KUBECONFIG` lists and `$HOME`-less environments.
 - BREAKING: `kubocd render` fails closed when a package source configures `verify` unless `--skipVerify` is explicitly

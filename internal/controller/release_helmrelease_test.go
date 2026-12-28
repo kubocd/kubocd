@@ -24,6 +24,7 @@ import (
 	kv1alpha1 "kubocd/api/v1alpha1"
 	"kubocd/internal/configstore"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -104,8 +105,12 @@ func TestAHelmReleaseReplacedOnceReadIsLeftAlone(t *testing.T) {
 			if !enabled {
 				moduleFields = `    enabled: "false"`
 			}
+			skipLists := -1
+			if !enabled {
+				skipLists = 1
+			}
 			testbed := newReleaseTestbed(t, fmt.Sprintf(afterRenderPackage, "", moduleFields), "", afterRenderContext,
-				withObjects(t, mine), changingAfterRead(t, client.ObjectKeyFromObject(mine), replacedBy(t, replacement)))
+				withObjects(t, mine), changingAfterRead(t, client.ObjectKeyFromObject(mine), replacedBy(t, replacement), skipLists))
 			if got := testbed.reconcile(t); got.err == nil {
 				t.Fatalf("got no error and the status %q, want the write refused", got.status)
 			}
@@ -128,10 +133,26 @@ func TestARewriteOfTheHelmReleaseOnceReadDoesNotFailTheWrite(t *testing.T) {
 			if !enabled {
 				moduleFields = `    enabled: "false"`
 			}
+			skipLists := -1
+			if !enabled {
+				skipLists = 1
+			}
 			testbed := newReleaseTestbed(t, fmt.Sprintf(afterRenderPackage, "", moduleFields), "", afterRenderContext,
-				withObjects(t, mine), changingAfterRead(t, client.ObjectKeyFromObject(mine), rewritten(t)))
-			if got := testbed.reconcile(t); got.err != nil {
-				t.Fatalf("got the error %v, want the HelmRelease written", got.err)
+				withObjects(t, mine), changingAfterRead(t, client.ObjectKeyFromObject(mine), rewritten(t), skipLists))
+			got := testbed.reconcile(t)
+			if enabled {
+				if got.err != nil {
+					t.Fatalf("got the error %v, want the HelmRelease patched", got.err)
+				}
+			} else {
+				// Orphan deletion enforces a ResourceVersion precondition so a concurrent mutation
+				// between List and Delete fails with retryable Conflict and succeeds on the next pass.
+				if got.err == nil || !strings.Contains(got.err.Error(), "Conflict") {
+					t.Fatalf("got err=%v, want retryable Conflict on concurrent rewrite before orphan delete", got.err)
+				}
+				if retry := testbed.reconcile(t); retry.err != nil {
+					t.Fatalf("retry reconcile failed: %v", retry.err)
+				}
 			}
 			left := &fluxv2.HelmRelease{}
 			err := testbed.client.Get(context.Background(), types.NamespacedName{Namespace: "apps", Name: "demo-main"}, left)

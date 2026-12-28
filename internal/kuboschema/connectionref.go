@@ -82,6 +82,17 @@ func validateConnectionRefDefault(path string, raw interface{}) (string, error) 
 }
 
 func validateConnectionRefNode(path string, node map[string]interface{}, rawMarker interface{}) (contract, kind, def string, err error) {
+	if rawType, hasType := node["type"]; hasType {
+		if typeStr, ok := rawType.(string); !ok || typeStr != "string" {
+			return "", "", "", fmt.Errorf("node '%s': %s must be declared on a string schema", path, MarkerConnectionRef)
+		}
+	}
+	if _, hasProps := node["properties"]; hasProps {
+		return "", "", "", fmt.Errorf("node '%s': %s cannot declare nested properties", path, MarkerConnectionRef)
+	}
+	if _, hasItems := node["items"]; hasItems {
+		return "", "", "", fmt.Errorf("node '%s': %s cannot declare array items", path, MarkerConnectionRef)
+	}
 	markerMap, isMap := rawMarker.(map[string]interface{})
 	if !isMap {
 		return "", "", "", fmt.Errorf("node '%s': the %s marker must be an object", path, MarkerConnectionRef)
@@ -202,6 +213,9 @@ func collectConnectionDecls(node map[string]interface{}, path []refPathSegment, 
 		})
 		return nil
 	}
+	if _, hasClaim := node[MarkerClaim]; hasClaim {
+		return nil
+	}
 	if properties, ok := node["properties"].(map[string]interface{}); ok {
 		requiredSet := requiredProperties(node)
 		for _, k := range slices.Sorted(maps.Keys(properties)) {
@@ -271,6 +285,12 @@ func isAllDigits(s string) bool {
 // array wildcard ("[]") or integer index parsing (all-digit or strconv.Atoi
 // parseable names such as "0", "+0", or "-1") along a connection or claim path.
 func checkRefPathSegments(segs []refPathSegment) error {
+	if len(segs) == 0 {
+		return fmt.Errorf("connection or claim declaration is not allowed at the schema root")
+	}
+	if segs[0].isArray {
+		return fmt.Errorf("connection or claim declaration is not allowed at a root array schema")
+	}
 	for _, seg := range segs {
 		if seg.isArray {
 			continue

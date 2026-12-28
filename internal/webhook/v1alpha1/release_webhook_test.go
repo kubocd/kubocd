@@ -44,15 +44,16 @@ const (
 )
 
 var _ = Describe("Release webhook", func() {
-	DescribeTable("checks spec.protected, observedGeneration, and computed status protection on delete",
-		func(spec *bool, generation, observed int64, protected bool, printProtected string, refusal string) {
+	DescribeTable("checks spec.protected, observedGeneration, protectedGeneration, and computed status protection on delete",
+		func(spec *bool, generation, observed, protectedGen int64, protected bool, printProtected string, refusal string) {
 			release := &kubocdv1alpha1.Release{
 				ObjectMeta: metav1.ObjectMeta{Name: "demo", Namespace: "apps", Generation: generation},
 				Spec:       kubocdv1alpha1.ReleaseSpec{Protected: spec},
 				Status: kubocdv1alpha1.ReleaseStatus{
-					ObservedGeneration: observed,
-					Protected:          protected,
-					PrintProtected:     printProtected,
+					ObservedGeneration:  observed,
+					ProtectedGeneration: protectedGen,
+					Protected:           protected,
+					PrintProtected:      printProtected,
 				},
 			}
 			_, err := (&ReleaseCustomValidator{logger: logr.Discard()}).ValidateDelete(ctx, release)
@@ -62,20 +63,22 @@ var _ = Describe("Release webhook", func() {
 				Expect(err).NotTo(HaveOccurred())
 			}
 		},
-		Entry("spec true, protection not computed yet", protection(true), int64(1), int64(0), false, "", protectedDemo),
-		Entry("spec true, status protected (control)", protection(true), int64(1), int64(1), true, "X", protectedDemo),
-		Entry("spec true, status unprotected (spec authoritative)", protection(true), int64(1), int64(1), false, "-", protectedDemo),
-		Entry("spec false, protection not computed yet", protection(false), int64(1), int64(0), false, "", ""),
-		Entry("spec false, status not computed again since spec was true", protection(false), int64(2), int64(1), true, "X", ""),
-		Entry("spec false, status unprotected (control)", protection(false), int64(1), int64(1), false, "-", ""),
-		Entry("spec unset, protection not computed yet", nil, int64(1), int64(0), false, "", notComputedDemo),
-		Entry("spec unset, status protected", nil, int64(1), int64(1), true, "X", protectedDemo),
-		Entry("spec unset, status unprotected at matching generation", nil, int64(2), int64(2), false, "-", ""),
-		Entry("spec unset, status unprotected from stale generation", nil, int64(2), int64(1), false, "-",
+		Entry("spec true, protection not computed yet", protection(true), int64(1), int64(0), int64(0), false, "", protectedDemo),
+		Entry("spec true, status protected (control)", protection(true), int64(1), int64(1), int64(1), true, "X", protectedDemo),
+		Entry("spec true, status unprotected (spec authoritative)", protection(true), int64(1), int64(1), int64(1), false, "-", protectedDemo),
+		Entry("spec false, protection not computed yet", protection(false), int64(1), int64(0), int64(0), false, "", ""),
+		Entry("spec false, status not computed again since spec was true", protection(false), int64(2), int64(1), int64(1), true, "X", ""),
+		Entry("spec false, status unprotected (control)", protection(false), int64(1), int64(1), int64(1), false, "-", ""),
+		Entry("spec unset, protection not computed yet", nil, int64(1), int64(0), int64(0), false, "", notComputedDemo),
+		Entry("spec unset, status protected", nil, int64(1), int64(1), int64(1), true, "X", protectedDemo),
+		Entry("spec unset, status unprotected at matching generation", nil, int64(2), int64(2), int64(2), false, "-", ""),
+		Entry("spec unset, legacy status without protectedGeneration refused", nil, int64(2), int64(2), int64(0), false, "-",
+			"release demo may be protected by its package, and the controller has not computed its protection yet for generation 2 (protectedGeneration 0): set spec.protected to false to delete it anyway"),
+		Entry("spec unset, status unprotected from stale protectedGeneration", nil, int64(2), int64(2), int64(1), false, "-",
+			"release demo may be protected by its package, and the controller has not computed its protection yet for generation 2 (protectedGeneration 1): set spec.protected to false to delete it anyway"),
+		Entry("spec unset, status unprotected from stale observedGeneration", nil, int64(2), int64(1), int64(2), false, "-",
 			"release demo may be protected by its package, and the controller has not computed its protection yet for generation 2 (observed 1): set spec.protected to false to delete it anyway"),
-		Entry("spec unset, status protected from stale generation", nil, int64(2), int64(1), true, "X",
-			"release demo may be protected by its package, and the controller has not computed its protection yet for generation 2 (observed 1): set spec.protected to false to delete it anyway"),
-		Entry("spec unset, inconsistent printProtected marker refused", nil, int64(2), int64(2), false, "?", protectedDemo),
+		Entry("spec unset, inconsistent printProtected marker refused", nil, int64(2), int64(2), int64(2), false, "?", protectedDemo),
 	)
 
 	It("refuses deleting a Release whose spec generation advanced ahead of status.observedGeneration", func() {
@@ -91,6 +94,7 @@ var _ = Describe("Release webhook", func() {
 		gen1 := release.Generation
 		release.Status = kubocdv1alpha1.ReleaseStatus{
 			ObservedGeneration:        gen1,
+			ProtectedGeneration:       gen1,
 			Protected:                 false,
 			PrintProtected:            "-",
 			HelmReleaseStates:         map[string]kubocdv1alpha1.HelmReleaseState{},
@@ -101,7 +105,7 @@ var _ = Describe("Release webhook", func() {
 		}
 		Expect(k8sClient.Status().Update(ctx, release)).To(Succeed())
 
-		// Update spec.package.tag to advance generation ahead of status.observedGeneration.
+		// Update spec.package.tag to advance generation ahead of status.protectedGeneration.
 		Expect(k8sClient.Get(ctx, key, release)).To(Succeed())
 		release.Spec.Package.Tag = "0.2.0"
 		Expect(k8sClient.Update(ctx, release)).To(Succeed())
@@ -111,8 +115,13 @@ var _ = Describe("Release webhook", func() {
 
 		Expect(k8sClient.Delete(ctx, release)).To(MatchError(ContainSubstring("has not computed its protection yet for generation")))
 
-		// Once controller observes the current generation with PrintProtected "-", deletion succeeds.
+		// Observing the generation alone without updating protectedGeneration still fails closed.
 		release.Status.ObservedGeneration = release.Generation
+		Expect(k8sClient.Status().Update(ctx, release)).To(Succeed())
+		Expect(k8sClient.Delete(ctx, release)).To(MatchError(ContainSubstring("protectedGeneration")))
+
+		// Once controller computes protection for the current generation with PrintProtected "-", deletion succeeds.
+		release.Status.ProtectedGeneration = release.Generation
 		Expect(k8sClient.Status().Update(ctx, release)).To(Succeed())
 		Expect(k8sClient.Delete(ctx, release)).To(Succeed())
 		Expect(apierrors.IsNotFound(k8sClient.Get(ctx, key, release))).To(BeTrue())

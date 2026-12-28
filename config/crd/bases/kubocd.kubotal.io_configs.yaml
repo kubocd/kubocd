@@ -61,9 +61,9 @@ spec:
                 x-kubernetes-validations:
                 - message: allowedPackageSources entries must be ASCII host[:port][/path]
                     repository paths without scheme, whitespace, '@', '\', '?', '#',
-                    '//', '..', or ':' in the path
+                    '//', '..', '/./', trailing '/.', or ':' in the path
                   rule: self.all(s, !s.contains('://') && !s.contains('..') && !s.contains('//')
-                    && s.matches('^[]!"$-.0->A-[^-~]+(/[]!"$-9;->A-[^-~]*)?$'))
+                    && !s.contains('/./') && !s.endsWith('/.') && s.matches('^[]!"$-.0->A-[^-~]+(/[]!"$-9;->A-[^-~]*)?$'))
               clusterRoles:
                 description: |-
                   Allow to define Roles already provided by the k8s cluster, independently of any KuboCD deployment.

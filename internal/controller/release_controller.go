@@ -84,6 +84,36 @@ type ReleaseReconciler struct {
 	// publishMu serializes stageAndPublishPackage so at most one transient staging
 	// extraction runs at a time and hr+meta storage accounting cannot race.
 	publishMu sync.Mutex
+	// SeedRoleStore enables lazy one-time RoleStore seeding from the synced informer cache
+	// on the first Reconcile (after cache sync and leader election).
+	SeedRoleStore   bool
+	roleStoreSeedMu sync.Mutex
+	roleStoreSeeded bool
+}
+
+func (r *ReleaseReconciler) seedRoleStoreOnce(ctx context.Context) error {
+	if !r.SeedRoleStore || r.RoleStore == nil || r.Client == nil {
+		return nil
+	}
+	r.roleStoreSeedMu.Lock()
+	defer r.roleStoreSeedMu.Unlock()
+	if r.roleStoreSeeded {
+		return nil
+	}
+	list := &kv1alpha1.ReleaseList{}
+	if err := r.List(ctx, list); err != nil {
+		return fmt.Errorf("could not seed role store from Release cache: %s", apiError(err))
+	}
+	for i := range list.Items {
+		rel := &list.Items[i]
+		if rel.DeletionTimestamp.IsZero() && !rel.Spec.Suspended &&
+			rel.Status.Phase == kv1alpha1.ReleasePhaseReady &&
+			rel.Status.ObservedGeneration == rel.Generation && len(rel.Status.Roles) > 0 {
+			r.RoleStore.RegisterRelease(client.ObjectKeyFromObject(rel), rel.Status.Roles)
+		}
+	}
+	r.roleStoreSeeded = true
+	return nil
 }
 
 // statusFailures holds the Releases whose last status update failed.
@@ -167,6 +197,10 @@ func (e reconcileErrorImpl) GetBaseError() error {
 	return e.error
 }
 
+func (e reconcileErrorImpl) Unwrap() error {
+	return e.error
+}
+
 // NewReconcileError Generate a specialized error.
 // - fatal: Error is on our own. No need to retry
 // - eventReason != "" -> Generate an event
@@ -202,6 +236,9 @@ func (r *ReleaseReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 }
 
 func (r *ReleaseReconciler) reconcile2(ctx context.Context, req ctrl.Request, logger logr.Logger) (ctrl.Result, error) {
+	if err := r.seedRoleStoreOnce(ctx); err != nil {
+		return ctrl.Result{}, err
+	}
 	// We don't use logger provided by the manager, as it is quite verbose
 	//logger := log.FromContext(ctx)
 	release := &kv1alpha1.Release{}
@@ -241,22 +278,8 @@ func (r *ReleaseReconciler) reconcile2(ctx context.Context, req ctrl.Request, lo
 	metaFolder := path.Join(r.ServerRoot, "meta", op.release.Namespace, op.release.Name)
 
 	// As we want Status to be explicit about provided information, we don't use 'omitempty' in its definition.
-	// This means we must set some empty default value, otherwise status write will fail
-	if release.Status.HelmReleaseStates == nil {
-		release.Status.HelmReleaseStates = make(map[string]kv1alpha1.HelmReleaseState)
-	}
-	if release.Status.Dependencies == nil {
-		release.Status.Dependencies = make([]string, 0)
-	}
-	if release.Status.Roles == nil {
-		release.Status.Roles = make([]string, 0)
-	}
-	if release.Status.WatchedInputConnections == nil {
-		release.Status.WatchedInputConnections = make([]kv1alpha1.InputConnectionReference, 0)
-	}
-	if release.Status.EffectiveInputConnections == nil {
-		release.Status.EffectiveInputConnections = make([]kv1alpha1.InputConnectionReference, 0)
-	}
+	// This means we must set some empty default value, otherwise status write will fail.
+	ensureReleaseStatusDefaults(&release.Status)
 
 	// Scrub stale debug dumps immediately whenever dumps are disabled globally or on the Release,
 	// so early returns (DELETING, Suspended, validation errors, WAIT_*) never leave dumps in etcd.
@@ -277,17 +300,36 @@ func (r *ReleaseReconciler) reconcile2(ctx context.Context, req ctrl.Request, lo
 		r.Event(op.release, "Warning", "DebugDumpsDisabled", "Debug dumps are disabled by controller configuration")
 	}
 
-	// Clear stale package protection marker whenever a new spec generation has not been
+	// Clear stale package protection markers whenever a new spec generation has not been
 	// evaluated yet so early returns cannot leave an outdated "-" paired with the new generation.
-	if release.DeletionTimestamp.IsZero() && release.Generation != release.Status.ObservedGeneration && op.release.Status.PrintProtected != "" {
+	if release.DeletionTimestamp.IsZero() && release.Generation != release.Status.ProtectedGeneration &&
+		(op.release.Status.PrintProtected != "" || op.release.Status.ProtectedGeneration != 0 || op.release.Status.ProtectedRevision != "") {
 		op.release.Status.PrintProtected = ""
+		op.release.Status.ProtectedGeneration = 0
+		op.release.Status.ProtectedRevision = ""
 		forceUpdate = true
 	}
 
 	if !release.DeletionTimestamp.IsZero() && !controllerutil.ContainsFinalizer(release, global.FinalizerName) {
-		_ = r.syncOwnedOutputConnectionGrants(op)
-		r.cleanupReleaseServerDirs(logger, helmRepositoryFolder, metaFolder)
-		r.RoleStore.UnRegisterRelease(req.NamespacedName)
+		if r.RoleStore != nil {
+			r.RoleStore.UnRegisterRelease(req.NamespacedName)
+		}
+		var retryErr error
+		if rerr := r.syncOwnedOutputConnectionGrants(op); rerr != nil && !rerr.IsFatal() {
+			retryErr = rerr
+		}
+		if rerr := r.syncOwnedOciRepositoryPolicy(op); rerr != nil && !rerr.IsFatal() && retryErr == nil {
+			retryErr = rerr
+		}
+		if rerr := r.syncOwnedHelmReleaseExecutionIdentity(op); rerr != nil && !rerr.IsFatal() && retryErr == nil {
+			retryErr = rerr
+		}
+		if retryErr != nil {
+			return ctrl.Result{}, retryErr
+		}
+		if r.ServerRoot != "" {
+			r.cleanupReleaseServerDirs(logger, helmRepositoryFolder, metaFolder)
+		}
 		r.statusFailures.clear(req.NamespacedName)
 		return ctrl.Result{}, nil
 	}
@@ -302,13 +344,14 @@ func (r *ReleaseReconciler) reconcile2(ctx context.Context, req ctrl.Request, lo
 	if reconcileError := r.syncOwnedOciRepositoryPolicy(op); reconcileError != nil {
 		return r.reportError(op, reconcileError, forceUpdate)
 	}
-	if reconcileError := r.syncOwnedHelmReleaseExecutionIdentity(op); reconcileError != nil {
-		return r.reportError(op, reconcileError, forceUpdate)
-	}
 
 	if !release.DeletionTimestamp.IsZero() {
 		r.RoleStore.UnRegisterRelease(req.NamespacedName)
 		return r.reconcileDelete(op, helmRepositoryFolder, metaFolder, forceUpdate)
+	}
+
+	if reconcileError := r.syncOwnedHelmReleaseExecutionIdentity(op); reconcileError != nil {
+		return r.reportError(op, reconcileError, forceUpdate)
 	}
 
 	// Not under deletion. Add a finalizer if not already set.
@@ -326,9 +369,9 @@ func (r *ReleaseReconciler) reconcile2(ctx context.Context, req ctrl.Request, lo
 	if err := release.Spec.ValidateDurations(); err != nil {
 		return r.reportError(op, NewReconcileError(err, true, "InvalidDuration"), forceUpdate)
 	}
-	if len(release.Spec.Contexts) > maxReleaseContexts {
+	if len(release.Spec.Contexts) > MaxReleaseContexts {
 		return r.reportError(op, NewReconcileError(
-			fmt.Errorf("spec.contexts exceeds maximum of %d entries", maxReleaseContexts),
+			fmt.Errorf("spec.contexts exceeds maximum of %d entries", MaxReleaseContexts),
 			true, "TooManyContexts"), forceUpdate)
 	}
 	if err := ValidateOutputAllowedNamespacesSyntax(release); err != nil {
@@ -355,6 +398,12 @@ func (r *ReleaseReconciler) reconcile2(ctx context.Context, req ctrl.Request, lo
 	// ---------------------------------- Validate revision and stage/verify/publish before HelmRepository
 	ociArtifact := ociRepository.Status.Artifact
 	revision := ociArtifact.Revision
+	if op.release.Status.ProtectedRevision != "" && op.release.Status.ProtectedRevision != revision {
+		op.release.Status.PrintProtected = ""
+		op.release.Status.ProtectedGeneration = 0
+		op.release.Status.ProtectedRevision = ""
+		forceUpdate = true
+	}
 	_, revisionDigest, err := kubopackage.ExtractRevisionDigest(revision)
 	if err != nil {
 		return r.reportError(op, NewReconcileError(fmt.Errorf("invalid OCI artifact revision: %w", err), true, "OCIImage"), forceUpdate)
@@ -380,7 +429,7 @@ func (r *ReleaseReconciler) reconcile2(ctx context.Context, req ctrl.Request, lo
 			return r.reportError(op, stageErr, forceUpdate)
 		}
 		op.pckContainer = stagedContainer
-		if r.ConfigStore.Version() == configVersion {
+		if r.PackageCache != nil && r.ConfigStore.Version() == configVersion {
 			r.PackageCache.Set(packageKey, op.pckContainer, op.pckContainer.CacheWeight(metaSize))
 		}
 	} else {
@@ -390,7 +439,7 @@ func (r *ReleaseReconciler) reconcile2(ctx context.Context, req ctrl.Request, lo
 	// ----------------------------------------------------------Setup our companion HelmRepository and wait its readiness
 	// When suspended after an active revision was already served, keep the existing HelmRepository and
 	// served chart digest untouched so frozen child HelmReleases stay reconcilable if a floating tag moves.
-	if !op.release.Spec.Suspended || !r.hasActiveDifferentServedRevision(metaFolder, revision) {
+	if !op.release.Spec.Suspended || !r.hasActiveDifferentServedRevision(op, metaFolder, revision) {
 		repoURLPath := path.Join(helmRepositoryPath, revisionDigest)
 		repoUrl := fmt.Sprintf("http://%s/%s", r.HelmRepoAdvAddr, repoURLPath)
 		helmRepository, waitMessage, reconcileError := r.handleHelmRepository(op, revision, repoUrl)
@@ -410,7 +459,10 @@ func (r *ReleaseReconciler) reconcile2(ctx context.Context, req ctrl.Request, lo
 
 	// ---------------------------------------------------------- Retrieve package from cache, or load from unserved meta
 	if op.pckContainer == nil {
-		pckObj := r.PackageCache.Get(packageKey)
+		var pckObj interface{}
+		if r.PackageCache != nil {
+			pckObj = r.PackageCache.Get(packageKey)
+		}
 		if pckObj != nil {
 			var ok bool
 			op.pckContainer, ok = pckObj.(*kubopackage.PckContainer)
@@ -434,21 +486,27 @@ func (r *ReleaseReconciler) reconcile2(ctx context.Context, req ctrl.Request, lo
 				return r.reportError(op, NewReconcileError(fmt.Errorf("error while loading package from image: %w", err), true, "OCIImage"), forceUpdate)
 			}
 			// A package loaded while the Configs changed can hold two configurations
-			if r.ConfigStore.Version() == configVersion {
+			if r.PackageCache != nil && r.ConfigStore.Version() == configVersion {
 				r.PackageCache.Set(packageKey, op.pckContainer, op.pckContainer.CacheWeight(originalSize+statusSize))
 			}
 		}
 	}
-	// Store protected in status
+	// Store protected in status (the deletion webhook validates protectedGeneration,
+	// while the controller clears stale protection when protectedRevision changes).
 	protected := op.pckContainer.Package.Protected
 	if op.release.Spec.Protected != nil {
 		protected = *op.release.Spec.Protected
 	}
-	// The deletion webhook reads an empty printProtected as a protection not computed yet
+	// The deletion webhook reads an empty printProtected or mismatched protectedGeneration as not computed yet
 	printProtected := misc.Ternary(protected, "X", "-")
-	if protected != op.release.Status.Protected || printProtected != op.release.Status.PrintProtected {
+	if protected != op.release.Status.Protected ||
+		printProtected != op.release.Status.PrintProtected ||
+		op.release.Status.ProtectedGeneration != op.release.Generation ||
+		op.release.Status.ProtectedRevision != revision {
 		op.release.Status.Protected = protected
 		op.release.Status.PrintProtected = printProtected
+		op.release.Status.ProtectedGeneration = op.release.Generation
+		op.release.Status.ProtectedRevision = revision
 		forceUpdate = true
 	}
 	// ---------------------------------------------------------- Compute context
@@ -816,8 +874,12 @@ func (r *ReleaseReconciler) reconcile2(ctx context.Context, req ctrl.Request, lo
 		}
 	}
 	for _, k := range outputs {
-		if op.outputConnectionByName[k].Phase == "" && message == "" {
-			message = fmt.Sprintf("Connection '%s': %s", k, r.uncheckedConnection())
+		if v := op.outputConnectionByName[k]; v.Phase == "" && message == "" {
+			if v.Message != "" {
+				message = fmt.Sprintf("Connection '%s': %s", k, v.Message)
+			} else {
+				message = fmt.Sprintf("Connection '%s': %s", k, r.uncheckedConnection())
+			}
 		}
 	}
 
@@ -841,7 +903,7 @@ func (r *ReleaseReconciler) reconcile2(ctx context.Context, req ctrl.Request, lo
 			if !ok {
 				// Connection controlled by this Release, but no longer declared. Delete it.
 				logger.V(0).Info("Deleting orphan connection", "name", connection.Name)
-				err := r.Delete(ctx, connection, client.Preconditions{UID: &connection.UID})
+				err := r.Delete(ctx, connection, deletePreconditions(connection))
 				if err != nil && !apierrors.IsNotFound(err) {
 					apiMsg := apiError(err)
 					logger.Error(errors.New(apiMsg), "unable to delete connection", "connection", connection.Name)
@@ -973,4 +1035,22 @@ func (r *ReleaseReconciler) FindConnectionsFromContract(ctx context.Context, nam
 		}
 	}
 	return connections.Items, nil
+}
+
+func ensureReleaseStatusDefaults(status *kv1alpha1.ReleaseStatus) {
+	if status.HelmReleaseStates == nil {
+		status.HelmReleaseStates = make(map[string]kv1alpha1.HelmReleaseState)
+	}
+	if status.Dependencies == nil {
+		status.Dependencies = make([]string, 0)
+	}
+	if status.Roles == nil {
+		status.Roles = make([]string, 0)
+	}
+	if status.WatchedInputConnections == nil {
+		status.WatchedInputConnections = make([]kv1alpha1.InputConnectionReference, 0)
+	}
+	if status.EffectiveInputConnections == nil {
+		status.EffectiveInputConnections = make([]kv1alpha1.InputConnectionReference, 0)
+	}
 }

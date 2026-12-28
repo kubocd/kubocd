@@ -489,3 +489,67 @@ func TestCollectConnectionDeclsDeterministicOrder(t *testing.T) {
 		}
 	}
 }
+
+func TestRootConnectionRefAndContainerTypedConnectionRefRejected(t *testing.T) {
+	const draft = "http://json-schema.org/draft-07/schema#"
+
+	t.Run("root-level connectionRef is rejected", func(t *testing.T) {
+		rootRef := KuboSchema{
+			"$schema":           draft,
+			"type":              "string",
+			MarkerConnectionRef: map[string]interface{}{"contract": "database-v1"},
+		}
+		if _, err := CollectConnectionDecls(rootRef, false); err == nil {
+			t.Fatal("expected CollectConnectionDecls to reject root-level connectionRef")
+		}
+	})
+
+	t.Run("container-typed OpenAPI connectionRef is rejected", func(t *testing.T) {
+		badSchemas := map[string]KuboSchema{
+			"object type": {
+				"$schema": draft,
+				"type":    "object",
+				"properties": map[string]interface{}{
+					"db": map[string]interface{}{
+						"type":              "object",
+						MarkerConnectionRef: map[string]interface{}{"contract": "database-v1"},
+					},
+				},
+			},
+			"nested properties under string connectionRef": {
+				"$schema": draft,
+				"type":    "object",
+				"properties": map[string]interface{}{
+					"db": map[string]interface{}{
+						"type":              "string",
+						MarkerConnectionRef: map[string]interface{}{"contract": "database-v1"},
+						"properties": map[string]interface{}{
+							"inner": map[string]interface{}{"type": "string"},
+						},
+					},
+				},
+			},
+			"items under connectionRef": {
+				"$schema": draft,
+				"type":    "object",
+				"properties": map[string]interface{}{
+					"db": map[string]interface{}{
+						"type":              "string",
+						MarkerConnectionRef: map[string]interface{}{"contract": "database-v1"},
+						"items":             map[string]interface{}{"type": "string"},
+					},
+				},
+			},
+		}
+		for name, sch := range badSchemas {
+			t.Run(name, func(t *testing.T) {
+				if _, err := Kubo2openAPI(sch, false); err == nil {
+					t.Fatalf("%s: expected Kubo2openAPI rejection", name)
+				}
+				if _, err := CollectConnectionDecls(sch, false); err == nil {
+					t.Fatalf("%s: expected CollectConnectionDecls rejection", name)
+				}
+			})
+		}
+	})
+}

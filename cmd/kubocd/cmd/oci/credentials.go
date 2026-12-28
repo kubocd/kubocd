@@ -132,9 +132,12 @@ func (t credentialTransport) checkRedirect(req *http.Request, via []*http.Reques
 		strings.EqualFold(req.URL.Scheme, "http") {
 		return errors.New(credentialDowngradeMessage)
 	}
-	if len(via) > 0 && !sameOCIOrigin(req.URL, via[0].URL) {
-		// net/http may restore original headers on later hops within a foreign origin.
+	if LeftInitialOrigin(req.URL, via) {
+		// Once a redirect chain leaves the initial origin, never restore credentials on later hops
+		// (including A -> B -> A bounces controlled by an untrusted intermediate host).
 		req.Header.Del("Authorization")
+		req.Header.Del("Proxy-Authorization")
+		req.Header.Del("Cookie")
 		if req.URL.User != nil {
 			return errors.New("OCI redirect to a different origin with URL userinfo is not allowed")
 		}
@@ -185,6 +188,24 @@ func redirectOCIOrigin(u *url.URL) (ociOrigin, bool) {
 // SameOrigin reports whether a and b share the same HTTP(S) scheme, host, and effective port.
 func SameOrigin(a, b *url.URL) bool {
 	return sameOCIOrigin(a, b)
+}
+
+// LeftInitialOrigin reports whether next or any intermediate redirect hop in via
+// left via[0]'s HTTP(S) origin.
+func LeftInitialOrigin(next *url.URL, via []*http.Request) bool {
+	if len(via) == 0 {
+		return false
+	}
+	initial := via[0].URL
+	if !sameOCIOrigin(next, initial) {
+		return true
+	}
+	for _, hop := range via[1:] {
+		if !sameOCIOrigin(hop.URL, initial) {
+			return true
+		}
+	}
+	return false
 }
 
 func sameOCIOrigin(a, b *url.URL) bool {

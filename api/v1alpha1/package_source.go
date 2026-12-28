@@ -18,6 +18,7 @@ package v1alpha1
 
 import (
 	"fmt"
+	"net/netip"
 	"strings"
 )
 
@@ -143,8 +144,73 @@ func StripOCIScheme(raw string) string {
 	return raw
 }
 
-// LowercaseOCIHost returns ref (after stripping any leading "oci://") with its
-// registry host component lowercased in ASCII while preserving path, tag, and digest case.
+func normalizeCanonicalOCIPort(port string) (string, bool) {
+	if port == "" {
+		return "", false
+	}
+	for i := 0; i < len(port); i++ {
+		if port[i] < '0' || port[i] > '9' {
+			return port, false
+		}
+	}
+	trimmed := strings.TrimLeft(port, "0")
+	if trimmed == "" {
+		return "0", false
+	}
+	if trimmed == "443" {
+		return "", true
+	}
+	return trimmed, false
+}
+
+// canonicalOCIHost lowercases the ASCII registry host, canonicalizes bracketed IPv6
+// literals, strips an explicit default HTTPS port (:443 or leading-zero :0443), and
+// strips a single trailing DNS root dot on non-IPv4 hostnames so host aliases like
+// "GHCR.IO:443", "ghcr.io.", and "[2001:0db8::1]" match their canonical form.
+func canonicalOCIHost(hostPort string) string {
+	h := lowercaseASCII(hostPort)
+	if strings.HasPrefix(h, "[") {
+		closeIdx := strings.IndexByte(h, ']')
+		if closeIdx <= 1 {
+			return h
+		}
+		host := h[:closeIdx+1]
+		if addr, err := netip.ParseAddr(h[1:closeIdx]); err == nil && addr.Is6() && addr.Zone() == "" {
+			host = "[" + addr.String() + "]"
+		}
+		rem := h[closeIdx+1:]
+		if !strings.HasPrefix(rem, ":") {
+			return host + rem
+		}
+		port, isDefault := normalizeCanonicalOCIPort(rem[1:])
+		if isDefault {
+			return host
+		}
+		return host + ":" + port
+	}
+	host, port, hasColon := strings.Cut(h, ":")
+	if hasColon && host != "" {
+		var isDefault bool
+		port, isDefault = normalizeCanonicalOCIPort(port)
+		if isDefault {
+			hasColon = false
+		}
+	}
+	if strings.HasSuffix(host, ".") && len(host) > 1 && !strings.HasSuffix(host, "..") {
+		trimmed := host[:len(host)-1]
+		if _, err := netip.ParseAddr(trimmed); err != nil {
+			host = trimmed
+		}
+	}
+	if hasColon {
+		return host + ":" + port
+	}
+	return host
+}
+
+// LowercaseOCIHost returns raw (after stripping any leading "oci://") with its
+// registry host ASCII-lowercased while preserving explicit ports, path, tag, and
+// digest case for emitted OCIRepository URLs.
 func LowercaseOCIHost(raw string) string {
 	stripped := StripOCIScheme(raw)
 	host, rest, hasSlash := strings.Cut(stripped, "/")
@@ -153,6 +219,20 @@ func LowercaseOCIHost(raw string) string {
 		return lowerHost
 	}
 	return lowerHost + "/" + rest
+}
+
+// CanonicalizeOCIHost returns raw (after stripping any leading "oci://") with its
+// registry host canonicalized for policy comparisons (ASCII lowercased, IPv6
+// canonicalized, default :443 and trailing DNS dot stripped) while preserving
+// path, tag, and digest case.
+func CanonicalizeOCIHost(raw string) string {
+	stripped := StripOCIScheme(raw)
+	host, rest, hasSlash := strings.Cut(stripped, "/")
+	canonHost := canonicalOCIHost(host)
+	if !hasSlash {
+		return canonHost
+	}
+	return canonHost + "/" + rest
 }
 
 func lowercaseASCII(s string) string {
@@ -185,22 +265,25 @@ func MatchOCIRedirectPrefix(ref, oldPrefix string) (matched bool, suffix string)
 	if cleanPrefix == "" {
 		return true, cleanRef
 	}
-	if len(cleanRef) < len(cleanPrefix) {
+	prefixHost, afterSlash, hasSlash := strings.Cut(cleanPrefix, "/")
+	refHost, refAfterSlash, refHasSlash := strings.Cut(cleanRef, "/")
+	if canonicalOCIHost(refHost) != canonicalOCIHost(prefixHost) {
 		return false, ""
 	}
-	prefixHost, afterSlash, hasSlash := strings.Cut(cleanPrefix, "/")
 	if hasSlash {
-		refHost, refAfterSlash, refHasSlash := strings.Cut(cleanRef, "/")
-		if !refHasSlash || !equalFoldASCII(refHost, prefixHost) || !strings.HasPrefix(refAfterSlash, afterSlash) {
+		if !refHasSlash || !strings.HasPrefix(refAfterSlash, afterSlash) {
 			return false, ""
 		}
-	} else if !equalFoldASCII(cleanRef[:len(cleanPrefix)], cleanPrefix) {
-		return false, ""
+		suffix = refAfterSlash[len(afterSlash):]
+	} else {
+		if !refHasSlash {
+			return true, ""
+		}
+		suffix = "/" + refAfterSlash
 	}
-	if len(cleanRef) == len(cleanPrefix) {
+	if suffix == "" {
 		return true, ""
 	}
-	suffix = cleanRef[len(cleanPrefix):]
 	if strings.HasSuffix(cleanPrefix, "/") {
 		if strings.ContainsAny(afterSlash, ":@") {
 			return false, ""
@@ -238,7 +321,7 @@ func MatchOCIRedirectPrefix(ref, oldPrefix string) (matched bool, suffix string)
 // MatchAllowedPackageSource reports whether repository (without "oci://") is
 // permitted by allowed. An empty allowlist denies all repositories (fail-closed).
 // Entries ending with "/" match by prefix, and all other entries require an
-// exact match after lowercasing the registry host.
+// exact match after canonicalizing the registry host.
 func MatchAllowedPackageSource(repository string, allowed []string) bool {
 	if len(allowed) == 0 {
 		return false
@@ -247,16 +330,18 @@ func MatchAllowedPackageSource(repository string, allowed []string) bool {
 	if err != nil {
 		return false
 	}
+	canonRepo := CanonicalizeOCIHost(normRepo)
 	for _, entry := range allowed {
 		normEntry, err := NormalizePackageSource(entry)
 		if err != nil {
 			continue
 		}
-		if strings.HasSuffix(normEntry, "/") {
-			if strings.HasPrefix(normRepo, normEntry) {
+		canonEntry := CanonicalizeOCIHost(normEntry)
+		if strings.HasSuffix(canonEntry, "/") {
+			if strings.HasPrefix(canonRepo, canonEntry) {
 				return true
 			}
-		} else if normRepo == normEntry {
+		} else if canonRepo == canonEntry {
 			return true
 		}
 	}

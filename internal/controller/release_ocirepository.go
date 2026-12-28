@@ -23,6 +23,7 @@ import (
 	"kubocd/internal/configstore"
 	"kubocd/internal/global"
 	"kubocd/internal/misc"
+	"reflect"
 	"strings"
 
 	fluxmeta "github.com/fluxcd/pkg/apis/meta"
@@ -277,9 +278,6 @@ func PopulateOciRepository(
 		candidate.Insecure = packageRedirectSpec.Insecure
 		candidate.Suspend = packageRedirectSpec.Suspend
 	} else {
-		if _, _, _, err := misc.DecodeOCIReference(normRepo + ":" + release.Spec.Package.Tag); err != nil {
-			return newInvalidPackageSourceError("invalid OCI package repository: %w", err)
-		}
 		if release.Spec.Package.Insecure && !options.AllowReleaseInsecureSource {
 			return errReleaseInsecureSource
 		}
@@ -329,6 +327,9 @@ func resolvePackageRedirect(
 	if err := kv1alpha1.ValidateOCITag(release.Spec.Package.Tag); err != nil {
 		return "", nil, "", newInvalidPackageSourceError("invalid OCI package tag: %w", err)
 	}
+	if _, _, _, err := misc.DecodeOCIReference(normRepo + ":" + release.Spec.Package.Tag); err != nil {
+		return "", nil, "", newInvalidPackageSourceError("invalid OCI package repository: %w", err)
+	}
 	newUrl = normRepo + ":" + release.Spec.Package.Tag
 	if store != nil {
 		redirectSpec, newUrl = store.GetPackageRedirect(newUrl)
@@ -354,8 +355,8 @@ func parseRedirectTarget(newUrl string) (normRepo, tag, digest string, err error
 }
 
 // redirectAppliesToExisting verifies that existing actually points to the resolved redirect
-// target repository (and pinned digest, when present) before exempting redirect-granted
-// transport, provider, or insecure settings during early sanitization.
+// target repository, tag, and digest (with no competing SemVer selector) before exempting
+// redirect-granted transport, provider, or insecure settings during early sanitization.
 func redirectAppliesToExisting(
 	release *kv1alpha1.Release, store configstore.ConfigStore, existing *sourcev1.OCIRepository,
 ) *kv1alpha1.PackageRedirectSpec {
@@ -363,14 +364,24 @@ func redirectAppliesToExisting(
 	if err != nil || redirectSpec == nil {
 		return nil
 	}
-	normRedirectRepo, _, digest, err := parseRedirectTarget(newUrl)
+	normRedirectRepo, tag, digest, err := parseRedirectTarget(newUrl)
 	if err != nil {
 		return nil
 	}
-	if kv1alpha1.LowercaseOCIHost(kv1alpha1.StripOCIScheme(existing.Spec.URL)) != normRedirectRepo {
+	existingRepo := kv1alpha1.StripOCIScheme(existing.Spec.URL)
+	if existing.Spec.Insecure || redirectSpec.Insecure {
+		// Under plain HTTP, explicit :443 and default port 80 are distinct endpoints.
+		if kv1alpha1.LowercaseOCIHost(existingRepo) != kv1alpha1.LowercaseOCIHost(normRedirectRepo) {
+			return nil
+		}
+	} else if kv1alpha1.CanonicalizeOCIHost(existingRepo) != kv1alpha1.CanonicalizeOCIHost(normRedirectRepo) {
 		return nil
 	}
-	if digest != "" && (existing.Spec.Reference == nil || existing.Spec.Reference.Digest != digest) {
+	if existing.Spec.Reference == nil ||
+		existing.Spec.Reference.Tag != tag ||
+		existing.Spec.Reference.Digest != digest ||
+		existing.Spec.Reference.SemVer != "" ||
+		existing.Spec.Reference.SemverFilter != "" {
 		return nil
 	}
 	return redirectSpec
@@ -443,6 +454,11 @@ func (r *ReleaseReconciler) sanitizeDisallowedOciRepository(op *releaseOperation
 	if !act.needed() {
 		return nil
 	}
+	if act.clearInsecure && op.release.DeletionTimestamp.IsZero() {
+		if err := r.clearStaleProtectionBeforeSourceChange(op); err != nil {
+			return err
+		}
+	}
 	base := existing.DeepCopy()
 	base.UID = ""
 	secured := existing.DeepCopy()
@@ -502,6 +518,61 @@ func (r *ReleaseReconciler) syncOwnedOciRepositoryPolicy(op *releaseOperation) R
 	return nil
 }
 
+// clearStaleProtectionBeforeSourceChange durably clears cached package protection
+// markers in etcd before creating or retargeting the companion OCIRepository so a
+// subsequent Status().Update conflict, stale informer cache, or Pod restart cannot
+// leave a stale "-" valid for Delete admission while Flux pulls the new source.
+func (r *ReleaseReconciler) clearStaleProtectionBeforeSourceChange(op *releaseOperation) error {
+	statusSource := op.release
+	if statusSource.Status.PrintProtected == "" &&
+		statusSource.Status.ProtectedGeneration == 0 &&
+		statusSource.Status.ProtectedRevision == "" {
+		reader := r.reader()
+		if reader == nil {
+			return nil
+		}
+		live := &kv1alpha1.Release{}
+		if err := reader.Get(op.ctx, client.ObjectKeyFromObject(op.release), live); err != nil {
+			return fmt.Errorf("could not verify Release protection status before updating OCIRepository: %s", apiError(err))
+		}
+		if live.UID != op.release.UID || live.Generation != op.release.Generation || !live.DeletionTimestamp.IsZero() {
+			return errors.New("release changed while checking protection status before updating OCIRepository")
+		}
+		if live.Status.PrintProtected == "" &&
+			live.Status.ProtectedGeneration == 0 &&
+			live.Status.ProtectedRevision == "" {
+			return nil
+		}
+		statusSource = live
+	}
+	releaseKey := client.ObjectKeyFromObject(op.release)
+	if r.RoleStore != nil {
+		r.RoleStore.UnRegisterRelease(releaseKey)
+	}
+	statusObj := statusSource.DeepCopy()
+	ensureReleaseStatusDefaults(&statusObj.Status)
+	if !r.AllowDebugDumps || statusObj.Spec.Debug == nil || !statusObj.Spec.Debug.DumpContext {
+		statusObj.Status.Context = nil
+	}
+	if !r.AllowDebugDumps || statusObj.Spec.Debug == nil || !statusObj.Spec.Debug.DumpParameters {
+		statusObj.Status.Parameters = nil
+	}
+	statusObj.Status.PrintProtected = ""
+	statusObj.Status.ProtectedGeneration = 0
+	statusObj.Status.ProtectedRevision = ""
+	statusObj.Status.Phase = kv1alpha1.ReleasePhaseWaitOci
+	statusObj.Status.Message = waitOciRepository
+	statusObj.Status.ObservedGeneration = op.release.Generation
+	apimeta.SetStatusCondition(&statusObj.Status.Conditions, readyCondition(kv1alpha1.ReleasePhaseWaitOci, waitOciRepository, op.release.Generation))
+	if err := r.Status().Update(op.ctx, statusObj); err != nil {
+		return fmt.Errorf("could not clear stale protection status before updating OCIRepository: %s", apiError(err))
+	}
+	op.release.ResourceVersion = statusObj.ResourceVersion
+	op.release.Status = statusObj.Status
+	r.statusFailures.clear(releaseKey)
+	return nil
+}
+
 func (r *ReleaseReconciler) createOciRepository(op *releaseOperation, mediaType string, ociOperation string) error {
 	ociRepository := &sourcev1.OCIRepository{}
 	ociRepository.SetName(op.ociRepositoryName)
@@ -513,6 +584,9 @@ func (r *ReleaseReconciler) createOciRepository(op *releaseOperation, mediaType 
 	err = ctrl.SetControllerReference(op.release, ociRepository, r.Scheme())
 	if err != nil {
 		return fmt.Errorf("unable to set owner reference on OCIRepository '%s': %w", op.ociRepositoryName, err)
+	}
+	if err := r.clearStaleProtectionBeforeSourceChange(op); err != nil {
+		return err
 	}
 	if err = r.Create(op.ctx, ociRepository); err != nil {
 		return fmt.Errorf("error while creating associated OCIRepository '%s': %s", op.ociRepositoryName, apiError(err))
@@ -531,6 +605,14 @@ func (r *ReleaseReconciler) patchOciRepository(op *releaseOperation, ociReposito
 			return false, repairErr
 		}
 		return false, fmt.Errorf("error while patching OCIRepository '%s': %w", ociRepository.Name, err)
+	}
+	sourceChanged := existing.Spec.URL != ociRepository.Spec.URL ||
+		existing.Spec.Insecure != ociRepository.Spec.Insecure ||
+		!reflect.DeepEqual(existing.Spec.Reference, ociRepository.Spec.Reference)
+	if sourceChanged {
+		if err := r.clearStaleProtectionBeforeSourceChange(op); err != nil {
+			return false, err
+		}
 	}
 	err = r.Patch(op.ctx, ociRepository, patch)
 	if err != nil {

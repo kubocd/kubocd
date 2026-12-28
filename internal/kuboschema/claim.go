@@ -74,6 +74,9 @@ func shapeClaimsBounded(node map[string]interface{}, depth int, nodes *int) {
 		shapeClaim(node)
 		return
 	}
+	if _, hasConnRef := node[MarkerConnectionRef]; hasConnRef {
+		return
+	}
 	if properties, ok := node["properties"].(map[string]interface{}); ok {
 		for _, k := range slices.Sorted(maps.Keys(properties)) {
 			if child, ok := properties[k].(map[string]interface{}); ok {
@@ -188,6 +191,9 @@ func collectClaimDecls(node map[string]interface{}, path []refPathSegment, requi
 		}
 		*decls = append(*decls, ClaimDecl{Path: pathNames, Contract: contract, Required: required,
 			Requirements: requirements})
+		return nil
+	}
+	if _, hasConnRef := node[MarkerConnectionRef]; hasConnRef {
 		return nil
 	}
 	if properties, ok := node["properties"].(map[string]interface{}); ok {

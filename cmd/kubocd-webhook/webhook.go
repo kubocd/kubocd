@@ -300,15 +300,22 @@ func runWebhookServer(ctx context.Context, cfg webhookServerConfig, logger logr.
 		ready.Store(false)
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		if err := webhookHTTPServer.Shutdown(shutdownCtx); err != nil {
-			_ = webhookHTTPServer.Close()
-		}
-		if probeServer != nil {
-			if err := probeServer.Shutdown(shutdownCtx); err != nil {
-				_ = probeServer.Close()
+		var wg errgroup.Group
+		wg.Go(func() error {
+			if err := webhookHTTPServer.Shutdown(shutdownCtx); err != nil {
+				_ = webhookHTTPServer.Close()
 			}
+			return nil
+		})
+		if probeServer != nil {
+			wg.Go(func() error {
+				if err := probeServer.Shutdown(shutdownCtx); err != nil {
+					_ = probeServer.Close()
+				}
+				return nil
+			})
 		}
-		return nil
+		return wg.Wait()
 	})
 
 	return g.Wait()

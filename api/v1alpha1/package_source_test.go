@@ -48,6 +48,10 @@ func TestValidateOCITag(t *testing.T) {
 }
 
 func TestMatchOCIRedirectPrefix(t *testing.T) {
+	const (
+		demoTag    = "demo:0.1.0"
+		quayPrefix = "quay.io/kubocd/"
+	)
 	cases := []struct {
 		name       string
 		ref        string
@@ -55,9 +59,18 @@ func TestMatchOCIRedirectPrefix(t *testing.T) {
 		wantMatch  bool
 		wantSuffix string
 	}{
-		{"case-insensitive host with trailing slash", "QUAY.IO/kubocd/demo:0.1.0", "quay.io/kubocd/", true, "demo:0.1.0"},
+		{"case-insensitive host with trailing slash", "QUAY.IO/kubocd/demo:0.1.0", quayPrefix, true, demoTag},
 		{"case-insensitive host without slash", "GHCR.IO/okdp/pkg:1.0", "ghcr.io", true, "/okdp/pkg:1.0"},
-		{"case-sensitive path preserved", "quay.io/KuboCD/demo:0.1.0", "quay.io/kubocd/", false, ""},
+		{"default port 443 canonicalized on ref", "QUAY.IO:443/kubocd/demo:0.1.0", quayPrefix, true, demoTag},
+		{"leading-zero port 0443 canonicalized on ref", "QUAY.IO:0443/kubocd/demo:0.1.0", quayPrefix, true, demoTag},
+		{"non-canonical ipv6 canonicalized on ref", "[2001:0db8::1]:0443/kubocd/demo:0.1.0", "[2001:db8::1]/kubocd/", true, demoTag},
+		{"default port 443 canonicalized on prefix", "quay.io/kubocd/demo:0.1.0", "QUAY.IO:443/kubocd/", true, demoTag},
+		{"trailing dot canonicalized on DNS host", "quay.io./kubocd/demo:0.1.0", quayPrefix, true, demoTag},
+		{"trailing dot with port 443 canonicalized", "QUAY.IO.:443/kubocd/demo:0.1.0", quayPrefix, true, demoTag},
+		{"invalid empty port does not fold to default", "quay.io:/kubocd/demo:0.1.0", quayPrefix, false, ""},
+		{"invalid empty ipv6 port does not fold", "[2001:db8::1]:/kubocd/demo:0.1.0", "[2001:db8::1]/kubocd/", false, ""},
+		{"ipv4 trailing dot not folded to ipv4", "127.0.0.1./kubocd/demo:0.1.0", "127.0.0.1/kubocd/", false, ""},
+		{"case-sensitive path preserved", "quay.io/KuboCD/demo:0.1.0", quayPrefix, false, ""},
 		{"oci scheme stripped on ref", "oci://DOCKER.IO/bitnami/redis:7.2", "docker.io/bitnami/", true, "redis:7.2"},
 		{"digest boundary matched", "quay.io/org/app@sha256:deadbeef", "quay.io/org/app", true, "@sha256:deadbeef"},
 		{"tag plus digest boundary matched", "quay.io/org/app:1.0@sha256:deadbeef", "quay.io/org/app:1.0", true, "@sha256:deadbeef"},
@@ -102,5 +115,21 @@ func TestNormalizePackageSourceRejectsDotSegments(t *testing.T) {
 		if got, err := NormalizePackageSource(in); err == nil {
 			t.Fatalf("NormalizePackageSource(%q) unexpectedly succeeded with %q", in, got)
 		}
+	}
+}
+
+func TestLowercaseAndCanonicalizeOCIHost(t *testing.T) {
+	// Emitted URLs must preserve explicit :443 (critical for insecure: true plain HTTP targets).
+	if got := LowercaseOCIHost("oci://REG.LOCAL:443/Org/Pkg:1.0"); got != "reg.local:443/Org/Pkg:1.0" {
+		t.Fatalf("LowercaseOCIHost stripped port or altered path: got %q", got)
+	}
+	if got := CanonicalizeOCIHost("oci://REG.LOCAL:443/Org/Pkg:1.0"); got != "reg.local/Org/Pkg:1.0" {
+		t.Fatalf("CanonicalizeOCIHost = %q, want reg.local/Org/Pkg:1.0", got)
+	}
+	if got := CanonicalizeOCIHost("REG.LOCAL.:0443/org/pkg"); got != "reg.local/org/pkg" {
+		t.Fatalf("CanonicalizeOCIHost trailing dot + leading-zero port = %q, want reg.local/org/pkg", got)
+	}
+	if got := canonicalOCIHost(":443"); got != ":443" {
+		t.Fatalf("canonicalOCIHost(:443) = %q, want :443 (must not fold empty host)", got)
 	}
 }

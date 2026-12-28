@@ -99,6 +99,7 @@ spec:
                   required:
                   - name
                   type: object
+                maxItems: 256
                 type: array
               protected:
                 description: |-

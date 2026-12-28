@@ -19,6 +19,8 @@ package misc
 import (
 	"fmt"
 	kv1alpha1 "kubocd/api/v1alpha1"
+	"net/netip"
+	"strconv"
 	"strings"
 )
 
@@ -91,6 +93,33 @@ func DecodeImageUrl(image string) (repo string, tag string, err error) {
 	return repo, parsedTag, nil
 }
 
+func isValidOCIPort(port string) bool {
+	if !isAllDigits(port) || port[0] == '0' || len(port) > 5 {
+		return false
+	}
+	n, err := strconv.Atoi(port)
+	return err == nil && n >= 1 && n <= 65535
+}
+
+func isValidOCIDNSHost(host string) bool {
+	if host == "" || len(host) > 253 || strings.HasPrefix(host, ".") || strings.HasSuffix(host, ".") {
+		return false
+	}
+	for _, label := range strings.Split(host, ".") {
+		if label == "" || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
+			return false
+		}
+		for i := 0; i < len(label); i++ {
+			c := label[i]
+			isAlphaNum := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+			if !isAlphaNum && c != '-' {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 func isValidOCIHostPort(hostPort string) bool {
 	if strings.HasPrefix(hostPort, "[") {
 		closeIdx := strings.IndexByte(hostPort, ']')
@@ -98,7 +127,8 @@ func isValidOCIHostPort(hostPort string) bool {
 			return false
 		}
 		ipv6 := hostPort[1:closeIdx]
-		if !strings.Contains(ipv6, ":") || strings.ContainsAny(ipv6, "[]") {
+		addr, err := netip.ParseAddr(ipv6)
+		if err != nil || !addr.Is6() || addr.Zone() != "" {
 			return false
 		}
 		rem := hostPort[closeIdx+1:]
@@ -108,7 +138,7 @@ func isValidOCIHostPort(hostPort string) bool {
 		if !strings.HasPrefix(rem, ":") {
 			return false
 		}
-		return isAllDigits(rem[1:])
+		return isValidOCIPort(rem[1:])
 	}
 	if strings.ContainsAny(hostPort, "[]") {
 		return false
@@ -117,10 +147,17 @@ func isValidOCIHostPort(hostPort string) bool {
 	if host == "" {
 		return false
 	}
+	if addr, err := netip.ParseAddr(host); err == nil {
+		if !addr.Is4() {
+			return false
+		}
+	} else if !isValidOCIDNSHost(host) {
+		return false
+	}
 	if !hasColon {
 		return true
 	}
-	return isAllDigits(port)
+	return isValidOCIPort(port)
 }
 
 func isAllDigits(s string) bool {

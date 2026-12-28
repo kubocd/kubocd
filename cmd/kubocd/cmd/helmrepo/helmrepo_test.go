@@ -17,7 +17,10 @@ limitations under the License.
 package helmrepo
 
 import (
+	"kubocd/cmd/kubocd/cmd/oci"
 	"kubocd/internal/misc"
+	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -114,5 +117,45 @@ func TestHelmRepoURLCredentialRedactionAndTLSGate(t *testing.T) {
 	_, creds80, err := sanitizeHelmRepoURL("http://alice:s3cr3tPass@charts.example.test:80/helm", true)
 	if err != nil || creds80 == nil || creds80.origin != "http://charts.example.test" {
 		t.Fatalf("expected :80 to normalize to http://charts.example.test, got %+v (err=%v)", creds80, err)
+	}
+}
+
+func TestRedirectBounceStripsCredentialsAfterLeavingInitialOrigin(t *testing.T) {
+	mustURL := func(raw string) *url.URL {
+		u, err := url.Parse(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return u
+	}
+	reqA := &http.Request{URL: mustURL("https://origin-a.example/chart.tgz")}
+	reqB := &http.Request{URL: mustURL("https://origin-b.example/bounce")}
+	reqBackA := &http.Request{
+		URL: mustURL("https://origin-a.example/internal"),
+		Header: http.Header{
+			"Authorization":       []string{"Basic c2VjcmV0"},
+			"Proxy-Authorization": []string{"Basic cHJveHk="},
+			"Cookie":              []string{"session=secret"},
+		},
+	}
+
+	if !oci.LeftInitialOrigin(reqBackA.URL, []*http.Request{reqA, reqB}) {
+		t.Fatal("expected A -> B -> A redirect chain to report LeftInitialOrigin=true")
+	}
+	if !oci.LeftInitialOrigin(reqBackA.URL, []*http.Request{reqA, reqB, reqA}) {
+		t.Fatal("expected A -> B -> A -> A redirect chain to report LeftInitialOrigin=true")
+	}
+	if oci.LeftInitialOrigin(reqBackA.URL, []*http.Request{reqA}) {
+		t.Fatal("expected direct A -> A redirect to report LeftInitialOrigin=false")
+	}
+
+	policy := newOCIRedirectPolicy()
+	if err := policy(reqBackA, []*http.Request{reqA, reqB, reqA}); err != nil {
+		t.Fatalf("unexpected redirect policy error: %v", err)
+	}
+	for _, hdr := range []string{"Authorization", "Proxy-Authorization", "Cookie"} {
+		if got := reqBackA.Header.Get(hdr); got != "" {
+			t.Errorf("header %s survived A -> B -> A -> A bounce: %q", hdr, got)
+		}
 	}
 }

@@ -369,24 +369,22 @@ func redactDependencyOutput(raw string) string {
 func redactDependencyURL(match string) string {
 	trimmed := strings.TrimRight(match, "'\"()]}.,;:")
 	suffix := match[len(trimmed):]
+	hadSecretUserinfo := false
+	if rawU, rerr := url.Parse(trimmed); rerr == nil && rawU.User != nil {
+		_, hasPass := rawU.User.Password()
+		hadSecretUserinfo = hasPass || !strings.EqualFold(rawU.Scheme, "ssh")
+	}
 	clean := StripURLCredentials(trimmed)
 	u, err := url.Parse(clean)
 	if err == nil && u.Scheme != "" {
 		if !strings.EqualFold(u.Scheme, "ssh") {
 			u.User = nil
 		}
-		// Catch user:1234/secret@host/path where a numeric password token mimicked a port.
-		if atIdx := strings.LastIndex(u.Path, "@"); atIdx >= 0 && strings.Contains(u.Path[atIdx+1:], "/") {
-			if schemeIdx := strings.Index(clean, "://"); schemeIdx >= 0 {
-				rest := clean[schemeIdx+3:]
-				if fullAt := strings.LastIndex(rest, "@"); fullAt >= 0 {
-					if reparsed, rerr := url.Parse(clean[:schemeIdx+3] + rest[fullAt+1:]); rerr == nil && reparsed.Scheme != "" {
-						u = reparsed
-						if !strings.EqualFold(u.Scheme, "ssh") {
-							u.User = nil
-						}
-					}
-				}
+		if hadSecretUserinfo {
+			uCopy := *u
+			uCopy.User = nil
+			if strings.Contains(uCopy.String(), "@") {
+				return "<redacted-url>" + suffix
 			}
 		}
 		u.RawQuery = ""

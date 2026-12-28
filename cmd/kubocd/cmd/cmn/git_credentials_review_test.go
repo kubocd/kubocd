@@ -156,8 +156,11 @@ func TestGitSafeAtSignsRemainReadable(t *testing.T) {
 			return nil, errors.New("failure at https://git.test/repo.git?owner=dev@work")
 		}))
 		_, err := gitCaptureClone(t, "https://git.test/repo.git", SourceOptions{})
-		if err == nil || !strings.Contains(err.Error(), "owner=dev@work") {
-			t.Errorf("query lost: %v", err)
+		if err == nil || !strings.Contains(err.Error(), "failure at https://git.test/repo.git") {
+			t.Errorf("safe host/path lost on query with @: %v", err)
+		}
+		if strings.Contains(err.Error(), "owner=dev@work") {
+			t.Errorf("query string must be stripped from git diagnostics: %v", err)
 		}
 	})
 	t.Run("emailInProse", func(t *testing.T) {

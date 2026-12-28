@@ -21,6 +21,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 )
 
 func SafeEnsureEmpty(loc string) error {
@@ -99,17 +100,47 @@ func setTransientFlag(loc string) error {
 	return f.Close()
 }
 
-func SafeRemoveAt(parent RootedDir, name string) error {
+func checkNoSymlinkSegments(parent RootedDir, name string) (string, error) {
 	if name == "" || filepath.Clean(name) == "." {
-		return fmt.Errorf("refusing to clean the trusted parent directory")
+		return "", fmt.Errorf("refusing to clean the trusted parent directory")
+	}
+	for _, seg := range strings.Split(filepath.ToSlash(name), "/") {
+		if seg == ".." {
+			return "", pathBoundary(name)
+		}
 	}
 	if !filepath.IsLocal(name) {
-		return pathBoundary(name)
-	}
-	if _, err := parent.checked(filepath.Dir(name)); err != nil {
-		return err
+		return "", pathBoundary(name)
 	}
 	cleanName := filepath.Clean(name)
+	current := parent.Rel
+	for _, seg := range strings.Split(filepath.ToSlash(cleanName), "/") {
+		if seg == "" || seg == "." {
+			continue
+		}
+		current = joinPathComponents(current, seg)
+		info, err := parent.Root.Lstat(current)
+		if os.IsNotExist(err) {
+			break
+		}
+		if err != nil {
+			return "", err
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return "", fmt.Errorf("refusing to traverse symlink directory %q", name)
+		}
+	}
+	return cleanName, nil
+}
+
+func SafeRemoveAt(parent RootedDir, name string) error {
+	cleanName, err := checkNoSymlinkSegments(parent, name)
+	if err != nil {
+		return err
+	}
+	if _, err := parent.checked(filepath.Dir(cleanName)); err != nil {
+		return err
+	}
 	info, err := parent.Root.Lstat(joinPathComponents(parent.Rel, cleanName))
 	if os.IsNotExist(err) {
 		return nil
@@ -120,7 +151,7 @@ func SafeRemoveAt(parent RootedDir, name string) error {
 	if info.Mode()&os.ModeSymlink != 0 {
 		return fmt.Errorf("refusing to clean symlink directory %q", name)
 	}
-	child, err := parent.Child(name)
+	child, err := parent.Child(cleanName)
 	if err != nil {
 		return err
 	}
@@ -150,10 +181,14 @@ func SafeRemoveAt(parent RootedDir, name string) error {
 }
 
 func SafeEnsureEmptyAt(parent RootedDir, name string) error {
-	if err := SafeRemoveAt(parent, name); err != nil {
+	cleanName, err := checkNoSymlinkSegments(parent, name)
+	if err != nil {
 		return err
 	}
-	child, err := parent.Child(name)
+	if err := SafeRemoveAt(parent, cleanName); err != nil {
+		return err
+	}
+	child, err := parent.Child(cleanName)
 	if err != nil {
 		return err
 	}

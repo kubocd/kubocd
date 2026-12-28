@@ -37,6 +37,7 @@ type ContextSpec struct {
 	// Context can be merged together.
 	// See each property description for more detail.
 	// +kubebuilder:validation:Optional
+	// +kubebuilder:validation:MaxItems=256
 	// Default: []
 	Parents []NamespacedName `json:"parents,omitempty"`
 

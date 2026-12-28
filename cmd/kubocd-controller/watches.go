@@ -101,6 +101,9 @@ func indexReleases(indexer client.FieldIndexer, connectionsGate bool) error {
 	// Releases by the Contexts of their spec
 	indexes = append(indexes, releaseIndex{contextIndexOnRelease, func(rawObj client.Object) []string {
 		release := rawObj.(*kubocdv1alpha1.Release)
+		if len(release.Spec.Contexts) > controller.MaxReleaseContexts {
+			return nil
+		}
 		contexts := make([]string, 0, len(release.Spec.Contexts))
 		for _, context := range release.Spec.Contexts {
 			ns := context.Namespace

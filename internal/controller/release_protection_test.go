@@ -22,8 +22,11 @@ import (
 	"errors"
 	"fmt"
 	kv1alpha1 "kubocd/api/v1alpha1"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	sourcev1 "github.com/fluxcd/source-controller/api/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -238,4 +241,433 @@ func TestSuspendedReleasePreservesHelmReleaseStatusWithoutSteadyStateRewrites(t 
 	if statusUpdates != 1 {
 		t.Fatalf("steady-state suspended reconciles performed %d status writes, want 1 total", statusUpdates)
 	}
+}
+
+func TestProtectionClearsOnFloatingTagRevisionChangeAndRedirectRetarget(t *testing.T) {
+	t.Run("floating-tag OCI revision change clears stale PrintProtected and ProtectedGeneration before WAIT_REPO", func(t *testing.T) {
+		testbed := newReleaseTestbed(t, fmt.Sprintf(reconciledPackage, "replicaCount: 1"), "", "")
+		changeRelease(t, testbed, func(r *kv1alpha1.Release) { r.Generation = 1 })
+		gen := demoRelease(t, testbed).Generation
+		settle(t, testbed)
+		rel := demoRelease(t, testbed)
+		if rel.Status.PrintProtected != "-" || rel.Status.ProtectedGeneration != gen || rel.Status.ProtectedRevision == "" {
+			t.Fatalf("initial protection status unexpected: print=%q protGen=%d (want %d) protRev=%q",
+				rel.Status.PrintProtected, rel.Status.ProtectedGeneration, gen, rel.Status.ProtectedRevision)
+		}
+
+		// Simulate floating tag resolving to a new OCI revision without bumping Release.Generation,
+		// while HelmRepository is not ready yet (or staging fails).
+		ociKey := types.NamespacedName{Namespace: "apps", Name: fmt.Sprintf(OciRepositoryNameFormat, "demo")}
+		oci := &sourcev1.OCIRepository{}
+		if err := testbed.client.Get(context.Background(), ociKey, oci); err != nil {
+			t.Fatal(err)
+		}
+		newRev := "0.1.0@sha256:" + strings.Repeat("b", 64)
+		oci.Status.Artifact.Revision = newRev
+		if err := testbed.client.Update(context.Background(), oci); err != nil {
+			t.Fatal(err)
+		}
+		// Force staging failure on the new revision (empty fetch URL / unreachable artifact) -> ERROR.
+		oci.Status.Artifact.URL = "http://127.0.0.1:1/unreachable.tgz"
+		if err := testbed.client.Update(context.Background(), oci); err != nil {
+			t.Fatal(err)
+		}
+
+		testbed.reconcile(t)
+		rel = demoRelease(t, testbed)
+		if rel.Status.PrintProtected != "" || rel.Status.ProtectedGeneration != 0 || rel.Status.ProtectedRevision != "" {
+			t.Fatalf("floating-tag revision change must clear stale protection: print=%q protGen=%d protRev=%q",
+				rel.Status.PrintProtected, rel.Status.ProtectedGeneration, rel.Status.ProtectedRevision)
+		}
+	})
+
+	t.Run("packageRedirect retarget without generation bump clears stale PrintProtected before WAIT_OCI", func(t *testing.T) {
+		testbed := newReleaseTestbed(t, fmt.Sprintf(reconciledPackage, "replicaCount: 1"), "", "")
+		changeRelease(t, testbed, func(r *kv1alpha1.Release) { r.Generation = 1 })
+		gen := demoRelease(t, testbed).Generation
+		settle(t, testbed)
+		rel := demoRelease(t, testbed)
+		if rel.Status.PrintProtected != "-" || rel.Status.ProtectedGeneration != gen {
+			t.Fatalf("initial protection status unexpected: print=%q protGen=%d (want %d)", rel.Status.PrintProtected, rel.Status.ProtectedGeneration, gen)
+		}
+
+		// Add a packageRedirect matching the Release's repository without changing Release.Generation.
+		if err := testbed.reconciler.ConfigStore.AddConfigs(&kv1alpha1.ConfigList{
+			Items: []kv1alpha1.Config{{
+				ObjectMeta: metav1.ObjectMeta{Namespace: "kubocd", Name: "cfg"},
+				Spec: kv1alpha1.ConfigSpec{
+					PackageRedirects: []*kv1alpha1.PackageRedirectSpec{{
+						OldPrefix: rel.Spec.Package.Repository,
+						NewPrefix: "mirror.internal/pkgs/demo",
+						Interval:  kv1alpha1.NewDuration(5 * time.Minute),
+					}},
+				},
+			}},
+		}, "kubocd"); err != nil {
+			t.Fatal(err)
+		}
+
+		// Make OCIRepository unready after patch (mimicking real Flux where spec change bumps generation).
+		ociKey := types.NamespacedName{Namespace: "apps", Name: fmt.Sprintf(OciRepositoryNameFormat, "demo")}
+		testbed.reconciler.Client = interceptor.NewClient(testbed.client, interceptor.Funcs{
+			Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+				if err := c.Patch(ctx, obj, patch, opts...); err != nil {
+					return err
+				}
+				if oci, ok := obj.(*sourcev1.OCIRepository); ok && client.ObjectKeyFromObject(oci) == ociKey {
+					oci.Generation++
+					return c.Update(ctx, oci)
+				}
+				return nil
+			},
+		})
+
+		testbed.reconcile(t)
+		rel = demoRelease(t, testbed)
+		if rel.Status.Phase != kv1alpha1.ReleasePhaseWaitOci {
+			t.Fatalf("phase = %q, want WAIT_OCI after redirect retarget", rel.Status.Phase)
+		}
+		if rel.Status.PrintProtected != "" || rel.Status.ProtectedGeneration != 0 || rel.Status.ProtectedRevision != "" {
+			t.Fatalf("redirect retarget must clear stale protection: print=%q protGen=%d protRev=%q",
+				rel.Status.PrintProtected, rel.Status.ProtectedGeneration, rel.Status.ProtectedRevision)
+		}
+	})
+}
+
+func TestRedirectRetargetAbortsBeforeOCIRepositoryPatchIfProtectionClearFails(t *testing.T) {
+	testbed := newReleaseTestbed(t, fmt.Sprintf(reconciledPackage, "replicaCount: 1"), "", "")
+	changeRelease(t, testbed, func(r *kv1alpha1.Release) { r.Generation = 1 })
+	settle(t, testbed)
+
+	if err := testbed.reconciler.ConfigStore.AddConfigs(&kv1alpha1.ConfigList{
+		Items: []kv1alpha1.Config{{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "kubocd", Name: "cfg"},
+			Spec: kv1alpha1.ConfigSpec{
+				PackageRedirects: []*kv1alpha1.PackageRedirectSpec{{
+					OldPrefix: demoRelease(t, testbed).Spec.Package.Repository,
+					NewPrefix: "mirror.internal/pkgs/demo",
+					Interval:  kv1alpha1.NewDuration(5 * time.Minute),
+				}},
+			},
+		}},
+	}, "kubocd"); err != nil {
+		t.Fatal(err)
+	}
+
+	ociKey := types.NamespacedName{Namespace: "apps", Name: fmt.Sprintf(OciRepositoryNameFormat, "demo")}
+	ociPatched := false
+	failStatus := true
+	printProtectedAtPatch := "unset"
+	testbed.reconciler.Client = interceptor.NewClient(testbed.client, interceptor.Funcs{
+		SubResourceUpdate: func(ctx context.Context, c client.Client, subResourceName string, obj client.Object,
+			opts ...client.SubResourceUpdateOption) error {
+			if _, ok := obj.(*kv1alpha1.Release); ok && subResourceName == "status" && failStatus {
+				return errors.New("simulated status conflict")
+			}
+			return c.SubResource(subResourceName).Update(ctx, obj, opts...)
+		},
+		Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+			if oci, ok := obj.(*sourcev1.OCIRepository); ok && client.ObjectKeyFromObject(oci) == ociKey {
+				ociPatched = true
+				printProtectedAtPatch = demoRelease(t, testbed).Status.PrintProtected
+				if err := c.Patch(ctx, obj, patch, opts...); err != nil {
+					return err
+				}
+				oci.Generation++
+				return c.Update(ctx, oci)
+			}
+			return c.Patch(ctx, obj, patch, opts...)
+		},
+	})
+
+	got := testbed.reconcile(t)
+	if got.err == nil {
+		t.Fatal("expected retryable error when clearing stale protection fails")
+	}
+	if ociPatched {
+		t.Fatal("OCIRepository must not be retargeted while stale protection failed to clear in etcd")
+	}
+	failStatus = false
+	testbed.reconcile(t)
+	if !ociPatched {
+		t.Fatal("expected OCIRepository to be patched once stale protection cleared durably")
+	}
+	if printProtectedAtPatch != "" {
+		t.Fatalf("stale PrintProtected %q was still stored in etcd when OCIRepository was patched", printProtectedAtPatch)
+	}
+	if rel := demoRelease(t, testbed); rel.Status.Phase != kv1alpha1.ReleasePhaseWaitOci ||
+		rel.Status.PrintProtected != "" || rel.Status.ProtectedGeneration != 0 {
+		t.Fatalf("stale protection survived retry: phase=%q print=%q protGen=%d",
+			rel.Status.Phase, rel.Status.PrintProtected, rel.Status.ProtectedGeneration)
+	}
+}
+
+func TestSuspendedReleasePreservesHelmRepositoryAfterPodRestartWipesEmptyDir(t *testing.T) {
+	testbed := newReleaseTestbed(t, fmt.Sprintf(afterRenderPackage, "", ""), "", afterRenderContext,
+		withObjects(t, readyHelmRelease()))
+	settle(t, testbed)
+	hrKey := types.NamespacedName{Namespace: "apps", Name: fmt.Sprintf(HelmRepositoryNameFormat, "demo")}
+	beforeHR := &sourcev1.HelmRepository{}
+	if err := testbed.client.Get(context.Background(), hrKey, beforeHR); err != nil {
+		t.Fatal(err)
+	}
+	origURL := beforeHR.Spec.URL
+	origRev := beforeHR.Annotations[packageRevisionAnnotation]
+	if origRev == "" {
+		t.Fatal("expected durable package-revision annotation on HelmRepository")
+	}
+
+	// Suspend the Release, then wipe emptyDir metadata (served-revision.txt) to simulate a controller Pod restart.
+	changeRelease(t, testbed, func(r *kv1alpha1.Release) { r.Spec.Suspended = true })
+	testbed.reconcile(t)
+	servedFile := filepath.Join(testbed.reconciler.ServerRoot, "meta", "apps", "demo", "served-revision.txt")
+	if err := os.Remove(servedFile); err != nil && !os.IsNotExist(err) {
+		t.Fatal(err)
+	}
+
+	// Advance floating OCI revision while suspended (without touching served-revision.txt).
+	newRev := "0.1.0@sha256:" + strings.Repeat("c", 64)
+	metaFolder := filepath.Join(testbed.reconciler.ServerRoot, "meta", "apps", "demo")
+	op := &releaseOperation{
+		ctx:                context.Background(),
+		release:            demoRelease(t, testbed),
+		helmRepositoryName: hrKey.Name,
+	}
+	if !testbed.reconciler.hasActiveDifferentServedRevision(op, metaFolder, newRev) {
+		t.Fatal("expected hasActiveDifferentServedRevision to fall back to durable HelmRepository annotation after Pod restart")
+	}
+	if testbed.reconciler.hasActiveDifferentServedRevision(op, metaFolder, origRev) {
+		t.Fatal("expected hasActiveDifferentServedRevision to return false when incoming revision matches active HelmRepository annotation")
+	}
+	afterHR := &sourcev1.HelmRepository{}
+	if err := testbed.client.Get(context.Background(), hrKey, afterHR); err != nil {
+		t.Fatal(err)
+	}
+	if afterHR.Spec.URL != origURL {
+		t.Fatalf("HelmRepository URL changed unexpectedly: got %q, want %q", afterHR.Spec.URL, origURL)
+	}
+}
+
+func TestClearStaleProtectionReadsLiveAPIReaderWhenInformerCacheIsStale(t *testing.T) {
+	testbed := newReleaseTestbed(t, fmt.Sprintf(reconciledPackage, "replicaCount: 1"), "", "")
+	changeRelease(t, testbed, func(r *kv1alpha1.Release) { r.Generation = 1 })
+	settle(t, testbed)
+
+	// Capture a stale Release snapshot where PrintProtected/ProtectedGeneration were not yet populated,
+	// while etcd (testbed.client / APIReader) holds PrintProtected="-" and ProtectedGeneration=1.
+	live := demoRelease(t, testbed)
+	if live.Status.PrintProtected != "-" || live.Status.ProtectedGeneration != live.Generation {
+		t.Fatalf("unexpected settled live status: %+v", live.Status)
+	}
+	stale := live.DeepCopy()
+	stale.Status.PrintProtected = ""
+	stale.Status.ProtectedGeneration = 0
+	stale.Status.ProtectedRevision = ""
+
+	if err := testbed.reconciler.ConfigStore.AddConfigs(&kv1alpha1.ConfigList{
+		Items: []kv1alpha1.Config{{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "kubocd", Name: "cfg"},
+			Spec: kv1alpha1.ConfigSpec{
+				PackageRedirects: []*kv1alpha1.PackageRedirectSpec{{
+					OldPrefix: live.Spec.Package.Repository,
+					NewPrefix: "mirror.internal/pkgs/demo",
+					Interval:  kv1alpha1.NewDuration(5 * time.Minute),
+				}},
+			},
+		}},
+	}, "kubocd"); err != nil {
+		t.Fatal(err)
+	}
+
+	ociKey := types.NamespacedName{Namespace: "apps", Name: fmt.Sprintf(OciRepositoryNameFormat, "demo")}
+	printProtectedAtPatch := "unset"
+	servedStaleOnce := false
+	testbed.reconciler.APIReader = testbed.client
+	testbed.reconciler.Client = interceptor.NewClient(testbed.client, interceptor.Funcs{
+		Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			if rel, ok := obj.(*kv1alpha1.Release); ok && key == demoKey && !servedStaleOnce {
+				servedStaleOnce = true
+				stale.DeepCopyInto(rel)
+				return nil
+			}
+			return c.Get(ctx, key, obj, opts...)
+		},
+		Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+			if oci, ok := obj.(*sourcev1.OCIRepository); ok && client.ObjectKeyFromObject(oci) == ociKey {
+				printProtectedAtPatch = demoRelease(t, testbed).Status.PrintProtected
+				if err := c.Patch(ctx, obj, patch, opts...); err != nil {
+					return err
+				}
+				oci.Generation++
+				return c.Update(ctx, oci)
+			}
+			return c.Patch(ctx, obj, patch, opts...)
+		},
+	})
+
+	testbed.reconcile(t)
+	if !servedStaleOnce {
+		t.Fatal("expected reconciler to receive the simulated stale cached Release")
+	}
+	if printProtectedAtPatch != "" {
+		t.Fatalf("live etcd still held PrintProtected=%q when OCIRepository was retargeted", printProtectedAtPatch)
+	}
+	after := demoRelease(t, testbed)
+	if after.Status.PrintProtected != "" || after.Status.ProtectedGeneration != 0 || after.Status.ProtectedRevision != "" {
+		t.Fatalf("expected stale protection cleared in etcd via APIReader, got print=%q protGen=%d protRev=%q",
+			after.Status.PrintProtected, after.Status.ProtectedGeneration, after.Status.ProtectedRevision)
+	}
+
+	t.Run("aborts before mutating OCIRepository on live UID, Generation, or DeletionTimestamp mismatch", func(t *testing.T) {
+		now := metav1.Now()
+		cases := []struct {
+			name   string
+			mutate func(*kv1alpha1.Release)
+		}{
+			{"uid mismatch", func(r *kv1alpha1.Release) { r.UID = "recreated-uid" }},
+			{"generation mismatch", func(r *kv1alpha1.Release) { r.Generation++ }},
+			{"deleting release", func(r *kv1alpha1.Release) { r.DeletionTimestamp = &now }},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				tb := newReleaseTestbed(t, fmt.Sprintf(reconciledPackage, "replicaCount: 1"), "", "")
+				base := demoRelease(t, tb)
+				staleCopy := base.DeepCopy()
+				staleCopy.Status.PrintProtected = ""
+				staleCopy.Status.ProtectedGeneration = 0
+				staleCopy.Status.ProtectedRevision = ""
+				tb.reconciler.APIReader = interceptor.NewClient(tb.client, interceptor.Funcs{
+					Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+						if err := c.Get(ctx, key, obj, opts...); err != nil {
+							return err
+						}
+						if rel, ok := obj.(*kv1alpha1.Release); ok && key == demoKey {
+							tc.mutate(rel)
+						}
+						return nil
+					},
+				})
+				err := tb.reconciler.clearStaleProtectionBeforeSourceChange(&releaseOperation{
+					ctx:     context.Background(),
+					release: staleCopy,
+				})
+				if err == nil || !strings.Contains(err.Error(), "release changed while checking protection status") {
+					t.Fatalf("expected mismatch abort error, got %v", err)
+				}
+			})
+		}
+	})
+}
+
+func TestRedirectInsecureFlipClearsStaleProtection(t *testing.T) {
+	t.Run("flipping redirect insecure flag on portless target clears stale protection before patch", func(t *testing.T) {
+		tb := newReleaseTestbed(t, fmt.Sprintf(reconciledPackage, "replicaCount: 1"), "", "")
+		changeRelease(t, tb, func(r *kv1alpha1.Release) { r.Generation = 1 })
+		settle(t, tb)
+		rel := demoRelease(t, tb)
+		if rel.Status.PrintProtected != "-" {
+			t.Fatalf("expected settled PrintProtected='-', got %q", rel.Status.PrintProtected)
+		}
+		if err := tb.reconciler.ConfigStore.AddConfigs(&kv1alpha1.ConfigList{
+			Items: []kv1alpha1.Config{{
+				ObjectMeta: metav1.ObjectMeta{Namespace: "kubocd", Name: "cfg"},
+				Spec: kv1alpha1.ConfigSpec{
+					PackageRedirects: []*kv1alpha1.PackageRedirectSpec{{
+						OldPrefix: rel.Spec.Package.Repository,
+						NewPrefix: rel.Spec.Package.Repository,
+						OciAddOn:  kv1alpha1.OciAddOn{Insecure: true},
+						Interval:  kv1alpha1.NewDuration(5 * time.Minute),
+					}},
+				},
+			}},
+		}, "kubocd"); err != nil {
+			t.Fatal(err)
+		}
+		ociKey := types.NamespacedName{Namespace: "apps", Name: fmt.Sprintf(OciRepositoryNameFormat, "demo")}
+		printAtPatch := "unset"
+		tb.reconciler.Client = interceptor.NewClient(tb.client, interceptor.Funcs{
+			Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+				if oci, ok := obj.(*sourcev1.OCIRepository); ok && client.ObjectKeyFromObject(oci) == ociKey {
+					printAtPatch = demoRelease(t, tb).Status.PrintProtected
+					if err := c.Patch(ctx, obj, patch, opts...); err != nil {
+						return err
+					}
+					oci.Generation++
+					return c.Update(ctx, oci)
+				}
+				return c.Patch(ctx, obj, patch, opts...)
+			},
+		})
+		tb.reconcile(t)
+		if printAtPatch != "" {
+			t.Fatalf("stale PrintProtected %q remained in etcd when insecure flipped on portless target", printAtPatch)
+		}
+	})
+
+	t.Run("flipping redirect insecure true to false via early sanitization clears stale protection before patch", func(t *testing.T) {
+		tb := newReleaseTestbed(t, fmt.Sprintf(reconciledPackage, "replicaCount: 1"), "", "")
+		changeRelease(t, tb, func(r *kv1alpha1.Release) { r.Generation = 1 })
+		rel := demoRelease(t, tb)
+		if err := tb.reconciler.ConfigStore.AddConfigs(&kv1alpha1.ConfigList{
+			Items: []kv1alpha1.Config{{
+				ObjectMeta: metav1.ObjectMeta{Namespace: "kubocd", Name: "cfg"},
+				Spec: kv1alpha1.ConfigSpec{
+					PackageRedirects: []*kv1alpha1.PackageRedirectSpec{{
+						OldPrefix: rel.Spec.Package.Repository,
+						NewPrefix: rel.Spec.Package.Repository,
+						OciAddOn:  kv1alpha1.OciAddOn{Insecure: true},
+						Interval:  kv1alpha1.NewDuration(5 * time.Minute),
+					}},
+				},
+			}},
+		}, "kubocd"); err != nil {
+			t.Fatal(err)
+		}
+		settle(t, tb)
+		if got := demoRelease(t, tb).Status.PrintProtected; got != "-" {
+			t.Fatalf("expected settled insecure PrintProtected='-', got %q", got)
+		}
+		// Flip Insecure true -> false on the same portless redirect target without changing Release.Generation.
+		if err := tb.reconciler.ConfigStore.AddConfigs(&kv1alpha1.ConfigList{
+			Items: []kv1alpha1.Config{{
+				ObjectMeta: metav1.ObjectMeta{Namespace: "kubocd", Name: "cfg"},
+				Spec: kv1alpha1.ConfigSpec{
+					PackageRedirects: []*kv1alpha1.PackageRedirectSpec{{
+						OldPrefix: rel.Spec.Package.Repository,
+						NewPrefix: rel.Spec.Package.Repository,
+						OciAddOn:  kv1alpha1.OciAddOn{Insecure: false},
+						Interval:  kv1alpha1.NewDuration(5 * time.Minute),
+					}},
+				},
+			}},
+		}, "kubocd"); err != nil {
+			t.Fatal(err)
+		}
+		ociKey := types.NamespacedName{Namespace: "apps", Name: fmt.Sprintf(OciRepositoryNameFormat, "demo")}
+		patchCount := 0
+		var staleSeen []string
+		tb.reconciler.Client = interceptor.NewClient(tb.client, interceptor.Funcs{
+			Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+				if oci, ok := obj.(*sourcev1.OCIRepository); ok && client.ObjectKeyFromObject(oci) == ociKey {
+					patchCount++
+					if pp := demoRelease(t, tb).Status.PrintProtected; pp != "" {
+						staleSeen = append(staleSeen, pp)
+					}
+					if err := c.Patch(ctx, obj, patch, opts...); err != nil {
+						return err
+					}
+					oci.Generation++
+					return c.Update(ctx, oci)
+				}
+				return c.Patch(ctx, obj, patch, opts...)
+			},
+		})
+		tb.reconcile(t)
+		if patchCount == 0 {
+			t.Fatal("expected at least one OCIRepository patch when flipping insecure true -> false")
+		}
+		if len(staleSeen) > 0 {
+			t.Fatalf("stale PrintProtected %v remained in etcd during OCIRepository patch(es)", staleSeen)
+		}
+	})
 }

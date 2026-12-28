@@ -59,6 +59,7 @@ func (r *ConnectionReconciler) reconcile2(ctx context.Context, req ctrl.Request,
 		connection.Status.Phase = kv1alpha1.ConnectionPhaseError
 		connection.Status.ContractKind = ""
 		connection.Status.ContractGeneration = 0
+		connection.Status.ContractUID = ""
 		connection.Status.Message = message
 	} else {
 		contract, err := findContract(ctx, r, connection)
@@ -69,10 +70,12 @@ func (r *ConnectionReconciler) reconcile2(ctx context.Context, req ctrl.Request,
 			if contract != nil {
 				logger.V(0).Error(err, "unable to validate connection", "connection", req.String())
 				connection.Status.ContractGeneration = contract.GetGeneration()
+				connection.Status.ContractUID = contract.GetUID()
 				connection.Status.ContractKind = contract.GetKind()
 			} else {
 				connection.Status.ContractKind = ""
 				connection.Status.ContractGeneration = 0
+				connection.Status.ContractUID = ""
 			}
 			connection.Status.Phase = kv1alpha1.ConnectionPhaseError
 			message := truncateStatusMessage(err.Error())
@@ -88,6 +91,7 @@ func (r *ConnectionReconciler) reconcile2(ctx context.Context, req ctrl.Request,
 			connection.Status.Phase = kv1alpha1.ConnectionPhaseReady
 			connection.Status.Message = ""
 			connection.Status.ContractGeneration = contract.GetGeneration()
+			connection.Status.ContractUID = contract.GetUID()
 			connection.Status.ContractKind = contract.GetKind()
 		}
 	}

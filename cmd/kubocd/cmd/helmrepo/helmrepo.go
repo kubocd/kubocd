@@ -152,7 +152,7 @@ func (g *boundedHTTPGetter) Get(href string, _ ...getter.Option) (*bytes.Buffer,
 				(!g.allowInsecure || !strings.EqualFold(next.URL.Scheme, schemeHTTP)) {
 				return errInsecureHelmRepoCredentials
 			}
-			if urlOrigin(next.URL) != urlOrigin(via[0].URL) || urlOrigin(next.URL) != urlOrigin(prev) {
+			if oci.LeftInitialOrigin(next.URL, via) {
 				next.Header.Del("Authorization")
 				next.Header.Del("Proxy-Authorization")
 				next.Header.Del("Cookie")
@@ -273,8 +273,7 @@ func newOCIRedirectPolicy() func(*http.Request, []*http.Request) error {
 		if !strings.EqualFold(req.URL.Scheme, schemeHTTPS) {
 			return errors.New("OCI HTTPS-to-HTTP redirect is not allowed")
 		}
-		prev := via[len(via)-1].URL
-		if !oci.SameOrigin(req.URL, via[0].URL) || !oci.SameOrigin(req.URL, prev) {
+		if oci.LeftInitialOrigin(req.URL, via) {
 			req.Header.Del("Authorization")
 			req.Header.Del("Proxy-Authorization")
 			req.Header.Del("Cookie")

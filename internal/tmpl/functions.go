@@ -481,17 +481,49 @@ func bindReleaseLookupFuncs(base, funcs template.FuncMap, state *ReleaseState) {
 	}
 }
 
+func checkPackageScalarArgs(state *PackageState, name string, args ...interface{}) error {
+	if err := state.checkDeadline(); err != nil {
+		return err
+	}
+	for _, arg := range args {
+		if !isScalarValue(arg) {
+			return &limitError{msg: fmt.Sprintf("%s: only scalar arguments are allowed", name)}
+		}
+		if s, ok := arg.(string); ok {
+			if len(s) > 1024 {
+				return &limitError{msg: fmt.Sprintf("%s: numeric string argument exceeds 1024 bytes", name)}
+			}
+			if err := state.chargeRetained(name, len(s)); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
 func bindReleaseMathFuncs(base, funcs template.FuncMap, state *ReleaseState) {
+	bindMathFuncs(base, funcs, func(name string, args ...interface{}) error {
+		return checkReleaseScalarArgs(state, name, args...)
+	})
+}
+
+func bindPackageMathFuncs(base, funcs template.FuncMap, state *PackageState) {
+	bindMathFuncs(base, funcs, func(name string, args ...interface{}) error {
+		return checkPackageScalarArgs(state, name, args...)
+	})
+}
+
+func bindMathFuncs(base, funcs template.FuncMap, check func(name string, args ...interface{}) error) {
 	origAtoi := mustFunc[func(string) int](base, "atoi")
 	funcs["atoi"] = func(s string) (int, error) {
-		if err := state.chargeScan("atoi", len(s)); err != nil {
+		if err := check("atoi", s); err != nil {
 			return 0, err
 		}
 		return origAtoi(s), nil
 	}
 	origInt := mustFunc[func(interface{}) int](base, "int")
 	funcs["int"] = func(v interface{}) (int, error) {
-		if err := checkReleaseScalarArgs(state, "int", v); err != nil {
+		if err := check("int", v); err != nil {
 			return 0, err
 		}
 		return origInt(v), nil
@@ -500,7 +532,7 @@ func bindReleaseMathFuncs(base, funcs template.FuncMap, state *ReleaseState) {
 		orig := mustFunc[func(interface{}) int64](base, name)
 		fnName := name
 		funcs[fnName] = func(v interface{}) (int64, error) {
-			if err := checkReleaseScalarArgs(state, fnName, v); err != nil {
+			if err := check(fnName, v); err != nil {
 				return 0, err
 			}
 			return orig(v), nil
@@ -508,14 +540,14 @@ func bindReleaseMathFuncs(base, funcs template.FuncMap, state *ReleaseState) {
 	}
 	origFloat64 := mustFunc[func(interface{}) float64](base, "float64")
 	funcs["float64"] = func(v interface{}) (float64, error) {
-		if err := checkReleaseScalarArgs(state, "float64", v); err != nil {
+		if err := check("float64", v); err != nil {
 			return 0, err
 		}
 		return origFloat64(v), nil
 	}
 	origAdd := mustFunc[func(...interface{}) int64](base, "add")
 	funcs["add"] = func(args ...interface{}) (int64, error) {
-		if err := checkReleaseScalarArgs(state, "add", args...); err != nil {
+		if err := check("add", args...); err != nil {
 			return 0, err
 		}
 		return origAdd(args...), nil
@@ -524,7 +556,7 @@ func bindReleaseMathFuncs(base, funcs template.FuncMap, state *ReleaseState) {
 		orig := mustFunc[func(interface{}, interface{}) int64](base, name)
 		fnName := name
 		funcs[fnName] = func(a, b interface{}) (int64, error) {
-			if err := checkReleaseScalarArgs(state, fnName, a, b); err != nil {
+			if err := check(fnName, a, b); err != nil {
 				return 0, err
 			}
 			return orig(a, b), nil
@@ -534,10 +566,10 @@ func bindReleaseMathFuncs(base, funcs template.FuncMap, state *ReleaseState) {
 		orig := mustFunc[func(interface{}, ...interface{}) int64](base, name)
 		fnName := name
 		funcs[fnName] = func(a interface{}, rest ...interface{}) (int64, error) {
-			if err := checkReleaseScalarArgs(state, fnName, a); err != nil {
+			if err := check(fnName, a); err != nil {
 				return 0, err
 			}
-			if err := checkReleaseScalarArgs(state, fnName, rest...); err != nil {
+			if err := check(fnName, rest...); err != nil {
 				return 0, err
 			}
 			return orig(a, rest...), nil
@@ -547,10 +579,10 @@ func bindReleaseMathFuncs(base, funcs template.FuncMap, state *ReleaseState) {
 		orig := mustFunc[func(interface{}, ...interface{}) float64](base, name)
 		fnName := name
 		funcs[fnName] = func(a interface{}, rest ...interface{}) (float64, error) {
-			if err := checkReleaseScalarArgs(state, fnName, a); err != nil {
+			if err := check(fnName, a); err != nil {
 				return 0, err
 			}
-			if err := checkReleaseScalarArgs(state, fnName, rest...); err != nil {
+			if err := check(fnName, rest...); err != nil {
 				return 0, err
 			}
 			return orig(a, rest...), nil
@@ -593,6 +625,7 @@ func packageFuncs(base template.FuncMap, state *PackageState, allowDNS bool) tem
 		return v, nil
 	}
 	bindPackageReadOnlyGuardedFuncs(base, funcs, state)
+	bindPackageMathFuncs(base, funcs, state)
 	if state == nil {
 		return funcs
 	}
@@ -631,10 +664,15 @@ func bindPackageReadOnlyGuardedFuncs(base, funcs template.FuncMap, state *Packag
 		if err := state.checkDeadline(); err != nil {
 			return false, err
 		}
-		if _, err := checkContainerValueSize("has", needle, 0, 0, maxRenderedText); err != nil {
+		_, n1, err := checkContainerValueStats("has", needle, 0, 0, maxRenderedText)
+		if err != nil {
 			return false, err
 		}
-		if _, err := checkContainerValueSize("has", haystack, 0, 0, maxRenderedText); err != nil {
+		_, n2, err := checkContainerValueStats("has", haystack, 0, 0, maxRenderedText)
+		if err != nil {
+			return false, err
+		}
+		if err := state.chargeTicks(n1 + n2); err != nil {
 			return false, err
 		}
 		return origHas(needle, haystack), nil
@@ -644,10 +682,15 @@ func bindPackageReadOnlyGuardedFuncs(base, funcs template.FuncMap, state *Packag
 		if err := state.checkDeadline(); err != nil {
 			return false, err
 		}
-		if _, err := checkContainerValueSize("deepEqual", a, 0, 0, maxRenderedText); err != nil {
+		_, n1, err := checkContainerValueStats("deepEqual", a, 0, 0, maxRenderedText)
+		if err != nil {
 			return false, err
 		}
-		if _, err := checkContainerValueSize("deepEqual", b, 0, 0, maxRenderedText); err != nil {
+		_, n2, err := checkContainerValueStats("deepEqual", b, 0, 0, maxRenderedText)
+		if err != nil {
+			return false, err
+		}
+		if err := state.chargeTicks(n1 + n2); err != nil {
 			return false, err
 		}
 		return origDeepEqual(a, b), nil
@@ -1112,6 +1155,11 @@ func checkContainerValue(name string, v interface{}) error {
 }
 
 func checkContainerValueSize(name string, v interface{}, startDepth int, targetMapPtr uintptr, maxBytes int) (int, error) {
+	bytes, _, err := checkContainerValueStats(name, v, startDepth, targetMapPtr, maxBytes)
+	return bytes, err
+}
+
+func checkContainerValueStats(name string, v interface{}, startDepth int, targetMapPtr uintptr, maxBytes int) (int, int, error) {
 	state := &serializeBoundState{
 		ancestors: make(map[visitKey]bool),
 		maxBytes:  maxBytes,
@@ -1120,9 +1168,9 @@ func checkContainerValueSize(name string, v interface{}, startDepth int, targetM
 		forbidPtr: targetMapPtr,
 	}
 	if err := state.walk(name, reflect.ValueOf(v), startDepth); err != nil {
-		return 0, err
+		return 0, state.nodes, err
 	}
-	return state.bytes, nil
+	return state.bytes, state.nodes, nil
 }
 
 type serializeBoundState struct {
@@ -2072,12 +2120,15 @@ func resolveDNS(host string) (string, error) {
 }
 
 func validateDNSHost(host string) error {
-	trimmed := strings.TrimSuffix(host, ".")
-	if trimmed == "" || len(trimmed) > 253 {
+	if host == "" || len(host) > 253 {
 		return shownf("resolveDNS: invalid host name")
 	}
-	if net.ParseIP(trimmed) != nil {
+	if net.ParseIP(host) != nil {
 		return nil
+	}
+	trimmed := strings.TrimSuffix(host, ".")
+	if trimmed == "" || len(trimmed) > 253 || net.ParseIP(trimmed) != nil {
+		return shownf("resolveDNS: invalid host name")
 	}
 	for _, label := range strings.Split(trimmed, ".") {
 		if len(label) == 0 || len(label) > 63 {
@@ -2321,6 +2372,9 @@ func fromYAML(str string) (map[string]interface{}, error) {
 		m["Error"] = err.Error()
 		return m, nil
 	}
+	if m == nil {
+		m = map[string]interface{}{}
+	}
 	if err := checkContainerValue("fromYaml", m); err != nil {
 		return nil, err
 	}
@@ -2394,6 +2448,9 @@ func fromJSON(str string) (map[string]interface{}, error) {
 	if err := json.Unmarshal([]byte(str), &m); err != nil {
 		m["Error"] = err.Error()
 		return m, nil
+	}
+	if m == nil {
+		m = map[string]interface{}{}
 	}
 	if err := checkContainerValue("fromJson", m); err != nil {
 		return nil, err

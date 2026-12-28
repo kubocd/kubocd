@@ -9,8 +9,11 @@ spec:
   {{- with .description }}
   description: {{ . | quote }}
   {{- end }}
-  {{- if hasKey . "protected" }}
-  protected: {{ not (not .protected) }}
+  {{- if and (hasKey . "protected") (not (kindIs "invalid" .protected)) }}
+  {{- if not (kindIs "bool" .protected) }}
+  {{- fail (printf "invalid value %v for contexts[%s].protected: expected a boolean (true or false)" .protected .name) }}
+  {{- end }}
+  protected: {{ .protected }}
   {{- end }}
   {{- with .allowedNamespaces }}
   allowedNamespaces:

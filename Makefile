@@ -248,14 +248,17 @@ REGISTRY_IMAGE ?= docker.io/library/registry:2.8.3@sha256:a3d8aaa63ed8681a604f1d
 docker-buildx: check-registry display  ## Build and push multi-arch server image (records digest in tmp/image.digest)
 	@set -euo pipefail; \
 	mkdir -p tmp; \
-	rm -f tmp/buildx-metadata.json tmp/image.digest; \
+	rm -f tmp/buildx-metadata.json tmp/image.digest tmp/image.digest.meta; \
 	$(BUILDX) create --name kubocd-builder --driver=docker-container --driver-opt image=$(BUILDKIT_IMAGE) || true; \
 	status=0; \
 	$(BUILDX) build --builder kubocd-builder --push --platform=$(PLATFORMS) --provenance=$(BUILDX_PROVENANCE) --metadata-file tmp/buildx-metadata.json --build-arg VERSION=$(APP_VERSION) --build-arg BUILD_TS=$(BUILD_TS) --tag $(IMG_REPO):$(APP_VERSION) -f Dockerfile . || status=$$?; \
 	$(BUILDX) rm kubocd-builder || true; \
 	[ "$$status" -eq 0 ] || exit "$$status"; \
 	sed -nE 's/.*"containerimage\.digest"[[:space:]]*:[[:space:]]*"(sha256:[0-9a-f]{64})".*/\1/p' tmp/buildx-metadata.json > tmp/image.digest; \
-	grep -Eq '^sha256:[0-9a-f]{64}$$' tmp/image.digest
+	[ "$$(grep -c '' tmp/image.digest)" -eq 1 ]; \
+	grep -Eq '^sha256:[0-9a-f]{64}$$' tmp/image.digest; \
+	git_sha="$$(git rev-parse HEAD 2>/dev/null || echo unknown)"; \
+	printf 'IMG_REPO=%s\nAPP_VERSION=%s\nGIT_SHA=%s\nDIGEST=%s\n' "$(IMG_REPO)" "$(APP_VERSION)" "$$git_sha" "$$(cat tmp/image.digest)" > tmp/image.digest.meta
 
 
 ##@ Helm
@@ -282,6 +285,41 @@ export CHART_CTRL_YAML
 chart-ctrl-yaml: check-registry ## Generate the helm/kubocd-ctrl/Chart.yaml
 	echo "$$CHART_CTRL_YAML" >./helm/kubocd-ctrl/Chart.yaml
 
+REQUIRE_IMAGE_DIGEST ?= false
+
+define inject-chart-image-digest
+	if [ "$(REQUIRE_IMAGE_DIGEST)" = "true" ] || [ -e tmp/image.digest ] || [ -e tmp/image.digest.meta ]; then \
+		if [ ! -f tmp/image.digest ] || [ ! -f tmp/image.digest.meta ]; then \
+			echo "ERROR: both tmp/image.digest and tmp/image.digest.meta are required for image digest pinning" >&2; \
+			exit 1; \
+		fi; \
+		if [ "$$(grep -c '' tmp/image.digest)" -ne 1 ] || ! grep -Eq '^sha256:[0-9a-f]{64}$$' tmp/image.digest; then \
+			echo "ERROR: tmp/image.digest must contain a single sha256:<64 hex> digest" >&2; \
+			exit 1; \
+		fi; \
+		img_digest="$$(cat tmp/image.digest)"; \
+		git_sha="$$(git rev-parse HEAD 2>/dev/null || echo unknown)"; \
+		want_meta="$$(printf 'IMG_REPO=%s\nAPP_VERSION=%s\nGIT_SHA=%s\nDIGEST=%s\n' "$(IMG_REPO)" "$(APP_VERSION)" "$$git_sha" "$$img_digest")"; \
+		got_meta="$$(cat tmp/image.digest.meta)"; \
+		if [ "$$got_meta" != "$$want_meta" ]; then \
+			echo "ERROR: tmp/image.digest.meta does not match current build metadata (IMG_REPO=$(IMG_REPO), APP_VERSION=$(APP_VERSION), GIT_SHA=$$git_sha)" >&2; \
+			exit 1; \
+		fi; \
+		if [ ! -f "$(1)/values.yaml" ]; then \
+			echo "ERROR: $(1)/values.yaml not found for image digest pinning" >&2; \
+			exit 1; \
+		fi; \
+		awk -v d="$$img_digest" ' \
+			/^image:[[:space:]]*$$/ { in_image=1; print; next } \
+			in_image && /^[^[:space:]#]/ { in_image=0 } \
+			in_image && /^[[:space:]]+digest:[[:space:]]*""[[:space:]]*$$/ { sub("\"\"", "\"" d "\""); replaced++ } \
+			{ print } \
+			END { if (replaced != 1) { print "ERROR: expected exactly one image.digest placeholder, replaced " replaced > "/dev/stderr"; exit 1 } } \
+		' "$(1)/values.yaml" > "$(1)/values.yaml.tmp" && \
+		mv "$(1)/values.yaml.tmp" "$(1)/values.yaml"; \
+	fi
+endef
+
 .PHONY: chart-ctrl
 chart-ctrl: chart-ctrl-yaml ## Build and push controller helm chart (records digest in tmp/chart-ctrl.digest)
 	@set -euo pipefail; \
@@ -291,12 +329,7 @@ chart-ctrl: chart-ctrl-yaml ## Build and push controller helm chart (records dig
 	tmpdir="$$(mktemp -d)"; \
 	trap 'rm -rf "$$tmpdir"' EXIT; \
 	cp -R helm/kubocd-ctrl "$$tmpdir/"; \
-	if [ -f "$$tmpdir/kubocd-ctrl/values.yaml" ] && [ -f tmp/image.digest ] && grep -Eq '^sha256:[0-9a-f]{64}$$' tmp/image.digest; then \
-		img_digest="$$(cat tmp/image.digest)"; \
-		awk -v d="$$img_digest" '$$1 == "digest:" && $$2 == "\"\"" { sub("\"\"", "\"" d "\"") } { print }' \
-			"$$tmpdir/kubocd-ctrl/values.yaml" > "$$tmpdir/kubocd-ctrl/values.yaml.tmp" && \
-		mv "$$tmpdir/kubocd-ctrl/values.yaml.tmp" "$$tmpdir/kubocd-ctrl/values.yaml"; \
-	fi; \
+	$(call inject-chart-image-digest,$$tmpdir/kubocd-ctrl); \
 	(cd "$$tmpdir" && helm package -d "$$out_tmp" kubocd-ctrl && helm push "$$out_tmp/kubocd-ctrl-${HELM_VERSION}.tgz" oci://${HELM_DOCKER_REPO}) 2>&1 | tee tmp/chart-ctrl-push.log; \
 	awk '/^Digest:[[:space:]]*sha256:/ {print $$2}' tmp/chart-ctrl-push.log > tmp/chart-ctrl.digest; \
 	grep -Eq '^sha256:[0-9a-f]{64}$$' tmp/chart-ctrl.digest
@@ -329,12 +362,7 @@ chart-wh: chart-wh-yaml ## Build and push webhook helm chart (records digest in 
 	tmpdir="$$(mktemp -d)"; \
 	trap 'rm -rf "$$tmpdir"' EXIT; \
 	cp -R helm/kubocd-wh "$$tmpdir/"; \
-	if [ -f "$$tmpdir/kubocd-wh/values.yaml" ] && [ -f tmp/image.digest ] && grep -Eq '^sha256:[0-9a-f]{64}$$' tmp/image.digest; then \
-		img_digest="$$(cat tmp/image.digest)"; \
-		awk -v d="$$img_digest" '$$1 == "digest:" && $$2 == "\"\"" { sub("\"\"", "\"" d "\"") } { print }' \
-			"$$tmpdir/kubocd-wh/values.yaml" > "$$tmpdir/kubocd-wh/values.yaml.tmp" && \
-		mv "$$tmpdir/kubocd-wh/values.yaml.tmp" "$$tmpdir/kubocd-wh/values.yaml"; \
-	fi; \
+	$(call inject-chart-image-digest,$$tmpdir/kubocd-wh); \
 	(cd "$$tmpdir" && helm package -d "$$out_tmp" kubocd-wh && helm push "$$out_tmp/kubocd-wh-${HELM_VERSION}.tgz" oci://${HELM_DOCKER_REPO}) 2>&1 | tee tmp/chart-wh-push.log; \
 	awk '/^Digest:[[:space:]]*sha256:/ {print $$2}' tmp/chart-wh-push.log > tmp/chart-wh.digest; \
 	grep -Eq '^sha256:[0-9a-f]{64}$$' tmp/chart-wh.digest

@@ -50,6 +50,111 @@ const (
 	maxGitResponseBytes  = 256 << 20 // 256 MiB
 )
 
+func hasMalformedAuthorityHost(u *url.URL) bool {
+	if u == nil || u.Host == "" {
+		return false
+	}
+	return strings.Contains(u.Host, ".") || u.Port() != "" || strings.Contains(u.Hostname(), ":")
+}
+
+func stripAtCandidate(
+	prefix, rest string, requirePath bool, allow func(atIdx int, reparsed *url.URL) bool,
+) (string, bool) {
+	for idx := len(rest); idx > 0; {
+		atIdx := strings.LastIndex(rest[:idx], "@")
+		if atIdx < 0 {
+			break
+		}
+		candidate := prefix + rest[atIdx+1:]
+		if reparsed, err := url.Parse(candidate); err == nil && reparsed.Host != "" && reparsed.User == nil {
+			if (!requirePath || reparsed.Path != "") && allow(atIdx, reparsed) {
+				return candidate, true
+			}
+		}
+		idx = atIdx
+	}
+	return "", false
+}
+
+func stripAtFallback(prefix, rest string) string {
+	if atIdx := strings.LastIndex(rest, "@"); atIdx >= 0 {
+		return prefix + rest[atIdx+1:]
+	}
+	return prefix + rest
+}
+
+func isBenignEmptyPathQueryAt(u *url.URL, rest string, qIdx, atIdx int, reparsed *url.URL) bool {
+	if !strings.Contains(u.Hostname(), ".") || u.Port() != "" {
+		return false
+	}
+	queryBeforeAt := rest[qIdx+1 : atIdx]
+	return strings.Contains(queryBeforeAt, "=") &&
+		!strings.ContainsAny(queryBeforeAt, "@/?#") &&
+		reparsed.Path == "" && reparsed.RawQuery == "" && !reparsed.ForceQuery &&
+		reparsed.Fragment == "" && reparsed.RawFragment == "" &&
+		!hasMalformedAuthorityHost(reparsed)
+}
+
+// stripMalformedUserinfo detects scheme://userinfo@host URLs whose userinfo contains
+// unencoded '/', '?', '#', or '@' characters that caused url.Parse to succeed while
+// leaving credential material outside u.User.
+// Real dotted hostnames with a non-empty path are never rewritten.
+func stripMalformedUserinfo(rawURL string, u *url.URL, hadUser bool) (string, bool) {
+	schemeIdx := strings.Index(rawURL, "://")
+	if schemeIdx < 0 {
+		return rawURL, false
+	}
+	prefix := rawURL[:schemeIdx+3]
+	rest := rawURL[schemeIdx+3:]
+	if !strings.Contains(rest, "@") {
+		return rawURL, false
+	}
+
+	// Case 1: empty path with '@' in fragment -> always malformed userinfo (with raw fallback).
+	if u.Path == "" && strings.Contains(u.Fragment, "@") {
+		if stripped, ok := stripAtCandidate(prefix, rest, false, func(int, *url.URL) bool { return true }); ok {
+			return stripped, true
+		}
+		return stripAtFallback(prefix, rest), true
+	}
+
+	// Case 2: empty path with '@' in query -> strip unless strictly benign dotted-host ?k=v@word.
+	if u.Path == "" && strings.Contains(u.RawQuery, "@") {
+		qIdx := strings.IndexByte(rest, '?')
+		if qIdx >= 0 {
+			if stripped, ok := stripAtCandidate(prefix, rest, false, func(atIdx int, reparsed *url.URL) bool {
+				return atIdx > qIdx && (hadUser || !isBenignEmptyPathQueryAt(u, rest, qIdx, atIdx, reparsed))
+			}); ok {
+				return stripped, true
+			}
+			lastAt := strings.LastIndex(rest, "@")
+			if lastAt > qIdx {
+				candidate := prefix + rest[lastAt+1:]
+				reparsed, err := url.Parse(candidate)
+				if err == nil && reparsed.Host != "" && reparsed.User == nil &&
+					!hadUser && isBenignEmptyPathQueryAt(u, rest, qIdx, lastAt, reparsed) {
+					return rawURL, false
+				}
+				return candidate, true
+			}
+		}
+		return rawURL, false
+	}
+
+	// Case 3: non-empty path -> only strip when the parsed hostname is NOT a dotted domain
+	// (e.g. "user", "token", "SECRET", "ss"). Legitimate dotted hosts are preserved intact.
+	if strings.Contains(u.Hostname(), ".") {
+		return rawURL, false
+	}
+	if stripped, ok := stripAtCandidate(prefix, rest, true, func(int, *url.URL) bool { return true }); ok {
+		return stripped, true
+	}
+	if stripped, ok := stripAtCandidate(prefix, rest, false, func(int, *url.URL) bool { return true }); ok {
+		return stripped, true
+	}
+	return stripAtFallback(prefix, rest), true
+}
+
 // StripURLCredentials removes embedded credentials from rawURL. For ssh:// URLs,
 // a non-secret login username (such as git@) is preserved while any password is removed.
 func StripURLCredentials(rawURL string) string {
@@ -59,25 +164,25 @@ func StripURLCredentials(rawURL string) string {
 	u, err := url.Parse(rawURL)
 	if err == nil && u.Scheme != "" {
 		if u.User != nil {
+			sshUser := ""
 			if strings.EqualFold(u.Scheme, "ssh") {
-				if username := u.User.Username(); username != "" {
-					u.User = url.User(username)
-				} else {
-					u.User = nil
-				}
-			} else {
-				u.User = nil
+				sshUser = u.User.Username()
 			}
-			return u.String()
+			u.User = nil
+			cleaned := u.String()
+			if stripped, ok := stripMalformedUserinfo(cleaned, u, true); ok {
+				cleaned = stripped
+			}
+			if sshUser != "" {
+				if su, serr := url.Parse(cleaned); serr == nil && su.Scheme != "" && su.Host != "" {
+					su.User = url.User(sshUser)
+					return su.String()
+				}
+			}
+			return cleaned
 		}
-		// Detect malformed userinfo containing unencoded '?' or '#' before '@' (e.g. https://token#sec@host/path).
-		if u.Path == "" && (strings.Contains(u.RawQuery, "@") || strings.Contains(u.Fragment, "@")) {
-			if schemeIdx := strings.Index(rawURL, "://"); schemeIdx >= 0 {
-				rest := rawURL[schemeIdx+3:]
-				if atIdx := strings.LastIndex(rest, "@"); atIdx >= 0 {
-					return rawURL[:schemeIdx+3] + rest[atIdx+1:]
-				}
-			}
+		if cleaned, ok := stripMalformedUserinfo(rawURL, u, false); ok {
+			return cleaned
 		}
 		return rawURL
 	}
@@ -128,7 +233,7 @@ var gitCloneMutex sync.Mutex
 
 var gitEscapedByte = regexp.MustCompile(`%[0-9A-Fa-f]{2}`)
 
-var gitDiagnosticAuthority = regexp.MustCompile(`(?i)[a-z][a-z0-9+.-]*://[^/?#\r\n<>]*`)
+var gitDiagnosticScheme = regexp.MustCompile(`(?i)[a-z][a-z0-9+.-]*://`)
 
 var gitDiagnosticURL = regexp.MustCompile(`(?i)[a-z][a-z0-9+.-]*://[^\s"<>]+`)
 
@@ -257,9 +362,12 @@ func extractURLUserSecrets(u *url.URL) []string {
 	}
 	username := u.User.Username()
 	password, _ := u.User.Password()
-	secrets := []string{
-		password,
-		base64.StdEncoding.EncodeToString([]byte(username + ":" + password)),
+	var secrets []string
+	if password != "" && !trivialGitUsernames[strings.ToLower(password)] {
+		secrets = append(secrets, password)
+	}
+	if username != "" || password != "" {
+		secrets = append(secrets, base64.StdEncoding.EncodeToString([]byte(username+":"+password)))
 	}
 	// Passwordless HTTP(S) URLs (including https://<token>:@host/repo.git) and classic
 	// placeholder passwords (https://<token>:x-oauth-basic@host/repo.git) carry the PAT in username.
@@ -276,7 +384,10 @@ func newGitCredentialPolicy(rawURL string) (*gitCredentialPolicy, error) {
 		return nil, err
 	}
 	token := os.Getenv("GITHUB_TOKEN")
-	policy := &gitCredentialPolicy{secrets: []string{token}}
+	policy := &gitCredentialPolicy{}
+	if token != "" {
+		policy.secrets = append(policy.secrets, token)
+	}
 	u, err := url.Parse(rawURL)
 	if err == nil && u.User != nil {
 		policy.secrets = append(policy.secrets, extractURLUserSecrets(u)...)
@@ -304,7 +415,9 @@ func newGitCredentialPolicy(rawURL string) (*gitCredentialPolicy, error) {
 		policy.token = token
 		policy.authenticated = true
 	}
-	policy.secrets = append(policy.secrets, base64.StdEncoding.EncodeToString([]byte("git:"+token)))
+	if token != "" {
+		policy.secrets = append(policy.secrets, base64.StdEncoding.EncodeToString([]byte("git:"+token)))
+	}
 	return policy, nil
 }
 
@@ -451,9 +564,27 @@ func (p *gitCredentialPolicy) redact(text string) string {
 			return raw
 		}
 		if u.User != nil {
+			_, hasPass := u.User.Password()
 			secrets = append(secrets, extractURLUserSecrets(u)...)
 			u.User = nil
+			remaining := u.String()
+			_, stillMalformed := stripMalformedUserinfo(remaining, u, true)
+			if stillMalformed || ((hasPass || !strings.EqualFold(u.Scheme, "ssh")) && strings.Contains(remaining, "@")) {
+				malformed = true
+				return raw
+			}
+		} else if _, isMalformed := stripMalformedUserinfo(raw, u, false); isMalformed {
+			malformed = true
+			return raw
 		}
+		// Strip query strings and fragments to prevent leaking URL query tokens,
+		// preserving only the fixed Git Smart HTTP discovery query when present alone.
+		if u.RawQuery != "service=git-upload-pack" {
+			u.RawQuery = ""
+			u.ForceQuery = false
+		}
+		u.Fragment = ""
+		u.RawFragment = ""
 		return u.String()
 	})
 	if malformed || unresolvedGitUserinfo(text) {
@@ -485,15 +616,87 @@ func (p *gitCredentialPolicy) redact(text string) string {
 	return text
 }
 
+func isASCIILetter(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+func countQuoteDelimiters(s string, closer byte) int {
+	if closer != '\'' {
+		return strings.Count(s, string(closer))
+	}
+	count := 0
+	for i := 0; i < len(s); i++ {
+		if s[i] != '\'' {
+			continue
+		}
+		if i > 0 && i+1 < len(s) && isASCIILetter(s[i-1]) && isASCIILetter(s[i+1]) {
+			continue
+		}
+		count++
+	}
+	return count
+}
+
 func unresolvedGitUserinfo(text string) bool {
-	for _, raw := range gitDiagnosticAuthority.FindAllString(text, -1) {
-		_, authority, _ := strings.Cut(raw, "://")
+	for _, match := range gitDiagnosticScheme.FindAllStringIndex(text, -1) {
+		opener, closer := byte(0), byte(0)
+		if match[0] > 0 {
+			switch text[match[0]-1] {
+			case '"':
+				opener, closer = '"', '"'
+			case '\'':
+				opener, closer = '\'', '\''
+			case '(':
+				opener, closer = '(', ')'
+			}
+		}
+		rest := text[match[0]:]
+		if nl := strings.IndexAny(rest, "\r\n"); nl >= 0 {
+			rest = rest[:nl]
+		}
+		scheme, authority, _ := strings.Cut(rest, "://")
 		fields := strings.Fields(authority)
+		lastCloserIdx := -1
+		if closer != 0 {
+			for i := len(fields) - 1; i >= 0; i-- {
+				if countQuoteDelimiters(fields[i], closer) > 0 {
+					lastCloserIdx = i
+					break
+				}
+			}
+		}
+		suspiciousFirst := false
+		if len(fields) > 0 {
+			first := fields[0]
+			firstTrimmed := strings.TrimRight(first, `"'.,;:)`)
+			firstHost, _, _ := strings.Cut(firstTrimmed, "/")
+			firstHostOnly, _, hasColon := strings.Cut(firstHost, ":")
+			suspiciousFirst = strings.ContainsAny(first, "<>") ||
+				(opener == 0 && strings.ContainsAny(first, `")`)) ||
+				(closer != 0 && lastCloserIdx < 0) ||
+				!strings.Contains(firstHostOnly, ".") ||
+				(hasColon && !strings.Contains(firstTrimmed, "/"))
+		}
 		for index, field := range fields {
-			before, _, hasAt := strings.Cut(field, "@")
-			// A split user:password@authority may follow whitespace in a malformed URL.
-			if hasAt && (index == 0 || strings.Contains(before, ":")) {
-				return true
+			trimmed := strings.TrimRight(field, `"'.,;:)`)
+			before, after, hasAt := strings.Cut(trimmed, "@")
+			if hasAt {
+				if strings.ContainsAny(before, "<>") {
+					return true
+				}
+				if index == 0 {
+					if !strings.Contains(before, "/") || StripURLCredentials(scheme+"://"+trimmed) != scheme+"://"+trimmed {
+						return true
+					}
+				} else if strings.Contains(before, ":") ||
+					strings.ContainsAny(after, "/:") ||
+					(closer != 0 && index <= lastCloserIdx) ||
+					suspiciousFirst {
+					return true
+				}
+			}
+			if closer != 0 && !suspiciousFirst && lastCloserIdx >= 0 && index >= lastCloserIdx {
+				break
 			}
 		}
 	}

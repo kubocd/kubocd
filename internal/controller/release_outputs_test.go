@@ -127,12 +127,23 @@ func TestAConnectionNotControlledByTheReleaseIsLeftAlone(t *testing.T) {
 }
 
 // changingAfterRead applies change to the object of key once the controller
-// read it. Its API server refuses, as a real one does, a patch that carries
-// another UID than that of the object it holds, and a deletion whose
-// precondition names another UID.
-func changingAfterRead(t *testing.T, key client.ObjectKey, change func(ctx context.Context, c client.WithWatch, read client.Object)) func(*ReleaseReconciler) {
+// read it (skipListReads skips earlier read-only HelmRelease policy Lists when > 0,
+// and negative values trigger only on Get). Its API server refuses, as a real one
+// does, a patch that carries another UID than that of the object it holds, and a
+// deletion whose precondition names another UID.
+func changingAfterRead(
+	t *testing.T,
+	key client.ObjectKey,
+	change func(ctx context.Context, c client.WithWatch, read client.Object),
+	skipListReads ...int,
+) func(*ReleaseReconciler) {
+	skipLists := 0
+	if len(skipListReads) > 0 {
+		skipLists = skipListReads[0]
+	}
 	return func(r *ReleaseReconciler) {
 		changed := false
+		listSeen := 0
 		heldUID := func(ctx context.Context, c client.WithWatch, obj client.Object) types.UID {
 			current := obj.DeepCopyObject().(client.Object)
 			if err := c.Get(ctx, key, current); err != nil {
@@ -150,14 +161,17 @@ func changingAfterRead(t *testing.T, key client.ObjectKey, change func(ctx conte
 				return nil
 			},
 			List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
-				if err := c.List(ctx, list, opts...); err != nil || changed {
+				if err := c.List(ctx, list, opts...); err != nil || changed || skipLists < 0 {
 					return err
 				}
 				if hrList, ok := list.(*fluxv2.HelmReleaseList); ok {
 					for i := range hrList.Items {
 						if client.ObjectKeyFromObject(&hrList.Items[i]) == key {
-							changed = true
-							change(ctx, c, hrList.Items[i].DeepCopy())
+							listSeen++
+							if listSeen > skipLists {
+								changed = true
+								change(ctx, c, hrList.Items[i].DeepCopy())
+							}
 							break
 						}
 					}

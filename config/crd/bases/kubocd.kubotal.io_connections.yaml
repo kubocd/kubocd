@@ -107,6 +107,10 @@ spec:
               contractKind:
                 description: ClusterContract. For user usage
                 type: string
+              contractUID:
+                description: ContractUID is the .metadata.uid of the contract this
+                  connection was last checked against.
+                type: string
               message:
                 type: string
               observedGeneration:

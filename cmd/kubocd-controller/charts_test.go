@@ -1674,3 +1674,55 @@ func TestControllerChartExecutionIdentityFlag(t *testing.T) {
 		})
 	}
 }
+
+func TestControllerChartContextsProtectedRequiresBoolean(t *testing.T) {
+	makeCtx := func(protected interface{}, include bool) func(map[string]interface{}) {
+		return func(v map[string]interface{}) {
+			entry := map[string]interface{}{
+				"name":      "demo",
+				"namespace": "kubocd",
+				"context":   map[string]interface{}{"env": "prod"},
+			}
+			if include {
+				entry["protected"] = protected
+			}
+			v["contexts"] = []interface{}{entry}
+		}
+	}
+
+	for _, tc := range []struct {
+		name      string
+		include   bool
+		val       interface{}
+		wantField string
+	}{
+		{"bool_true", true, true, "protected: true"},
+		{"bool_false", true, false, "protected: false"},
+		{"explicit_null_omitted", true, nil, ""},
+		{"key_absent_omitted", false, nil, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			docs := renderRelease(t, "kubocd-ctrl", "kubocd-ctrl", "kubocd", makeCtx(tc.val, tc.include))
+			raw, ok := docs["Context/demo"]
+			if !ok {
+				t.Fatalf("Context/demo not rendered: keys=%v", slices.Sorted(maps.Keys(docs)))
+			}
+			if tc.wantField == "" {
+				if strings.Contains(raw, "protected:") {
+					t.Fatalf("expected protected field omitted, got:\n%s", raw)
+				}
+			} else if !strings.Contains(raw, tc.wantField) {
+				t.Fatalf("expected %q in rendered Context, got:\n%s", tc.wantField, raw)
+			}
+		})
+	}
+
+	for _, bad := range []interface{}{"false", "true", 1, []interface{}{}} {
+		t.Run(fmt.Sprintf("invalid_%T_%v", bad, bad), func(t *testing.T) {
+			_, err := renderReleaseResult(t, "kubocd-ctrl", "kubocd-ctrl", "kubocd", makeCtx(bad, true))
+			if err == nil || !strings.Contains(err.Error(), "expected a boolean") {
+				t.Fatalf("protected=%v: got err=%v, want boolean validation failure", bad, err)
+			}
+		})
+	}
+}

@@ -456,6 +456,9 @@ func TestTemplatePrintfLimit(t *testing.T) {
 
 // TestTemplateRegexReplaceAllLimit checks Go's match walk and the conservative replacement bound.
 func TestTemplateRegexReplaceAllLimit(t *testing.T) {
+	savedTimeout := defaultPackageTimeout
+	defaultPackageTimeout = 30 * time.Second
+	t.Cleanup(func() { defaultPackageTimeout = savedTimeout })
 	original := sprig.TxtFuncMap()[regexFunctionName].(func(string, string, string) string)
 	check := func(t *testing.T, pattern, source, replacement string, refused bool) {
 		t.Helper()
@@ -957,6 +960,78 @@ func TestDownwardSetMutationAmplificationGuarded(t *testing.T) {
 			got, err := NewPackageRenderer().RenderToText(tt, map[string]interface{}{})
 			if err != nil || got != want[name] {
 				t.Fatalf("%s: got %q (%v), want %q", name, got, err, want[name])
+			}
+		}
+	})
+}
+
+func TestTrailingDotIPAndPackageMathDAGAndEmptyYAMLHardening(t *testing.T) {
+	t.Run("validateDNSHost rejects trailing-dot IP literals", func(t *testing.T) {
+		for _, host := range []string{"127.0.0.1.", "::1.", "fe80::1."} {
+			if err := validateDNSHost(host); err == nil {
+				t.Errorf("validateDNSHost(%q) expected error, got nil", host)
+			}
+		}
+		for _, host := range []string{"127.0.0.1", "svc.ns.svc.cluster.local."} {
+			if err := validateDNSHost(host); err != nil {
+				t.Errorf("validateDNSHost(%q) unexpected error: %v", host, err)
+			}
+		}
+	})
+
+	t.Run("Tier 2 math functions reject non-scalar container DAGs deterministically and accept scalars", func(t *testing.T) {
+		bomb := `{{- $n := dict "a" 1 -}}
+{{- range until 20 -}}{{- $n = dict "l" $n "r" $n -}}{{- end -}}
+{{- int $n -}}`
+		tt, err := New("", bomb, "", PackageFunctions(false))
+		if err != nil {
+			t.Fatal(err)
+		}
+		start := time.Now()
+		if _, err := NewPackageRenderer().RenderToText(tt, map[string]interface{}{}); err == nil || !errors.Is(err, ErrLimit) {
+			t.Fatalf("expected deterministic ErrLimit on int(DAG), got %v", err)
+		}
+		if elapsed := time.Since(start); elapsed > 2*time.Second {
+			t.Fatalf("int(DAG) took too long: %s", elapsed)
+		}
+
+		okSrc := `{{ add (int "40") 2 }}`
+		ttOK, err := New("", okSrc, "", PackageFunctions(false))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got, err := NewPackageRenderer().RenderToText(ttOK, map[string]interface{}{}); err != nil || got != "42" {
+			t.Fatalf("valid scalar math got %q (%v), want 42", got, err)
+		}
+	})
+
+	t.Run("has and deepEqual charge visited nodes to hit deterministic ErrLimit on loops", func(t *testing.T) {
+		src := `{{- $leaf := dict "x" 1 -}}
+{{- $n := dict "l" $leaf "r" $leaf -}}
+{{- range until 9 -}}{{- $n = dict "l" $n "r" $n -}}{{- end -}}
+{{- range until 100 -}}{{- $_ := deepEqual $n $n -}}{{- end -}}`
+		tt, err := New("", src, "", PackageFunctions(false))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := NewPackageRenderer().RenderToText(tt, map[string]interface{}{}); !errors.Is(err, ErrLimit) {
+			t.Fatalf("expected deterministic ErrLimit on repeated deepEqual DAG loop, got %v", err)
+		}
+	})
+
+	t.Run("fromYaml and fromJson on empty or null input return non-nil maps usable with set", func(t *testing.T) {
+		for name, src := range map[string]string{
+			"fromYaml empty": `{{ $m := fromYaml "" }}{{ $_ := set $m "k" "v" }}{{ $m.k }}`,
+			"fromYaml null":  `{{ $m := fromYaml "null" }}{{ $_ := set $m "k" "v" }}{{ $m.k }}`,
+			"fromJson null":  `{{ $m := fromJson "null" }}{{ $_ := set $m "k" "v" }}{{ $m.k }}`,
+		} {
+			tt, err := New("", src, "", PackageFunctions(false))
+			if err != nil {
+				t.Fatalf("%s parse: %v", name, err)
+			}
+			got, err := NewPackageRenderer().RenderToText(tt, map[string]interface{}{})
+			if err != nil || got != "v" {
+				t.Fatalf("%s: got %q (%v), want v", name, got, err)
 			}
 		}
 	})

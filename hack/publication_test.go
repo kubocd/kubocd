@@ -866,6 +866,7 @@ func TestWorkflowsEnforceFailClosedPublicVisibilityAndProvenanceSubjects(t *test
 	if !strings.HasPrefix(job.Steps[1].Uses, "actions/checkout@") || job.Steps[1].With["ref"] != testedCommit {
 		t.Fatalf("second step = %+v, want checkout of tested commit", job.Steps[1])
 	}
+	headGuardIdx := slices.IndexFunc(job.Steps, func(s workflowStep) bool { return s.ID == "head_guard" })
 	tagIdx := slices.IndexFunc(job.Steps, func(s workflowStep) bool { return s.ID == "tag" })
 	stateIdx := slices.IndexFunc(job.Steps, func(s workflowStep) bool {
 		return s.ID == "release_state" && strings.Contains(s.Run, "bash hack/prepare-cli-release.sh")
@@ -873,6 +874,9 @@ func TestWorkflowsEnforceFailClosedPublicVisibilityAndProvenanceSubjects(t *test
 	guardIdx := slices.IndexFunc(job.Steps, func(s workflowStep) bool { return s.ID == "slsa_guard" })
 	dockerIdx := slices.IndexFunc(job.Steps, func(s workflowStep) bool {
 		return strings.Contains(s.Run, "make docker-buildx")
+	})
+	chartsIdx := slices.IndexFunc(job.Steps, func(s workflowStep) bool {
+		return strings.Contains(s.Run, "make charts")
 	})
 	cliIdx := slices.IndexFunc(job.Steps, func(s workflowStep) bool {
 		return s.ID == "cli_release" && strings.Contains(s.Run, "make cli-release")
@@ -886,14 +890,25 @@ func TestWorkflowsEnforceFailClosedPublicVisibilityAndProvenanceSubjects(t *test
 			strings.Contains(s.Run, "bash hack/sign-artifacts.sh")
 	})
 	last := len(job.Steps) - 1
-	if tagIdx < 0 || stateIdx <= tagIdx || guardIdx <= stateIdx || dockerIdx <= guardIdx || cliIdx <= dockerIdx ||
+	const wantStaleGuard = "steps.head_guard.outputs.stale_public_snapshot != 'true'"
+	const wantPublishedGuard = "steps.release_state.outputs.release_published != 'true'"
+	if headGuardIdx < 0 || tagIdx <= headGuardIdx || stateIdx <= tagIdx || guardIdx <= stateIdx ||
+		dockerIdx <= guardIdx || chartsIdx <= dockerIdx || cliIdx <= chartsIdx ||
 		privIdx <= cliIdx || pubIdx <= cliIdx ||
-		job.Steps[last].If != "steps.release_state.outputs.release_published != 'true'" {
-		t.Fatalf("unexpected step wiring: tag=%d state=%d guard=%d docker=%d cli=%d priv=%d pub=%d last=%d",
-			tagIdx, stateIdx, guardIdx, dockerIdx, cliIdx, privIdx, pubIdx, last)
+		job.Steps[last].If != wantStaleGuard+" && "+wantPublishedGuard {
+		t.Fatalf("unexpected step wiring: head=%d tag=%d state=%d guard=%d docker=%d charts=%d cli=%d priv=%d pub=%d last=%d",
+			headGuardIdx, tagIdx, stateIdx, guardIdx, dockerIdx, chartsIdx, cliIdx, privIdx, pubIdx, last)
+	}
+	if !strings.Contains(job.Steps[chartsIdx].Run, "REQUIRE_IMAGE_DIGEST=true") {
+		t.Errorf("make charts step must enforce REQUIRE_IMAGE_DIGEST=true, got %q", job.Steps[chartsIdx].Run)
+	}
+	for i := headGuardIdx + 1; i <= last; i++ {
+		if !strings.Contains(job.Steps[i].If, wantStaleGuard) {
+			t.Errorf("step %d (%q) missing pre-mutation stale snapshot guard in if=%q", i, job.Steps[i].Name, job.Steps[i].If)
+		}
 	}
 	for i := stateIdx + 1; i <= last; i++ {
-		if !strings.Contains(job.Steps[i].If, "steps.release_state.outputs.release_published != 'true'") {
+		if !strings.Contains(job.Steps[i].If, wantPublishedGuard) {
 			t.Errorf("step %d (%q) missing terminal published guard in if=%q", i, job.Steps[i].Name, job.Steps[i].If)
 		}
 	}
@@ -903,6 +918,7 @@ func TestWorkflowsEnforceFailClosedPublicVisibilityAndProvenanceSubjects(t *test
 func verifyWorkflowProvenanceSteps(t *testing.T, job workflowJob) {
 	t.Helper()
 	const wantIf = "github.event.repository.visibility == 'public' && " +
+		"steps.head_guard.outputs.stale_public_snapshot != 'true' && " +
 		"steps.release_state.outputs.release_published != 'true' && steps.slsa_guard.outputs.attest_ok == 'true'"
 	var attestSteps []workflowStep
 	for _, s := range job.Steps {
@@ -982,5 +998,150 @@ func TestDependabotAndBuildPins(t *testing.T) {
 		if dir, ok := ecosystems[want]; !ok || dir != "/" {
 			t.Errorf("dependabot.yml missing ecosystem %q at directory / (got %q, present=%t)", want, dir, ok)
 		}
+	}
+}
+
+func TestChartImageDigestPinningMetadataValidation(t *testing.T) {
+	needs(t, "bash", "make")
+	makefilePath, err := filepath.Abs(filepath.Join("..", "Makefile"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	bin := t.TempDir()
+	fakeBuildx := filepath.Join(bin, "fake-buildx")
+	if err := os.WriteFile(fakeBuildx, []byte(fakeBuildxScript), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	// Record packaged values.yaml into FAKE_PACKAGED_VALUES so we verify digest injection.
+	helmWithValues := `#!/usr/bin/env bash
+set -euo pipefail
+sub="$1"
+printf 'helm:%s\n' "$sub" >> "${FAKE_CALLS_LOG}"
+case "$sub" in
+    package)
+        ver="$(awk '/^version:/ {print $2}' "$4/Chart.yaml")"
+        cp "$4/values.yaml" "${FAKE_PACKAGED_VALUES}"
+        mkdir -p "$3"
+        : > "$3/$4-${ver}.tgz"
+        ;;
+    push)
+        printf 'Pushed: %s\nDigest: %s\n' "$3" "${FAKE_BUILT_DIGEST}"
+        ;;
+esac
+`
+	if err := os.WriteFile(filepath.Join(bin, "helm"), []byte(helmWithValues), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	builtDigest := "sha256:" + strings.Repeat("d", 64)
+
+	setupWork := func(t *testing.T) (string, string, string) {
+		t.Helper()
+		work := t.TempDir()
+		chartDir := filepath.Join(work, "helm", "kubocd-ctrl")
+		if err := os.MkdirAll(chartDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		valuesYAML := "image:\n  repository:\n  tag:\n  digest: \"\"\n  pullPolicy: IfNotPresent\n"
+		if err := os.WriteFile(filepath.Join(chartDir, "values.yaml"), []byte(valuesYAML), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return work, filepath.Join(work, "calls.log"), filepath.Join(work, "packaged-values.yaml")
+	}
+
+	runMake := func(work, callsLog, packagedValues string, extraArgs ...string) (string, error) {
+		args := append([]string{"-f", makefilePath}, extraArgs...)
+		cmd := exec.Command("make", args...)
+		cmd.Dir = work
+		cmd.Env = testEnv(
+			"PATH="+bin+string(os.PathListSeparator)+os.Getenv("PATH"),
+			"FAKE_CALLS_LOG="+callsLog,
+			"FAKE_BUILT_DIGEST="+builtDigest,
+			"FAKE_PACKAGED_VALUES="+packagedValues,
+		)
+		out, runErr := cmd.CombinedOutput()
+		return string(out), runErr
+	}
+
+	t.Run("valid_metadata_pins_image_digest", func(t *testing.T) {
+		work, callsLog, packagedValues := setupWork(t)
+		if out, err := runMake(work, callsLog, packagedValues,
+			"docker-buildx", "REGISTRY=registry.test/kubocd", "BUILDX="+fakeBuildx); err != nil {
+			t.Fatalf("docker-buildx failed: %v\n%s", err, out)
+		}
+		if out, err := runMake(work, callsLog, packagedValues,
+			"chart-ctrl", "REGISTRY=registry.test/kubocd", "REQUIRE_IMAGE_DIGEST=true"); err != nil {
+			t.Fatalf("chart-ctrl failed: %v\n%s", err, out)
+		}
+		gotValues, err := os.ReadFile(packagedValues)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(gotValues), `digest: "`+builtDigest+`"`) {
+			t.Fatalf("packaged values.yaml missing pinned digest:\n%s", gotValues)
+		}
+	})
+
+	t.Run("mismatched_registry_metadata_fails_fast", func(t *testing.T) {
+		work, callsLog, packagedValues := setupWork(t)
+		if out, err := runMake(work, callsLog, packagedValues,
+			"docker-buildx", "REGISTRY=registry.test/kubocd", "BUILDX="+fakeBuildx); err != nil {
+			t.Fatalf("docker-buildx failed: %v\n%s", err, out)
+		}
+		if out, err := runMake(work, callsLog, packagedValues, "chart-ctrl", "REGISTRY=other.registry/kubocd"); err == nil {
+			t.Fatalf("expected metadata mismatch to fail fast, got success:\n%s", out)
+		}
+	})
+
+	t.Run("require_image_digest_fails_without_digest_file", func(t *testing.T) {
+		work, callsLog, packagedValues := setupWork(t)
+		if out, err := runMake(work, callsLog, packagedValues,
+			"chart-ctrl", "REGISTRY=registry.test/kubocd", "REQUIRE_IMAGE_DIGEST=true"); err == nil {
+			t.Fatalf("expected REQUIRE_IMAGE_DIGEST=true without tmp/image.digest to fail fast:\n%s", out)
+		}
+	})
+}
+
+func TestHeadGuardSkipsStalePublicSnapshotBeforeTagMutation(t *testing.T) {
+	needs(t, "bash", "git")
+	_, job := buildArtifactWorkflow(t)
+	idx := slices.IndexFunc(job.Steps, func(s workflowStep) bool { return s.ID == "head_guard" })
+	if idx < 0 {
+		t.Fatal("head_guard step not found")
+	}
+	script := filepath.Join(t.TempDir(), "head-guard.sh")
+	if err := os.WriteFile(script, []byte("#!/usr/bin/env bash\n"+job.Steps[idx].Run), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name       string
+		appVersion string
+		sameSHA    bool
+		wantOut    string
+	}{
+		{"stale_snapshot_skips", "v0.6.0-snapshot", false, "stale_public_snapshot=true\n"},
+		{"fresh_snapshot_proceeds", "v0.6.0-snapshot", true, "stale_public_snapshot=false\n"},
+		{"final_mismatch_defers_to_slsa_guard", "v0.6.0", false, "stale_public_snapshot=false\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			repos := newGitRepos(t)
+			head := repos.git(repos.clone, "rev-parse", "HEAD")
+			makefile := filepath.Join(repos.clone, "Makefile")
+			if err := os.WriteFile(makefile, []byte("APP_VERSION ?= "+tc.appVersion+"\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			ghSHA := head
+			if !tc.sameSHA {
+				ghSHA = strings.Repeat("9", 40)
+			}
+			outFile := filepath.Join(t.TempDir(), "github_output")
+			env := append(repos.env, "GITHUB_SHA="+ghSHA, "GITHUB_OUTPUT="+outFile)
+			if _, stderr, err := run(t, repos.clone, env, script); err != nil {
+				t.Fatalf("head_guard script failed: %v\n%s", err, stderr)
+			}
+			got, err := os.ReadFile(outFile)
+			if err != nil || string(got) != tc.wantOut {
+				t.Fatalf("GITHUB_OUTPUT = %q (err=%v), want %q", got, err, tc.wantOut)
+			}
+		})
 	}
 }

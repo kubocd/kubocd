@@ -219,7 +219,7 @@ func TestContextNegativeCacheBoundsAndEventDeduplication(t *testing.T) {
 	})
 
 	t.Run("spec.parents over 256 is rejected fatally", func(t *testing.T) {
-		parents := make([]kv1alpha1.NamespacedName, maxContextParents+1)
+		parents := make([]kv1alpha1.NamespacedName, MaxContextParents+1)
 		for i := range parents {
 			parents[i] = kv1alpha1.NamespacedName{Name: "p"}
 		}
@@ -290,7 +290,7 @@ func TestContextNegativeCacheBoundsAndEventDeduplication(t *testing.T) {
 func TestReleaseContextsCapAndContextNotFoundEventDeduplication(t *testing.T) {
 	t.Run("spec.contexts over 256 is rejected fatally", func(t *testing.T) {
 		tb := newReleaseTestbed(t, fmt.Sprintf(reconciledPackage, "replicas: 1"), "", "")
-		ctxs := make([]kv1alpha1.NamespacedName, maxReleaseContexts+1)
+		ctxs := make([]kv1alpha1.NamespacedName, MaxReleaseContexts+1)
 		for i := range ctxs {
 			ctxs[i] = kv1alpha1.NamespacedName{Namespace: sourceOwnerNamespace, Name: "c"}
 		}

@@ -19,6 +19,7 @@ package v1alpha1
 import (
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 )
 
 type ConnectionSpec struct {
@@ -69,6 +70,9 @@ type ConnectionStatus struct {
 	// connection was last checked against.
 	// +kubebuilder:validation:Optional
 	ContractGeneration int64 `json:"contractGeneration,omitempty"`
+	// ContractUID is the .metadata.uid of the contract this connection was last checked against.
+	// +kubebuilder:validation:Optional
+	ContractUID types.UID `json:"contractUID,omitempty"`
 	// ClusterContract. For user usage
 	// +kubebuilder:validation:Optional as empty in initial state
 	ContractKind Kind `json:"contractKind,omitempty"`

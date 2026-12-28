@@ -177,7 +177,8 @@ func (r *ContextReconciler) reconcile2(ctx context.Context, req ctrl.Request, lo
 }
 
 const (
-	maxContextParents      = 256
+	// MaxContextParents caps Context.spec.parents entries to bound graph walks and field indexing.
+	MaxContextParents      = 256
 	maxContextParentDepth  = 32
 	maxContextVisitedNodes = 256
 )
@@ -264,8 +265,8 @@ func parentCycle(ctx context.Context, reader client.Reader, kcontext *kv1alpha1.
 			if parentContext == nil || !parentContext.AllowsNamespace(childNamespace) {
 				continue
 			}
-			if len(parentContext.Spec.Parents) > maxContextParents {
-				walkErr = fmt.Errorf("parent '%s' exceeds maximum of %d parents: %w", parent.String(), maxContextParents, errContextParentLimit)
+			if len(parentContext.Spec.Parents) > MaxContextParents {
+				walkErr = fmt.Errorf("parent '%s' exceeds maximum of %d parents: %w", parent.String(), MaxContextParents, errContextParentLimit)
 				return true, 0
 			}
 			colors[parent] = colorVisiting
@@ -308,8 +309,8 @@ func groomContext(kcontext *kv1alpha1.Context, logger logr.Logger) ReconcileErro
 	if err := kv1alpha1.ValidateAllowedNamespaces(kcontext.Spec.AllowedNamespaces); err != nil {
 		return NewReconcileError(err, true, "InvalidAllowedNamespaces")
 	}
-	if len(kcontext.Spec.Parents) > maxContextParents {
-		return NewReconcileError(fmt.Errorf("spec.parents exceeds maximum of %d entries", maxContextParents), true, "TooManyParents")
+	if len(kcontext.Spec.Parents) > MaxContextParents {
+		return NewReconcileError(fmt.Errorf("spec.parents exceeds maximum of %d entries", MaxContextParents), true, "TooManyParents")
 	}
 	for i := range kcontext.Spec.Parents {
 		child := &kcontext.Spec.Parents[i]

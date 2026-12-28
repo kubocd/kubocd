@@ -558,7 +558,7 @@ func scanSchemaPoolIDs(
 						return err
 					}
 					continue
-				case schemaKeyDefault, "examples":
+				case schemaKeyDefault, "examples", MarkerClaim:
 					if err := scanSchemaPoolIDs(child, childRef, true, false, depth+1, nodes); err != nil {
 						return err
 					}

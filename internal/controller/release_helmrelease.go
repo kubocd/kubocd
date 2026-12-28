@@ -122,6 +122,26 @@ func (r *ReleaseReconciler) deleteOrphanHelmReleases(op *releaseOperation, enabl
 	if len(unwanted) == 0 {
 		return nil, nil
 	}
+	// Enforce chart-source and execution-identity invariants on every live unwanted HelmRelease
+	// (including orphans blocked by DependsOn or waiting on another uninstall) before any Delete.
+	var firstBoundaryErr ReconcileError
+	for _, child := range unwanted {
+		if !child.DeletionTimestamp.IsZero() {
+			continue
+		}
+		if rerr := r.ensureHelmReleasePolicy(op, child); rerr != nil {
+			if errors.Is(rerr, kubopackage.ErrNamespaceBoundary) {
+				if firstBoundaryErr == nil {
+					firstBoundaryErr = rerr
+				}
+				continue
+			}
+			return nil, rerr
+		}
+	}
+	if firstBoundaryErr != nil {
+		return nil, firstBoundaryErr
+	}
 	unwantedPresent := make(map[string]bool, len(unwanted))
 	for _, child := range unwanted {
 		unwantedPresent[child.Name] = true
@@ -150,7 +170,7 @@ func (r *ReleaseReconciler) deleteOrphanHelmReleases(op *releaseOperation, enabl
 			continue
 		}
 		op.logger.V(0).Info("Deleting orphan HelmRelease", "name", child.Name)
-		err := r.Delete(op.ctx, child, client.Preconditions{UID: &child.UID})
+		err := r.Delete(op.ctx, child, deletePreconditions(child))
 		if apierrors.IsNotFound(err) {
 			continue
 		}
@@ -197,9 +217,18 @@ func ValidateExecutionIdentity(identity string) error {
 	return nil
 }
 
-func disallowedHelmReleaseReason(hr *fluxv2.HelmRelease, helmRepositoryName string) string {
+func deletePreconditions(obj client.Object) client.Preconditions {
+	uid := obj.GetUID()
+	pre := client.Preconditions{UID: &uid}
+	if rv := obj.GetResourceVersion(); rv != "" {
+		pre.ResourceVersion = &rv
+	}
+	return pre
+}
+
+func disallowedHelmReleaseReason(hr *fluxv2.HelmRelease, helmRepositoryName, execID string) string {
 	switch {
-	case hr.Spec.KubeConfig != nil:
+	case execID != "" && hr.Spec.KubeConfig != nil:
 		return "kubeConfig set"
 	case hr.Spec.ChartRef != nil:
 		return "chartRef set"
@@ -216,17 +245,63 @@ func disallowedHelmReleaseReason(hr *fluxv2.HelmRelease, helmRepositoryName stri
 	return ""
 }
 
-// syncOwnedHelmReleaseExecutionIdentity re-pins pre-existing controlled HelmReleases to the
-// configured execution identity and strips cross-namespace DependsOn entries before any early
-// return (deletion, invalid durations, WAIT_OCI, WAIT_HELM_REPO, or Suspended). If an existing
-// controlled HelmRelease carries kubeConfig, chartRef, or a cross-namespace chart sourceRef, it
-// is suspended in place, sibling local-cluster HelmReleases are still re-pinned, and
-// reconciliation fails closed before advancing package sources or deleting children.
-func (r *ReleaseReconciler) syncOwnedHelmReleaseExecutionIdentity(op *releaseOperation) ReconcileError {
+// ensureHelmReleasePolicy enforces chart-source boundaries unconditionally and, when
+// executionIdentity is set, re-pins serviceAccountName and strips cross-namespace dependsOn
+// on the exact live HelmRelease object (updating hr in place so callers retain the latest
+// ResourceVersion for optimistic delete preconditions).
+func (r *ReleaseReconciler) ensureHelmReleasePolicy(op *releaseOperation, hr *fluxv2.HelmRelease) ReconcileError {
 	execID := r.OCIRepositoryOptions.ExecutionIdentity
+	if reason := disallowedHelmReleaseReason(hr, op.helmRepositoryName, execID); reason != "" {
+		if !hr.Spec.Suspend {
+			patch := mergeFromWithUIDAndResourceVersion(hr)
+			hr.Spec.Suspend = true
+			if err := r.Patch(op.ctx, hr, patch); err != nil && !apierrors.IsNotFound(err) {
+				return NewReconcileError(fmt.Errorf("error while suspending HelmRelease '%s' with %s: %s", hr.Name, reason, apiError(err)), false, "HelmReleasePatch")
+			}
+		}
+		return NewReconcileError(
+			fmt.Errorf("%w: existing HelmRelease '%s' has %s", kubopackage.ErrNamespaceBoundary, hr.Name, reason),
+			true,
+			"NamespaceBoundary",
+		)
+	}
 	if execID == "" {
 		return nil
 	}
+	hasCrossNsDep := slices.ContainsFunc(hr.Spec.DependsOn, func(dep fluxv2.DependencyReference) bool {
+		return dep.Namespace != "" && dep.Namespace != op.release.Namespace
+	})
+	if hr.Spec.ServiceAccountName == execID && !hasCrossNsDep {
+		return nil
+	}
+	patch := mergeFromWithUIDAndResourceVersion(hr)
+	hr.Spec.ServiceAccountName = execID
+	if hasCrossNsDep {
+		var kept []fluxv2.DependencyReference
+		for _, dep := range hr.Spec.DependsOn {
+			if dep.Namespace == "" || dep.Namespace == op.release.Namespace {
+				kept = append(kept, dep)
+			}
+		}
+		hr.Spec.DependsOn = kept
+	}
+	if err := r.Patch(op.ctx, hr, patch); err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil
+		}
+		return NewReconcileError(fmt.Errorf("error while patching HelmRelease '%s': %s", hr.Name, apiError(err)), false, "HelmReleasePatch")
+	}
+	op.logger.V(0).Info("Synced HelmRelease execution identity", "name", hr.Name, "serviceAccountName", execID)
+	return nil
+}
+
+// syncOwnedHelmReleaseExecutionIdentity enforces chart-source boundaries unconditionally and, when
+// executionIdentity is set, re-pins pre-existing controlled HelmReleases and strips cross-namespace
+// DependsOn entries before any early return (deletion, invalid durations, WAIT_OCI, WAIT_HELM_REPO,
+// or Suspended). If an existing controlled HelmRelease violates chart-source or kubeConfig rules,
+// it is suspended in place, sibling local-cluster HelmReleases are still re-pinned, and
+// reconciliation fails closed before advancing package sources or deleting children.
+func (r *ReleaseReconciler) syncOwnedHelmReleaseExecutionIdentity(op *releaseOperation) ReconcileError {
 	listReader := client.Reader(r.Client)
 	if !op.release.DeletionTimestamp.IsZero() {
 		listReader = r.reader()
@@ -247,47 +322,15 @@ func (r *ReleaseReconciler) syncOwnedHelmReleaseExecutionIdentity(op *releaseOpe
 		if !metav1.IsControlledBy(hr, op.release) || !hr.DeletionTimestamp.IsZero() {
 			continue
 		}
-		if reason := disallowedHelmReleaseReason(hr, op.helmRepositoryName); reason != "" {
-			if !hr.Spec.Suspend {
-				patch := mergeFromWithUIDAndResourceVersion(hr)
-				hr.Spec.Suspend = true
-				if err := r.Patch(op.ctx, hr, patch); err != nil && !apierrors.IsNotFound(err) {
-					return NewReconcileError(fmt.Errorf("error while suspending HelmRelease '%s' with %s: %s", hr.Name, reason, apiError(err)), false, "HelmReleasePatch")
+		if rerr := r.ensureHelmReleasePolicy(op, hr); rerr != nil {
+			if errors.Is(rerr, kubopackage.ErrNamespaceBoundary) {
+				if firstBoundaryErr == nil {
+					firstBoundaryErr = rerr
 				}
-			}
-			if firstBoundaryErr == nil {
-				firstBoundaryErr = NewReconcileError(
-					fmt.Errorf("%w: existing HelmRelease '%s' has %s", kubopackage.ErrNamespaceBoundary, hr.Name, reason),
-					true,
-					"NamespaceBoundary",
-				)
-			}
-			continue
-		}
-		hasCrossNsDep := slices.ContainsFunc(hr.Spec.DependsOn, func(dep fluxv2.DependencyReference) bool {
-			return dep.Namespace != "" && dep.Namespace != op.release.Namespace
-		})
-		if hr.Spec.ServiceAccountName == execID && !hasCrossNsDep {
-			continue
-		}
-		patch := mergeFromWithUIDAndResourceVersion(hr)
-		hr.Spec.ServiceAccountName = execID
-		if hasCrossNsDep {
-			var kept []fluxv2.DependencyReference
-			for _, dep := range hr.Spec.DependsOn {
-				if dep.Namespace == "" || dep.Namespace == op.release.Namespace {
-					kept = append(kept, dep)
-				}
-			}
-			hr.Spec.DependsOn = kept
-		}
-		if err := r.Patch(op.ctx, hr, patch); err != nil {
-			if apierrors.IsNotFound(err) {
 				continue
 			}
-			return NewReconcileError(fmt.Errorf("error while patching HelmRelease '%s': %s", hr.Name, apiError(err)), false, "HelmReleasePatch")
+			return rerr
 		}
-		op.logger.V(0).Info("Synced HelmRelease execution identity", "name", hr.Name, "serviceAccountName", execID)
 	}
 	return firstBoundaryErr
 }

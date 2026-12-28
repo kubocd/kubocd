@@ -107,6 +107,7 @@ type ReleaseSpec struct {
 	// - The namespace context (A context with a specific name, defined in config, present in the release namespace)
 	// - This ordered list
 	// +kubebuilder:validation:Optional
+	// +kubebuilder:validation:MaxItems=256
 	// Default: []
 	Contexts []NamespacedName `json:"contexts,omitempty"`
 
@@ -254,6 +255,15 @@ type ReleaseStatus struct {
 	// the controller computed the protection holds it, and the webhook refuses the deletion of a Release without
 	// spec.protected while it is empty
 	PrintProtected string `json:"printProtected"`
+
+	// ProtectedGeneration is the metadata.generation for which Protected and PrintProtected were last computed
+	// from the package manifest.
+	// +kubebuilder:validation:Optional
+	ProtectedGeneration int64 `json:"protectedGeneration,omitempty"`
+
+	// ProtectedRevision is the OCI artifact revision for which Protected and PrintProtected were last computed.
+	// +kubebuilder:validation:Optional
+	ProtectedRevision string `json:"protectedRevision,omitempty"`
 
 	// HelmReleaseStates describe the observed state of child HelmReleases by name
 	// +kubebuilder:validation:Optional

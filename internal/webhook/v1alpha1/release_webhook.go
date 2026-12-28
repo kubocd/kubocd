@@ -63,7 +63,8 @@ func (v *ReleaseCustomValidator) ValidateUpdate(ctx context.Context, oldObj, rel
 // ValidateDelete refuses the deletion of a protected Release: by
 // spec.protected when set, or by the protection computed in its status for the
 // current generation otherwise. When spec.protected is unset, deletion is only
-// allowed once the controller has observed the current generation and recorded
+// allowed once the controller has computed protection for the current generation
+// (status.protectedGeneration == metadata.generation) and recorded
 // status.printProtected as "-".
 func (v *ReleaseCustomValidator) ValidateDelete(ctx context.Context, release *kubocdv1alpha1.Release) (admission.Warnings, error) {
 	v.logger.Info("Validation for Release upon deletion", "name", release.GetName())
@@ -77,6 +78,11 @@ func (v *ReleaseCustomValidator) ValidateDelete(ctx context.Context, release *ku
 	if release.Status.PrintProtected == "" {
 		return nil, fmt.Errorf("release %s may be protected by its package, and the controller has not computed its "+
 			"protection yet: set spec.protected to false to delete it anyway", release.GetName())
+	}
+	if release.Status.ProtectedGeneration != release.Generation {
+		return nil, fmt.Errorf("release %s may be protected by its package, and the controller has not computed its "+
+			"protection yet for generation %d (protectedGeneration %d): set spec.protected to false to delete it anyway",
+			release.GetName(), release.Generation, release.Status.ProtectedGeneration)
 	}
 	if release.Status.ObservedGeneration != release.Generation {
 		return nil, fmt.Errorf("release %s may be protected by its package, and the controller has not computed its "+

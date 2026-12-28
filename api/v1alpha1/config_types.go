@@ -117,7 +117,7 @@ type ConfigSpec struct {
 	// +kubebuilder:validation:MaxItems=256
 	// +kubebuilder:validation:items:MinLength=1
 	// +kubebuilder:validation:items:MaxLength=512
-	// +kubebuilder:validation:XValidation:rule="self.all(s, !s.contains('://') && !s.contains('..') && !s.contains('//') && s.matches('^[]!\"$-.0->A-[^-~]+(/[]!\"$-9;->A-[^-~]*)?$'))",message="allowedPackageSources entries must be ASCII host[:port][/path] repository paths without scheme, whitespace, '@', '\\', '?', '#', '//', '..', or ':' in the path"
+	// +kubebuilder:validation:XValidation:rule="self.all(s, !s.contains('://') && !s.contains('..') && !s.contains('//') && !s.contains('/./') && !s.endsWith('/.') && s.matches('^[]!\"$-.0->A-[^-~]+(/[]!\"$-9;->A-[^-~]*)?$'))",message="allowedPackageSources entries must be ASCII host[:port][/path] repository paths without scheme, whitespace, '@', '\\', '?', '#', '//', '..', '/./', trailing '/.', or ':' in the path"
 	AllowedPackageSources []string `json:"allowedPackageSources,omitempty"`
 
 	// Define context which will be added to all release, except the one with 'skipDefaultContext' flag

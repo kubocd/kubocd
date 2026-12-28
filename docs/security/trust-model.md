@@ -207,28 +207,35 @@ KuboCD supports two explicit operating modes controlled by `--executionIdentity`
     to `spec.suspend: true` (including upon redirect revocation) before failing closed. Same-namespace
     `serviceAccountName` (`imagePullSecrets`), `*SecretRef`, and `HelmRelease.spec.valuesFrom` remain pass-throughs
     within the tenant namespace confidentiality boundary (Section 3.3).
-  - **Early live-migration guard**: On every reconciliation (including deletion) with `--executionIdentity` active,
-    KuboCD inspects controlled `HelmRelease`s in the `Release` namespace before advancing `OCIRepository` or
-    `HelmRepository` or deleting children. If a pre-existing controlled `HelmRelease` carries `spec.kubeConfig != nil`,
-    `spec.chartRef != nil`, or a cross-namespace `spec.chart.spec.sourceRef`, KuboCD patches it to
-    `spec.suspend: true` in place (stopping Flux reconciliation without redirecting remote workloads onto the local
-    cluster or silently skipping `helm uninstall` on a suspended `HelmRelease`), continues re-pinning any sibling
-    compliant local-cluster `HelmRelease`s, and fails closed (including holding `Release` deletion) until an
-    administrator inspects, uninstalls its target Helm release manually if needed (as Flux skips `helm uninstall` on
-    suspended `HelmRelease`s), and deletes the offending `HelmRelease` (`kubectl -n <ns> delete helmrelease <name>`). For
+  - **Early live-migration guard**: On every reconciliation (including deletion), KuboCD inspects controlled
+    `HelmRelease`s in the `Release` namespace before advancing `OCIRepository` or `HelmRepository` or deleting
+    children. If a pre-existing controlled `HelmRelease` carries `spec.chartRef != nil`, a non-companion
+    `spec.chart.spec.sourceRef` (not targeting the `Release`'s own same-namespace `HelmRepository` `kcd-<release>`), or
+    (with `--executionIdentity` active) `spec.kubeConfig != nil`, KuboCD patches it to `spec.suspend: true` in place
+    (stopping Flux reconciliation without redirecting remote workloads onto the local cluster or silently skipping
+    `helm uninstall` on a suspended `HelmRelease`), continues re-pinning any sibling compliant local-cluster
+    `HelmRelease`s, and fails closed (including holding `Release` deletion) until an administrator inspects, uninstalls
+    its target Helm release manually if needed (as Flux skips `helm uninstall` on suspended `HelmRelease`s), and deletes
+    the offending `HelmRelease` (`kubectl -n <ns> delete helmrelease <name>`). With `--executionIdentity` active, for
     every other pre-existing controlled `HelmRelease` with a missing or divergent `spec.serviceAccountName` or
     cross-namespace `spec.dependsOn` entries, KuboCD patches `spec.serviceAccountName` to `<deployer-sa>` and strips
-    cross-namespace `dependsOn` entries immediately, even when `Release.spec.suspended` is `true` or package template
-    rendering fails.
+    cross-namespace `dependsOn` entries immediately (and re-verifies live `APIReader` state with `UID` and
+    `ResourceVersion` preconditions before every orphan or child `Delete`), even when `Release.spec.suspended` is `true`
+    or package template rendering fails.
   - **Clean pass-through for workload placement and Helm lifecycle fields**: Placement and workload options
     (`targetNamespace`, `releaseName`, `storageNamespace`, `install.createNamespace`, `install.crds`, `upgrade.crds`,
     and `postRenderers`) remain clean pass-throughs enforced natively by Kubernetes RBAC on `<namespace>/<deployer-sa>`
-    (and Argo CD `AppProject` policies), while `valuesFrom` and `*SecretRef` remain bounded to the `Release` namespace
-    by their local reference schema (Section 3.3).
+    (and Argo CD `AppProject` policies). Note that Flux `helm-controller` resolves `HelmRelease.spec.valuesFrom` using
+    its own `ServiceAccount` (scoped strictly to the `Release`'s own namespace by Flux's local reference schema), so a
+    `Release` author or package `specPatch` can read `Secret`s and `ConfigMap`s within the `Release`'s own namespace
+    regardless of `<deployer-sa>`'s `Secret` permissions (Section 3.3).
 - `kubocd-wh` remains a stateless `DELETE`-only validating webhook (protecting `Release` and `Context` deletion without
-  blocking `CREATE`/`UPDATE` operations or finalizer cleanup). If a tenant sets `spec.protected: true` (or points a
-  `Release` at an unloadable package before initial protection calculation), an administrator decommissioning the
-  namespace can patch `spec.protected: false` on the blocking resource before deleting it.
+  blocking `CREATE`/`UPDATE` operations or finalizer cleanup). For `Release` resources with `spec.protected` unset,
+  `ValidateDelete` requires `status.observedGeneration == metadata.generation`,
+  `status.protectedGeneration == metadata.generation`, and `status.printProtected == "-"`. If a tenant sets
+  `spec.protected: true` (or points a `Release` at an unloadable package before protection calculation completes), an
+  administrator decommissioning the namespace can patch `spec.protected: false` on the blocking resource before
+  deleting it.
 
 ### 2.8 Verified Chart Publishing, Bounded Rendering, and Diagnostic Hygiene
 
@@ -327,10 +334,10 @@ KuboCD supports two explicit operating modes controlled by `--executionIdentity`
   `proxySecretRef` are rejected so tenants cannot route an allowlisted OCI hostname through a tenant-controlled TLS CA
   or MITM proxy. Any custom TLS CA or proxy required for a restricted source must be configured by platform
   administrators on a matching `Config.spec.packageRedirects` entry. Because Flux resolves `OCIRepository`
-  `certSecretRef`, `proxySecretRef`, and `verify.secretRef` as `LocalObjectReference`s inside the `Release` namespace,
-  clusters where tenants have `Secret` write permissions in their namespace must either protect those named
-  platform-provisioned Secrets from tenant modification or use keyless Cosign `verify.matchOIDCIdentity` without
-  tenant-namespace transport Secrets.
+  `certSecretRef`, `proxySecretRef`, `verify.secretRef`, and `verify.trustedRootSecretRef` as `LocalObjectReference`s
+  inside the `Release` namespace, clusters where tenants have `Secret` write permissions in their namespace must either
+  protect those named platform-provisioned Secrets from tenant modification or use keyless Cosign
+  `verify.matchOIDCIdentity` without tenant-namespace transport Secrets.
 - A package carries the Helm charts that `kubocd-ctrl` publishes and Flux `helm-controller` installs. Restricting
   package sources therefore keeps oversized or hostile packages and charts from unapproved registries away from both
   controllers.
@@ -367,14 +374,14 @@ Provision the `kubocd-deployer` `ServiceAccount` according to namespace role:
   `install.crds` attempt by a tenant is denied natively by Kubernetes RBAC.
 
 Before enabling `--executionIdentity` on an existing Open-Mode cluster, run this pre-flight check to locate any
-pre-existing `HelmRelease` carrying `spec.kubeConfig`, `spec.chartRef`, or a cross-namespace
+pre-existing `HelmRelease` carrying `spec.kubeConfig`, `spec.chartRef`, or a non-companion
 `spec.chart.spec.sourceRef` (all three of which KuboCD suspends in place and fails closed on both normal and deleting
 reconciliations until a platform administrator deletes the offending `HelmRelease`), or a non-empty
 `spec.serviceAccountName` other than `kubocd-deployer` (which KuboCD re-pins automatically on controlled local-cluster
 `HelmRelease`s once `<namespace>/kubocd-deployer` RBAC is in place):
 
 ```bash
-kubectl get helmreleases.helm.toolkit.fluxcd.io -A -o json | jq -r '.items[] | select(.spec.kubeConfig != null or .spec.chartRef != null or ((.spec.chart.spec.sourceRef.namespace // "") != "" and .spec.chart.spec.sourceRef.namespace != .metadata.namespace) or ((.spec.serviceAccountName // "") != "" and .spec.serviceAccountName != "kubocd-deployer")) | "\(.metadata.namespace)/\(.metadata.name)"'
+kubectl get helmreleases.helm.toolkit.fluxcd.io -A -o json | jq -r '.items[] | ([.metadata.ownerReferences[]? | select(.controller == true and .kind == "Release" and (.apiVersion | startswith("kubocd.kubotal.io/")))] | first) as $owner | select($owner != null) | select(.spec.kubeConfig != null or .spec.chartRef != null or (.spec.chart.spec.sourceRef.kind // "") != "HelmRepository" or ((.spec.chart.spec.sourceRef.apiVersion // "") != "" and .spec.chart.spec.sourceRef.apiVersion != "source.toolkit.fluxcd.io/v1") or ((.spec.chart.spec.sourceRef.namespace // "") != "" and .spec.chart.spec.sourceRef.namespace != .metadata.namespace) or (.spec.chart.spec.sourceRef.name // "") != ("kcd-" + $owner.name) or ((.spec.serviceAccountName // "") != "" and .spec.serviceAccountName != "kubocd-deployer")) | "\(.metadata.namespace)/\(.metadata.name)"'
 ```
 
 ### 3.2 Flux Multi-Tenancy Flags as Defense-in-Depth
@@ -421,8 +428,9 @@ alternate `HelmRelease.spec.serviceAccountName` values, and restricts unredirect
 empty or `generic`.
 
 Within a tenant's own namespace, however, same-namespace `Secret`s and `ConfigMap`s remain readable to that tenant via
-pass-through `HelmRelease.spec.valuesFrom` references and `OCIRepository` pull credentials (`secretRef`,
-`certSecretRef`, `proxySecretRef`, `verify.secretRef`, and same-namespace `serviceAccountName` `imagePullSecrets`).
+pass-through `HelmRelease.spec.valuesFrom` references (resolved by Flux `helm-controller`'s own `ServiceAccount` within
+the `Release` namespace) and `OCIRepository` pull credentials (`secretRef`, `certSecretRef`, `proxySecretRef`,
+`verify.secretRef`, `verify.trustedRootSecretRef`, and same-namespace `serviceAccountName` `imagePullSecrets`).
 Platform-confidential `Secret`s, privileged `imagePullSecrets`, or sensitive `ConfigMap`s must therefore never be placed
 inside tenant namespaces. (In Open Mode without `--executionIdentity`, `serviceAccountName` and `kubeConfig` also pass
 through, so any cluster-privileged `ServiceAccount` or remote-cluster kubeconfig `Secret` or workload-identity

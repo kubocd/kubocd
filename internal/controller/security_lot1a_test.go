@@ -695,6 +695,7 @@ func TestCrossNamespaceConnectionAntiOracleAndLiveClusterContractFreshness(t *te
 					Phase:              kv1alpha1.ConnectionPhaseReady,
 					ObservedGeneration: 2,
 					ContractKind:       kv1alpha1.KindClusterContract,
+					ContractGeneration: 1,
 				},
 			}
 		}
@@ -733,6 +734,13 @@ func TestCrossNamespaceConnectionAntiOracleAndLiveClusterContractFreshness(t *te
 				c := validConn()
 				c.Spec.AllowedNamespaces = kv1alpha1.AllowedNamespaces{"tenant-a", "*"}
 				return []client.Object{c, clusterContract(hostSchema)}
+			}(),
+			"recreated ClusterContract at generation 1 with different UID": func() []client.Object {
+				c := validConn()
+				c.Status.ContractUID = "old-contract-uid"
+				cc := clusterContract(hostSchema)
+				cc.UID = "new-contract-uid"
+				return []client.Object{c, cc}
 			}(),
 		}
 
@@ -2684,4 +2692,286 @@ func TestSyncOwnedOciRepositoryPolicyEnforcedBeforeEarlyReturns(t *testing.T) {
 			t.Fatalf("expected redirect-mismatched OCIRepository to be suspended and stripped on early return, got %+v", afterOCI.Spec)
 		}
 	})
+}
+
+func TestOrphanAndChildHelmReleaseDeletionRepinsFromAPIReaderAndEnforcesResourceVersion(t *testing.T) {
+	const execID = "kubocd-deployer"
+	ctrlTrue := true
+	demoOwner := metav1.OwnerReference{
+		APIVersion: kv1alpha1.GroupVersion.String(),
+		Kind:       "Release",
+		Name:       "demo",
+		UID:        "demo",
+		Controller: &ctrlTrue,
+	}
+
+	t.Run("orphan absent from informer cache is re-pinned from APIReader and deleted with UID+ResourceVersion", func(t *testing.T) {
+		scheme := newKubeConfigGuardTestScheme(t)
+		rel := &kv1alpha1.Release{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "demo", UID: "demo"},
+			Status:     kv1alpha1.ReleaseStatus{Phase: kv1alpha1.ReleasePhaseWaitHelmReleases},
+		}
+		orphan := &fluxv2.HelmRelease{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: "apps", Name: "demo-orphan", UID: "orphan-uid", ResourceVersion: "10",
+				OwnerReferences: []metav1.OwnerReference{demoOwner},
+			},
+			Spec: fluxv2.HelmReleaseSpec{
+				ServiceAccountName: "legacy-priv-sa",
+				DependsOn: []fluxv2.DependencyReference{
+					{Name: "cross-ns", Namespace: "kube-system"},
+				},
+			},
+		}
+
+		// Live API store has the orphan, while the informer cache client does NOT return it on List.
+		liveStore := fake.NewClientBuilder().WithScheme(scheme).WithObjects(rel, orphan).Build()
+		var patchedBeforeDelete bool
+		var deleteRV string
+		var deleteUID types.UID
+		staleCacheClient := interceptor.NewClient(liveStore, interceptor.Funcs{
+			List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+				if _, ok := list.(*fluxv2.HelmReleaseList); ok {
+					return nil // Simulate stale informer cache missing demo-orphan.
+				}
+				return c.List(ctx, list, opts...)
+			},
+			Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+				if hr, ok := obj.(*fluxv2.HelmRelease); ok && hr.Name == "demo-orphan" {
+					if err := c.Patch(ctx, obj, patch, opts...); err != nil {
+						return err
+					}
+					if hr.Spec.ServiceAccountName == execID && len(hr.Spec.DependsOn) == 0 {
+						patchedBeforeDelete = true
+					}
+					return nil
+				}
+				return c.Patch(ctx, obj, patch, opts...)
+			},
+			Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+				if hr, ok := obj.(*fluxv2.HelmRelease); ok && hr.Name == "demo-orphan" {
+					if !patchedBeforeDelete {
+						t.Error("orphan HelmRelease was deleted BEFORE executionIdentity re-pinning")
+					}
+					do := &client.DeleteOptions{}
+					do.ApplyOptions(opts)
+					if do.Preconditions != nil && do.Preconditions.UID != nil {
+						deleteUID = *do.Preconditions.UID
+					}
+					if do.Preconditions != nil && do.Preconditions.ResourceVersion != nil {
+						deleteRV = *do.Preconditions.ResourceVersion
+					}
+				}
+				return c.Delete(ctx, obj, opts...)
+			},
+		})
+
+		r := &ReleaseReconciler{
+			Client:               staleCacheClient,
+			APIReader:            liveStore,
+			Logger:               logr.Discard(),
+			OCIRepositoryOptions: OCIRepositoryOptions{ExecutionIdentity: execID},
+		}
+		op := &releaseOperation{ctx: context.Background(), logger: logr.Discard(), release: rel, helmRepositoryName: "kcd-demo"}
+		_, rerr := r.deleteOrphanHelmReleases(op, map[string]struct{}{})
+		if rerr != nil {
+			t.Fatalf("deleteOrphanHelmReleases failed: %v", rerr)
+		}
+		if !patchedBeforeDelete {
+			t.Fatal("expected orphan absent from cache to be re-pinned via live APIReader before Delete")
+		}
+		if deleteUID != "orphan-uid" || deleteRV == "" || deleteRV == "10" {
+			t.Fatalf("expected Delete preconditions with UID='orphan-uid' and post-patch RV (>10), got UID=%q RV=%q", deleteUID, deleteRV)
+		}
+	})
+
+	t.Run("orphan mutated right before Delete fails on ResourceVersion Conflict and re-pins on retry", func(t *testing.T) {
+		scheme := newKubeConfigGuardTestScheme(t)
+		rel := &kv1alpha1.Release{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "demo", UID: "demo"},
+			Status:     kv1alpha1.ReleaseStatus{Phase: kv1alpha1.ReleasePhaseWaitHelmReleases},
+		}
+		orphan := &fluxv2.HelmRelease{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: "apps", Name: "demo-orphan", UID: "orphan-uid",
+				OwnerReferences: []metav1.OwnerReference{demoOwner},
+			},
+			Spec: fluxv2.HelmReleaseSpec{ServiceAccountName: execID},
+		}
+		liveStore := fake.NewClientBuilder().WithScheme(scheme).WithObjects(rel, orphan).Build()
+		tamperedOnce := false
+		racyClient := interceptor.NewClient(liveStore, interceptor.Funcs{
+			Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+				if hr, ok := obj.(*fluxv2.HelmRelease); ok && hr.Name == "demo-orphan" && !tamperedOnce {
+					tamperedOnce = true
+					live := &fluxv2.HelmRelease{}
+					if err := c.Get(ctx, client.ObjectKeyFromObject(hr), live); err != nil {
+						return err
+					}
+					live.Spec.ServiceAccountName = "tampered-priv-sa"
+					if err := c.Update(ctx, live); err != nil {
+						return err
+					}
+				}
+				return c.Delete(ctx, obj, opts...)
+			},
+		})
+		r := &ReleaseReconciler{
+			Client:               racyClient,
+			APIReader:            liveStore,
+			Logger:               logr.Discard(),
+			OCIRepositoryOptions: OCIRepositoryOptions{ExecutionIdentity: execID},
+		}
+		op := &releaseOperation{ctx: context.Background(), logger: logr.Discard(), release: rel, helmRepositoryName: "kcd-demo"}
+		_, rerr := r.deleteOrphanHelmReleases(op, map[string]struct{}{})
+		if rerr == nil || !strings.Contains(rerr.Error(), "Conflict") {
+			t.Fatalf("expected Conflict error when orphan mutated before Delete, got %v", rerr)
+		}
+		// Still present (NOT deleted under tampered-priv-sa).
+		stillThere := &fluxv2.HelmRelease{}
+		if err := liveStore.Get(context.Background(), types.NamespacedName{Namespace: "apps", Name: "demo-orphan"}, stillThere); err != nil {
+			t.Fatalf("tampered orphan was wrongly deleted: %v", err)
+		}
+		// Retry pass re-pins tampered-priv-sa -> execID and deletes cleanly.
+		if _, rerr2 := r.deleteOrphanHelmReleases(op, map[string]struct{}{}); rerr2 != nil {
+			t.Fatalf("retry deleteOrphanHelmReleases failed: %v", rerr2)
+		}
+		if err := liveStore.Get(context.Background(), types.NamespacedName{Namespace: "apps", Name: "demo-orphan"}, stillThere); !apierrors.IsNotFound(err) {
+			t.Fatalf("expected orphan deleted after retry re-pin, got err=%v", err)
+		}
+	})
+}
+
+func TestBlockedOrphanRepinnedAndBoundaryErrorHaltsSiblingDeletes(t *testing.T) {
+	const execID = "kubocd-deployer"
+	ctrlTrue := true
+	demoOwner := metav1.OwnerReference{
+		APIVersion: kv1alpha1.GroupVersion.String(),
+		Kind:       "Release",
+		Name:       "demo",
+		UID:        "demo",
+		Controller: &ctrlTrue,
+	}
+	scheme := newKubeConfigGuardTestScheme(t)
+	rel := &kv1alpha1.Release{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "demo", UID: "demo"},
+		Status:     kv1alpha1.ReleaseStatus{Phase: kv1alpha1.ReleasePhaseWaitHelmReleases},
+	}
+	// demo-app depends on demo-db (so demo-db is blocked), while demo-bad has kubeConfig.
+	orphanApp := &fluxv2.HelmRelease{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: "apps", Name: "demo-app", UID: "app-uid",
+			OwnerReferences: []metav1.OwnerReference{demoOwner},
+		},
+		Spec: fluxv2.HelmReleaseSpec{
+			ServiceAccountName: "legacy-app-sa",
+			DependsOn:          []fluxv2.DependencyReference{{Name: "demo-db"}},
+		},
+	}
+	orphanDB := &fluxv2.HelmRelease{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: "apps", Name: "demo-db", UID: "db-uid",
+			OwnerReferences: []metav1.OwnerReference{demoOwner},
+		},
+		Spec: fluxv2.HelmReleaseSpec{ServiceAccountName: "legacy-db-sa"},
+	}
+	orphanBad := &fluxv2.HelmRelease{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: "apps", Name: "demo-bad", UID: "bad-uid",
+			OwnerReferences: []metav1.OwnerReference{demoOwner},
+		},
+		Spec: fluxv2.HelmReleaseSpec{
+			KubeConfig: &fluxmeta.KubeConfigReference{SecretRef: &fluxmeta.SecretKeyReference{Name: "remote"}},
+		},
+	}
+	liveStore := fake.NewClientBuilder().WithScheme(scheme).WithObjects(rel, orphanApp, orphanDB, orphanBad).Build()
+	r := &ReleaseReconciler{
+		Client:               liveStore,
+		APIReader:            liveStore,
+		Logger:               logr.Discard(),
+		OCIRepositoryOptions: OCIRepositoryOptions{ExecutionIdentity: execID},
+	}
+	op := &releaseOperation{ctx: context.Background(), logger: logr.Discard(), release: rel, helmRepositoryName: "kcd-demo"}
+	_, rerr := r.deleteOrphanHelmReleases(op, map[string]struct{}{})
+	if rerr == nil || !errors.Is(rerr, kubopackage.ErrNamespaceBoundary) {
+		t.Fatalf("expected ErrNamespaceBoundary, got %v", rerr)
+	}
+	// demo-bad must be suspended, demo-app AND blocked demo-db must both be re-pinned, and NONE deleted.
+	for _, check := range []struct {
+		name    string
+		wantSA  string
+		wantSus bool
+	}{
+		{"demo-bad", "", true},
+		{"demo-app", execID, false},
+		{"demo-db", execID, false},
+	} {
+		got := &fluxv2.HelmRelease{}
+		if err := liveStore.Get(context.Background(), types.NamespacedName{Namespace: "apps", Name: check.name}, got); err != nil {
+			t.Fatalf("expected %s still present after boundary error, got %v", check.name, err)
+		}
+		if got.Spec.Suspend != check.wantSus || (check.wantSA != "" && got.Spec.ServiceAccountName != check.wantSA) {
+			t.Fatalf("%s: got suspend=%v sa=%q, want suspend=%v sa=%q",
+				check.name, got.Spec.Suspend, got.Spec.ServiceAccountName, check.wantSus, check.wantSA)
+		}
+	}
+}
+
+func TestSeedRoleStoreOnceLoadsLiveReadyReleasesOnly(t *testing.T) {
+	scheme := newKubeConfigGuardTestScheme(t)
+	now := metav1.Now()
+	readyRel := &kv1alpha1.Release{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "db", Generation: 2},
+		Status:     kv1alpha1.ReleaseStatus{Phase: kv1alpha1.ReleasePhaseReady, ObservedGeneration: 2, Roles: []string{"postgres"}},
+	}
+	notReadyRel := &kv1alpha1.Release{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "pending", Generation: 1},
+		Status:     kv1alpha1.ReleaseStatus{Phase: kv1alpha1.ReleasePhaseWaitHelmReleases, ObservedGeneration: 1, Roles: []string{"cache"}},
+	}
+	deletingRel := &kv1alpha1.Release{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "gone", Generation: 1, DeletionTimestamp: &now, Finalizers: []string{global.FinalizerName}},
+		Status:     kv1alpha1.ReleaseStatus{Phase: kv1alpha1.ReleasePhaseReady, ObservedGeneration: 1, Roles: []string{"ghost"}},
+	}
+	suspendedRel := &kv1alpha1.Release{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "paused", Generation: 1},
+		Spec:       kv1alpha1.ReleaseSpec{Suspended: true},
+		Status:     kv1alpha1.ReleaseStatus{Phase: kv1alpha1.ReleasePhaseReady, ObservedGeneration: 1, Roles: []string{"paused-role"}},
+	}
+	var listCalls int
+	base := fake.NewClientBuilder().WithScheme(scheme).WithObjects(readyRel, notReadyRel, deletingRel, suspendedRel).Build()
+	cl := interceptor.NewClient(base, interceptor.Funcs{
+		List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+			if _, ok := list.(*kv1alpha1.ReleaseList); ok {
+				listCalls++
+			}
+			return c.List(ctx, list, opts...)
+		},
+	})
+	store := configstore.New()
+	rs := rolestore.New(store, logr.Discard())
+	rec := &ReleaseReconciler{
+		Client:        cl,
+		Logger:        logr.Discard(),
+		ConfigStore:   store,
+		RoleStore:     rs,
+		SeedRoleStore: true,
+	}
+	if err := rec.seedRoleStoreOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if err := rec.seedRoleStoreOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if listCalls != 1 {
+		t.Fatalf("seedRoleStoreOnce listed Releases %d times, want 1", listCalls)
+	}
+	consumer := types.NamespacedName{Namespace: "apps", Name: "consumer"}
+	if got := rs.MissingDependency(consumer, []string{"postgres"}); got != "" {
+		t.Fatalf("expected live READY Release role 'postgres' to be registered, missing=%q", got)
+	}
+	for _, excluded := range []string{"cache", "ghost", "paused-role"} {
+		if got := rs.MissingDependency(consumer, []string{excluded}); got != excluded {
+			t.Errorf("non-ready/deleting/suspended role %q must not be registered on seed (missing=%q)", excluded, got)
+		}
+	}
 }

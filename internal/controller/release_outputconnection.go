@@ -74,7 +74,7 @@ func (r *ReleaseReconciler) syncOwnedOutputConnectionGrants(op *releaseOperation
 		if slices.Equal(connection.Spec.AllowedNamespaces, desired) {
 			continue
 		}
-		patch := mergeFromWithUID(connection)
+		patch := mergeFromWithUIDAndResourceVersion(connection)
 		connection.Spec.AllowedNamespaces = desired
 		if err := r.Patch(op.ctx, connection, patch); err != nil {
 			if apierrors.IsNotFound(err) {

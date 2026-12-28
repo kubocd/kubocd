@@ -247,3 +247,59 @@ func TestOpenAPIClaimParityAndInvalidSegments(t *testing.T) {
 		})
 	}
 }
+
+func TestClaimRequirementsPlainIDAllowedWhileURIAndRootClaimRejected(t *testing.T) {
+	t.Run("plain id in claim requirements compiles and validates", func(t *testing.T) {
+		openAPI, err := Kubo2openAPI(claimSchema(map[string]interface{}{
+			"type":     TypeClaim,
+			"contract": "database-v1",
+			"requirements": map[string]interface{}{
+				"id":   "primary",
+				"tier": "gold",
+			},
+		}), false)
+		if err != nil {
+			t.Fatalf("Kubo2openAPI rejected plain id in claim requirements: %v", err)
+		}
+		compiled, err := CompileSchema(openAPI)
+		if err != nil {
+			t.Fatalf("CompileSchema rejected plain id in claim requirements: %v", err)
+		}
+		res, err := compiled.Validate(map[string]interface{}{"db": map[string]interface{}{"connection": "pg-1"}})
+		if err != nil || !res.Valid() {
+			t.Fatalf("compiled claim schema rejected valid doc: valid=%v err=%v", res.Valid(), err)
+		}
+	})
+
+	for _, badID := range []string{"#x", "//#/definitions/x", "https://evil.invalid/s", ""} {
+		t.Run("dangerous_id_rejected/"+badID, func(t *testing.T) {
+			openAPI := KuboSchema{
+				"$schema": "http://json-schema.org/draft-07/schema#",
+				"type":    "object",
+				"properties": map[string]interface{}{
+					"db": map[string]interface{}{
+						"type": "object",
+						MarkerClaim: map[string]interface{}{
+							"contract":     "database-v1",
+							"requirements": map[string]interface{}{"id": badID},
+						},
+					},
+				},
+			}
+			if _, err := CompileSchema(openAPI); err == nil {
+				t.Fatalf("expected CompileSchema to reject dangerous id %q inside claim requirements", badID)
+			}
+		})
+	}
+
+	t.Run("root-level claim marker is rejected", func(t *testing.T) {
+		rootClaim := KuboSchema{
+			"$schema":   "http://json-schema.org/draft-07/schema#",
+			"type":      "object",
+			MarkerClaim: map[string]interface{}{"contract": "database-v1"},
+		}
+		if _, err := CollectClaimDecls(rootClaim, false); err == nil {
+			t.Fatal("expected CollectClaimDecls to reject root-level claim")
+		}
+	})
+}

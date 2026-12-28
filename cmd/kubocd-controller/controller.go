@@ -107,6 +107,7 @@ func newReleaseReconciler(mgr ctrl.Manager, packageFetcher *controller.PackageFe
 			controllerParams.maxCachedPackagesSize, controllerRootLog.WithName("PackageCache")),
 		ConfigStore:             theConfigStore,
 		RoleStore:               roleStore,
+		SeedRoleStore:           true,
 		AllowDNSLookups:         controllerParams.allowDNSLookups,
 		AllowDebugDumps:         controllerParams.allowDebugDumps,
 		ConnectionsGate:         controllerParams.gates[featureGateConnections],
@@ -419,19 +420,6 @@ var controllerCmd = &cobra.Command{
 			os.Exit(1)
 		}
 		roleStore := rolestore.New(theConfigStore, controllerRootLog.WithName("roleStore"))
-		seedReleases := &kubocdv1alpha1.ReleaseList{}
-		if err := kubeClient.List(context.Background(), seedReleases); err != nil {
-			setupLog.Error(err, "error while seeding roleStore from existing Releases")
-			os.Exit(1)
-		}
-		for i := range seedReleases.Items {
-			rel := &seedReleases.Items[i]
-			if rel.DeletionTimestamp.IsZero() && !rel.Spec.Suspended &&
-				rel.Status.Phase == kubocdv1alpha1.ReleasePhaseReady &&
-				rel.Status.ObservedGeneration == rel.Generation && len(rel.Status.Roles) > 0 {
-				roleStore.RegisterRelease(client.ObjectKeyFromObject(rel), rel.Status.Roles)
-			}
-		}
 
 		// ---------------------------------------------------------------- EXPERIMENTAL 'connections' feature gate
 		// All Connection/Claim/ClusterContract indexes, informers, watches, and reconcilers are
@@ -572,6 +560,9 @@ var controllerCmd = &cobra.Command{
 		err = mgr.GetFieldIndexer().IndexField(
 			context.Background(), &kubocdv1alpha1.Context{}, parentIndexOnChild, func(rawObj client.Object) []string {
 				child := rawObj.(*kubocdv1alpha1.Context)
+				if len(child.Spec.Parents) > controller.MaxContextParents {
+					return nil
+				}
 				parents := make([]string, len(child.Spec.Parents))
 				for i, parent := range child.Spec.Parents {
 					ns := parent.Namespace

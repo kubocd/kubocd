@@ -69,7 +69,7 @@ func plainSizeWalk(value reflect.Value, d formatDirective, depth int, state *siz
 		return valueSize{size: saturatedBound, leaves: 1}
 	}
 	state.nodes++
-	if state.nodes > maxPlainCopyNodes {
+	if state.nodes > maxTemplateNodes {
 		return valueSize{size: saturatedBound, leaves: 1}
 	}
 	for value.IsValid() && value.Kind() == reflect.Interface {

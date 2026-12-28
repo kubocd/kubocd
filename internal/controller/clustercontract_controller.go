@@ -107,7 +107,7 @@ func compileContract(contract *kv1alpha1.ClusterContract) (defaultValues map[str
 		}
 	}
 	if len(sch) == 0 {
-		sch["properties"] = map[string]interface{}{}
+		sch = kuboschema.KuboSchema{"properties": map[string]interface{}{}}
 	}
 	goSchema, err = kuboschema.Kubo2openAPISchema(sch, false)
 	if err != nil {

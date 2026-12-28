@@ -75,12 +75,31 @@ jobs:
           ref: ${{ github.event.workflow_run.head_sha || github.sha }}
           fetch-depth: 0          # goreleaser needs tags + full history
 
+      # Under workflow_run on a public repository, GitHub's OIDC token binds
+      # GITHUB_SHA (current main HEAD) rather than workflow_run.head_sha. Stop
+      # stale public snapshots BEFORE moving git tags, pushing unsigned OCI
+      # artifacts, or deleting a newer signed snapshot release.
+      - name: Skip stale public snapshot before mutation
+        id: head_guard
+        if: github.event.repository.visibility == 'public'
+        run: |
+          set -euo pipefail
+          APP_VERSION=$(grep -m1 '^APP_VERSION' Makefile | awk '{print $3}')
+          CHECKED_OUT_SHA="$(git rev-parse HEAD)"
+          if [[ "$APP_VERSION" == *-* ]] && [ "$CHECKED_OUT_SHA" != "$GITHUB_SHA" ]; then
+            echo "::warning::Skipping stale public snapshot $APP_VERSION for $CHECKED_OUT_SHA because main already advanced to $GITHUB_SHA (cannot sign/attest with OIDC)."
+            echo "stale_public_snapshot=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "stale_public_snapshot=false" >> "$GITHUB_OUTPUT"
+
       # The tag is derived from APP_VERSION in the Makefile. A snapshot version
       # moves its tag to this commit, so that goreleaser releases it (it
       # releases the tagged commit). A final version never moves its tag: the
       # job stops here when the tag is on another commit.
       - name: Tag the commit
         id: tag
+        if: steps.head_guard.outputs.stale_public_snapshot != 'true'
         run: |
           APP_VERSION=$(grep -m1 '^APP_VERSION' Makefile | awk '{print $3}')
           bash hack/release-tag.sh "$APP_VERSION" >> "$GITHUB_OUTPUT"
@@ -96,6 +115,7 @@ jobs:
       # rebuilds, signs, and attests all artifacts cleanly from source.
       - name: Check published release state
         id: release_state
+        if: steps.head_guard.outputs.stale_public_snapshot != 'true'
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           SNAPSHOT: ${{ steps.tag.outputs.snapshot }}
@@ -111,56 +131,50 @@ jobs:
         id: slsa_guard
         if: >-
           github.event.repository.visibility == 'public' &&
+          steps.head_guard.outputs.stale_public_snapshot != 'true' &&
           steps.release_state.outputs.release_published != 'true'
-        env:
-          SNAPSHOT: ${{ steps.tag.outputs.snapshot }}
         run: |
           set -euo pipefail
           APP_VERSION=$(grep -m1 '^APP_VERSION' Makefile | awk '{print $3}')
           CHECKED_OUT_SHA="$(git rev-parse HEAD)"
           if [ "$CHECKED_OUT_SHA" != "$GITHUB_SHA" ]; then
-            if [ "$SNAPSHOT" = "true" ]; then
-              echo "::warning::Skipping public Cosign signing, SPDX attestation, checksum signing, and SLSA provenance on snapshot $APP_VERSION under $GITHUB_EVENT_NAME because the checked-out commit ($CHECKED_OUT_SHA) does not match GITHUB_SHA ($GITHUB_SHA)."
-              echo "attest_ok=false" >> "$GITHUB_OUTPUT"
-              exit 0
-            fi
             if [[ "$APP_VERSION" == v* ]]; then
-              echo "::error::Cannot sign/attest final release $APP_VERSION under $GITHUB_EVENT_NAME because the checked-out commit ($CHECKED_OUT_SHA) does not match GITHUB_SHA ($GITHUB_SHA). Re-run workflow_dispatch on tag $APP_VERSION so the OIDC sha claim matches the tagged commit." >&2
+              echo "::error::Cannot sign/attest release $APP_VERSION under $GITHUB_EVENT_NAME because the checked-out commit ($CHECKED_OUT_SHA) does not match GITHUB_SHA ($GITHUB_SHA). Re-run workflow_dispatch on tag $APP_VERSION so the OIDC sha claim matches the tagged commit." >&2
             else
-              echo "::error::Cannot sign/attest final release $APP_VERSION under $GITHUB_EVENT_NAME because the checked-out commit ($CHECKED_OUT_SHA) does not match GITHUB_SHA ($GITHUB_SHA), and $APP_VERSION does not match the v* tag pattern accepted by workflow_dispatch." >&2
+              echo "::error::Cannot sign/attest release $APP_VERSION under $GITHUB_EVENT_NAME because the checked-out commit ($CHECKED_OUT_SHA) does not match GITHUB_SHA ($GITHUB_SHA), and $APP_VERSION does not match the v* tag pattern accepted by workflow_dispatch." >&2
             fi
             exit 1
           fi
           echo "attest_ok=true" >> "$GITHUB_OUTPUT"
 
       - name: Set up Go
-        if: steps.release_state.outputs.release_published != 'true'
+        if: steps.head_guard.outputs.stale_public_snapshot != 'true' && steps.release_state.outputs.release_published != 'true'
         uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
           go-version-file: go.mod
 
       # Cross-platform emulation for the linux/arm64 + linux/amd64 build.
       - name: Set up QEMU
-        if: steps.release_state.outputs.release_published != 'true'
+        if: steps.head_guard.outputs.stale_public_snapshot != 'true' && steps.release_state.outputs.release_published != 'true'
         uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
         with:
           image: tonistiigi/binfmt:latest@sha256:400a4873b838d1b89194d982c45e5fb3cda4593fbfd7e08a02e76b03b21166f0
 
       - name: Install goreleaser
-        if: steps.release_state.outputs.release_published != 'true'
+        if: steps.head_guard.outputs.stale_public_snapshot != 'true' && steps.release_state.outputs.release_published != 'true'
         uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7.3.0
         with:
           version: v2.16.0
           install-only: true
 
       - name: Install cosign
-        if: steps.release_state.outputs.release_published != 'true'
+        if: steps.head_guard.outputs.stale_public_snapshot != 'true' && steps.release_state.outputs.release_published != 'true'
         uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
         with:
           cosign-release: v3.1.6
 
       - name: Log in to Docker Hub
-        if: steps.release_state.outputs.release_published != 'true' && vars.DOCKERHUB_USERNAME != ''
+        if: steps.head_guard.outputs.stale_public_snapshot != 'true' && steps.release_state.outputs.release_published != 'true' && vars.DOCKERHUB_USERNAME != ''
         uses: docker/login-action@81c6f93d4bc991e510b342a00b419b3bb4efc5c6 # v4.7.0
         with:
           username: ${{ vars.DOCKERHUB_USERNAME }}
@@ -168,7 +182,7 @@ jobs:
 
       - name: Resolve registry host
         id: reg
-        if: steps.release_state.outputs.release_published != 'true'
+        if: steps.head_guard.outputs.stale_public_snapshot != 'true' && steps.release_state.outputs.release_published != 'true'
         run: |
           set -euo pipefail
           if [ -z "${REGISTRY:-}" ]; then
@@ -183,7 +197,7 @@ jobs:
           echo "host=$HOST" >> "$GITHUB_OUTPUT"
 
       - name: Log in to the container registry
-        if: steps.release_state.outputs.release_published != 'true'
+        if: steps.head_guard.outputs.stale_public_snapshot != 'true' && steps.release_state.outputs.release_published != 'true'
         uses: docker/login-action@81c6f93d4bc991e510b342a00b419b3bb4efc5c6 # v4.7.0
         with:
           registry: ${{ steps.reg.outputs.host }}
@@ -195,7 +209,7 @@ jobs:
       # GitHub Release. While non-public, BuildKit provenance stays disabled so
       # private repository Git metadata is never embedded into pushed manifests.
       - name: make docker-buildx
-        if: steps.release_state.outputs.release_published != 'true'
+        if: steps.head_guard.outputs.stale_public_snapshot != 'true' && steps.release_state.outputs.release_published != 'true'
         env:
           VISIBILITY: ${{ github.event.repository.visibility }}
         run: |
@@ -207,7 +221,7 @@ jobs:
       # run Syft offline (--network=none, zero Docker credential mount) so each
       # SPDX SBOM measures the exact image digest that Cosign attests.
       - name: Generate per-arch SPDX SBOMs from published image digests
-        if: steps.release_state.outputs.release_published != 'true'
+        if: steps.head_guard.outputs.stale_public_snapshot != 'true' && steps.release_state.outputs.release_published != 'true'
         run: |
           set -euo pipefail
           mkdir -p tmp/sbom
@@ -233,14 +247,14 @@ jobs:
           done
 
       - name: make charts
-        if: steps.release_state.outputs.release_published != 'true'
+        if: steps.head_guard.outputs.stale_public_snapshot != 'true' && steps.release_state.outputs.release_published != 'true'
         run: |
-          make charts REGISTRY="${REGISTRY}"
+          make charts REGISTRY="${REGISTRY}" REQUIRE_IMAGE_DIGEST=true
 
       # A snapshot reuses its tag across runs, so delete any previous release
       # first. Final published releases are never deleted or overwritten (F19).
       - name: Delete previous release
-        if: steps.release_state.outputs.release_published != 'true' && steps.tag.outputs.snapshot == 'true'
+        if: steps.head_guard.outputs.stale_public_snapshot != 'true' && steps.release_state.outputs.release_published != 'true' && steps.tag.outputs.snapshot == 'true'
         run: |
           APP_VERSION=$(grep -m1 '^APP_VERSION' Makefile | awk '{print $3}')
           gh release delete "$APP_VERSION" --yes || true
@@ -249,7 +263,7 @@ jobs:
 
       - name: make cli-release
         id: cli_release
-        if: steps.release_state.outputs.release_published != 'true'
+        if: steps.head_guard.outputs.stale_public_snapshot != 'true' && steps.release_state.outputs.release_published != 'true'
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -260,6 +274,7 @@ jobs:
       - name: Sign, attest, and verify artifacts (private repository)
         if: >-
           github.event.repository.visibility != 'public' &&
+          steps.head_guard.outputs.stale_public_snapshot != 'true' &&
           steps.release_state.outputs.release_published != 'true'
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -287,6 +302,7 @@ jobs:
       - name: Sign, attest, and verify artifacts (public repository)
         if: >-
           github.event.repository.visibility == 'public' &&
+          steps.head_guard.outputs.stale_public_snapshot != 'true' &&
           steps.release_state.outputs.release_published != 'true' &&
           steps.slsa_guard.outputs.attest_ok == 'true'
         env:
@@ -310,6 +326,7 @@ jobs:
       - name: Attest CLI release build provenance (SLSA)
         if: >-
           github.event.repository.visibility == 'public' &&
+          steps.head_guard.outputs.stale_public_snapshot != 'true' &&
           steps.release_state.outputs.release_published != 'true' &&
           steps.slsa_guard.outputs.attest_ok == 'true'
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
@@ -320,6 +337,7 @@ jobs:
         id: oci_subjects
         if: >-
           github.event.repository.visibility == 'public' &&
+          steps.head_guard.outputs.stale_public_snapshot != 'true' &&
           steps.release_state.outputs.release_published != 'true' &&
           steps.slsa_guard.outputs.attest_ok == 'true'
         run: |
@@ -330,6 +348,7 @@ jobs:
       - name: Attest server image build provenance (SLSA)
         if: >-
           github.event.repository.visibility == 'public' &&
+          steps.head_guard.outputs.stale_public_snapshot != 'true' &&
           steps.release_state.outputs.release_published != 'true' &&
           steps.slsa_guard.outputs.attest_ok == 'true'
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
@@ -341,6 +360,7 @@ jobs:
       - name: Attest controller chart build provenance (SLSA)
         if: >-
           github.event.repository.visibility == 'public' &&
+          steps.head_guard.outputs.stale_public_snapshot != 'true' &&
           steps.release_state.outputs.release_published != 'true' &&
           steps.slsa_guard.outputs.attest_ok == 'true'
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
@@ -352,6 +372,7 @@ jobs:
       - name: Attest webhook chart build provenance (SLSA)
         if: >-
           github.event.repository.visibility == 'public' &&
+          steps.head_guard.outputs.stale_public_snapshot != 'true' &&
           steps.release_state.outputs.release_published != 'true' &&
           steps.slsa_guard.outputs.attest_ok == 'true'
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
@@ -361,7 +382,7 @@ jobs:
           push-to-registry: true
 
       - name: Publish GitHub Release
-        if: steps.release_state.outputs.release_published != 'true'
+        if: steps.head_guard.outputs.stale_public_snapshot != 'true' && steps.release_state.outputs.release_published != 'true'
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           VISIBILITY: ${{ github.event.repository.visibility }}
@@ -370,7 +391,7 @@ jobs:
           set -euo pipefail
           APP_VERSION=$(grep -m1 '^APP_VERSION' Makefile | awk '{print $3}')
           if [ "$VISIBILITY" = "public" ] && [ "$ATTEST_OK" != "true" ]; then
-            echo "::warning::Keeping public release $APP_VERSION as draft because OIDC signing/provenance was skipped."
-            exit 0
+            echo "::error::Refusing to publish public release $APP_VERSION without OIDC signing and provenance." >&2
+            exit 1
           fi
           gh release edit "$APP_VERSION" --draft=false

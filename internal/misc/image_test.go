@@ -24,6 +24,7 @@ import (
 func TestDecodeOCIReferenceAndDecodeImageUrl(t *testing.T) {
 	const (
 		testTagLatest    = "latest"
+		testTagV1        = "1.0"
 		testTagV2        = "2.0"
 		testSampleDigest = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 	)
@@ -70,6 +71,13 @@ func TestDecodeOCIReferenceAndDecodeImageUrl(t *testing.T) {
 			wantURLTag: testTagLatest,
 		},
 		{
+			input:      "127.0.0.1:65535/team/app:1.0",
+			wantRepo:   "127.0.0.1:65535/team/app",
+			wantTag:    testTagV1,
+			wantDigest: "",
+			wantURLTag: testTagV1,
+		},
+		{
 			input:      "quay.io/org/img@" + testSampleDigest,
 			wantRepo:   "quay.io/org/img",
 			wantTag:    "",
@@ -79,9 +87,9 @@ func TestDecodeOCIReferenceAndDecodeImageUrl(t *testing.T) {
 		{
 			input:      "quay.io/org/img:1.0@" + testSampleDigest,
 			wantRepo:   "quay.io/org/img",
-			wantTag:    "1.0",
+			wantTag:    testTagV1,
 			wantDigest: testSampleDigest,
-			wantURLTag: "1.0@" + testSampleDigest,
+			wantURLTag: testTagV1 + "@" + testSampleDigest,
 		},
 	}
 	for _, tc := range valid {
@@ -105,13 +113,22 @@ func TestDecodeOCIReferenceAndDecodeImageUrl(t *testing.T) {
 		"oci://",
 		"alpine",
 		"a:b",
+		"registry.internal:5000",
 		"a:secret:b:c",
 		"a:b/c:d:",
 		"quay.io/org/img:",
 		"quay.io//org/img:1.0",
 		"quay.io/org/../evil:1.0",
+		"quay.io/org/./evil:1.0",
+		"quay.io:0/org/img:1.0",
+		"quay.io:0443/org/img:1.0",
+		"[2001:db8::1]:0443/org/img:1.0",
+		"quay.io:65536/org/img:1.0",
 		"quay.io:notaport/org/img:1.0",
+		"quay.io./org/img:1.0",
+		"-bad.host/org/img:1.0",
 		"[::1:5000/org/img:1.0",
+		"[fe80::1%25eth0]:5000/org/img:1.0",
 		"quay.io/org/img@sha256",
 		"quay.io/org/img@:abcd",
 		"https://quay.io/org/img:1.0",

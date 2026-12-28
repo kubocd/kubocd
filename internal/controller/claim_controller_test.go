@@ -199,3 +199,33 @@ func TestARefusedReadOfTheConnectionOfAClaimIsReturned(t *testing.T) {
 		t.Fatalf("got status %+v, want none", got.Status)
 	}
 }
+
+func TestRecreatedClusterContractAtGeneration1BlocksStaleConnectionUntilRevalidated(t *testing.T) {
+	contract, connection, claim := claimFixtures()
+	contract.Generation = 1
+	contract.UID = "contract-uid-new"
+	connection.Generation = 1
+	connection.Status.ObservedGeneration = 1
+	connection.Status.ContractGeneration = 1
+	connection.Status.ContractUID = "contract-uid-old"
+
+	k8sClient := claimClient(t, nil, contract, connection, claim)
+	got, err := reconcileClaim(t, k8sClient, record.NewFakeRecorder(10), claim)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Status.Phase != kv1alpha1.ClaimPhaseUnbound || !strings.Contains(got.Status.Message, "has not observed") {
+		t.Fatalf("stale Connection from deleted ClusterContract at gen 1 was bound: %+v", got.Status)
+	}
+
+	// Once ConnectionReconciler re-validates against the recreated ClusterContract and stamps ContractUID, Claim binds.
+	connection.Status.ContractUID = contract.UID
+	k8sClient2 := claimClient(t, nil, contract, connection, claim)
+	got2, err := reconcileClaim(t, k8sClient2, record.NewFakeRecorder(10), claim)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got2.Status.Phase != kv1alpha1.ClaimPhaseBound || got2.Status.Connection != "ext-pg" {
+		t.Fatalf("revalidated Connection failed to bind: %+v", got2.Status)
+	}
+}

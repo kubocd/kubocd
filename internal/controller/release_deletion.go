@@ -21,6 +21,7 @@ import (
 	"fmt"
 	kv1alpha1 "kubocd/api/v1alpha1"
 	"kubocd/internal/global"
+	"kubocd/internal/kubopackage"
 	"kubocd/internal/misc"
 	"slices"
 	"strings"
@@ -65,6 +66,10 @@ func (r *ReleaseReconciler) reconcileDelete(op *releaseOperation, helmRepository
 	// ------------------------------------------------------------ Step 1: the HelmReleases
 	helmReleases, err := r.deleteChildHelmReleases(op)
 	if err != nil {
+		var rerr ReconcileError
+		if errors.As(err, &rerr) && rerr.IsFatal() {
+			return r.reportError(op, rerr, forceUpdate)
+		}
 		return r.failDeletion(op, err, forceUpdate)
 	}
 	if len(helmReleases) > 0 {
@@ -142,6 +147,26 @@ func (r *ReleaseReconciler) deleteChildHelmReleases(op *releaseOperation) ([]str
 	if len(children) == 0 {
 		return nil, nil
 	}
+	// Enforce chart-source and execution-identity invariants on every live controlled HelmRelease
+	// before deleting any child (including children currently blocked by DependsOn).
+	var firstBoundaryErr ReconcileError
+	for _, child := range children {
+		if !child.DeletionTimestamp.IsZero() {
+			continue
+		}
+		if rerr := r.ensureHelmReleasePolicy(op, child); rerr != nil {
+			if errors.Is(rerr, kubopackage.ErrNamespaceBoundary) {
+				if firstBoundaryErr == nil {
+					firstBoundaryErr = rerr
+				}
+				continue
+			}
+			return nil, rerr
+		}
+	}
+	if firstBoundaryErr != nil {
+		return nil, firstBoundaryErr
+	}
 	dependencies := make(map[string][]string)
 	// A HelmRelease under uninstallation whose dependency is gone may still need what that dependency depended on
 	waitAll := false
@@ -167,7 +192,7 @@ func (r *ReleaseReconciler) deleteChildHelmReleases(op *releaseOperation) ([]str
 			continue
 		}
 		op.logger.V(0).Info("Deleting HelmRelease", "name", child.Name)
-		if err := client.IgnoreNotFound(r.Delete(op.ctx, child, client.Preconditions{UID: &child.UID})); err != nil {
+		if err := client.IgnoreNotFound(r.Delete(op.ctx, child, deletePreconditions(child))); err != nil {
 			op.logger.Error(errors.New(apiError(err)), "Failed to delete HelmRelease", "helmRelease", child.Name)
 			if failed == nil {
 				failed = fmt.Errorf("could not delete the HelmRelease '%s': %s", child.Name, apiError(err))

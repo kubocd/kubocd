@@ -91,13 +91,13 @@ func HandleParametersWithOptions(
 	return parameters, nil
 }
 
-// maxReleaseContexts caps Release.spec.contexts entries to bound per-reconcile API lookups.
-const maxReleaseContexts = 256
+// MaxReleaseContexts caps Release.spec.contexts entries to bound per-reconcile API lookups and indexing.
+const MaxReleaseContexts = 256
 
 // ComputeContext is aimed to be called by this reconciler, but also by the render CLI command
 func ComputeContext(ctx context.Context, k8sClient client.Client, release *kv1alpha1.Release, store configstore.ConfigStore, defaultContext map[string]interface{}) (map[string]interface{}, []kv1alpha1.NamespacedName, ReconcileError) {
-	if len(release.Spec.Contexts) > maxReleaseContexts {
-		return nil, nil, NewReconcileError(fmt.Errorf("spec.contexts exceeds maximum of %d entries", maxReleaseContexts), true, "TooManyContexts")
+	if len(release.Spec.Contexts) > MaxReleaseContexts {
+		return nil, nil, NewReconcileError(fmt.Errorf("spec.contexts exceeds maximum of %d entries", MaxReleaseContexts), true, "TooManyContexts")
 	}
 	type contextEntry struct {
 		ref               kv1alpha1.NamespacedName

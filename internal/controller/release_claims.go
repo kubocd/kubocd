@@ -200,14 +200,14 @@ func (r *ReleaseReconciler) handleClaim(op *releaseOperation, name, contract str
 	}
 	if claim.Spec.Contract != desired.Contract || claim.Spec.Target != desired.Target {
 		// Both are immutable: the claim is replaced
-		if err := client.IgnoreNotFound(r.Delete(op.ctx, claim, client.Preconditions{UID: &claim.UID})); err != nil {
+		if err := client.IgnoreNotFound(r.Delete(op.ctx, claim, deletePreconditions(claim))); err != nil {
 			return nil, "", NewReconcileError(fmt.Errorf("error while deleting its Claim: %s", apiError(err)), false, "ClaimDelete")
 		}
 		op.logger.V(0).Info("Deleted claim, to replace it", "name", name)
 		return nil, "being replaced", nil
 	}
 	if !sameRequirements(claim.Spec.Requirements, desired.Requirements) {
-		patch := mergeFromWithUID(claim)
+		patch := mergeFromWithUIDAndResourceVersion(claim)
 		claim.Spec.Requirements = desired.Requirements
 		if err := r.Patch(op.ctx, claim, patch); err != nil {
 			return nil, "", NewReconcileError(fmt.Errorf("error while patching its Claim: %s", apiError(err)), false, "ClaimPatch")
@@ -260,7 +260,7 @@ func (r *ReleaseReconciler) deleteOrphanClaims(op *releaseOperation) ReconcileEr
 			continue
 		}
 		op.logger.V(0).Info("Deleting orphan claim", "name", claim.Name)
-		if err := client.IgnoreNotFound(r.Delete(op.ctx, claim, client.Preconditions{UID: &claim.UID})); err != nil {
+		if err := client.IgnoreNotFound(r.Delete(op.ctx, claim, deletePreconditions(claim))); err != nil {
 			apiMsg := apiError(err)
 			op.logger.Error(errors.New(apiMsg), "unable to delete claim", "claim", claim.Name)
 			return NewReconcileError(fmt.Errorf("unable to delete orphan Claim '%s': %s", claim.Name, apiMsg), false, "ClaimDelete")

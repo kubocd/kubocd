@@ -743,15 +743,29 @@ func (r *ReleaseReconciler) cleanupReleaseServerDirs(logger logr.Logger, helmRep
 	}
 }
 
-func (r *ReleaseReconciler) hasActiveDifferentServedRevision(metaFolder, revision string) bool {
-	if metaFolder == "" {
+func (r *ReleaseReconciler) hasActiveDifferentServedRevision(op *releaseOperation, metaFolder, revision string) bool {
+	if metaFolder != "" {
+		if data, err := os.ReadFile(filepath.Join(metaFolder, servedRevisionFileName)); err == nil {
+			if served := strings.TrimSpace(string(data)); served != "" {
+				return served != revision
+			}
+		}
+	}
+	// Fall back to the durable HelmRepository annotation when served-revision.txt is absent
+	// (e.g. after a controller Pod restart wipes the /works emptyDir or after upgrade from v0.5.0).
+	reader := r.reader()
+	if op == nil || reader == nil || op.helmRepositoryName == "" {
 		return false
 	}
-	data, err := os.ReadFile(filepath.Join(metaFolder, servedRevisionFileName))
+	hr := &sourcev1.HelmRepository{}
+	err := reader.Get(op.ctx, types.NamespacedName{Namespace: op.release.Namespace, Name: op.helmRepositoryName}, hr)
 	if err != nil {
+		return !apierrors.IsNotFound(err) && !absentKind(err)
+	}
+	if !metav1.IsControlledBy(hr, op.release) {
 		return false
 	}
-	served := strings.TrimSpace(string(data))
+	served := strings.TrimSpace(hr.GetAnnotations()[packageRevisionAnnotation])
 	return served != "" && served != revision
 }
 

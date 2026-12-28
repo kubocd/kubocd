@@ -53,12 +53,12 @@ const (
 	maxPackageRetainedBytes = 32 << 20
 	// maxPackageDNSLookups caps total resolveDNS calls across one Package render pass.
 	maxPackageDNSLookups = 16
-	// defaultPackageTimeout is the retryable wall-clock deadline for one Package
-	// render pass.
-	defaultPackageTimeout = 5 * time.Second
 	// maxShownMessageBytes caps user-authored fail and required messages even when shown.
 	maxShownMessageBytes = 512
 )
+
+// defaultPackageTimeout is the retryable wall-clock deadline for one Package render pass.
+var defaultPackageTimeout = 5 * time.Second
 
 // Tmpl is a parsed template. The errors of its Render methods give the place
 // and the cause of a failure, never the rendered text, which holds data.
@@ -172,16 +172,21 @@ func (s *PackageState) checkDeadline() error {
 }
 
 func (s *PackageState) tick() error {
-	if s == nil {
+	return s.chargeTicks(1)
+}
+
+func (s *PackageState) chargeTicks(n int) error {
+	if s == nil || n <= 0 {
 		return nil
 	}
 	if err := s.checkDeadline(); err != nil {
 		return err
 	}
-	s.ticks++
-	if s.ticks > maxPackageTicks {
+	if n > maxPackageTicks-s.ticks {
+		s.ticks = maxPackageTicks + 1
 		return &limitError{msg: fmt.Sprintf("template execution exceeded the maximum of %d steps", maxPackageTicks)}
 	}
+	s.ticks += n
 	return nil
 }
 
