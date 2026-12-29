@@ -288,8 +288,10 @@ KuboCD supports two explicit operating modes controlled by `--executionIdentity`
     parsing, and container functions share a `32 MiB` retained-bytes budget per render, and every output action is
     size-checked for cycles, shared subtrees, depth, and the `4 MiB` output limit before Go formats the value. Intrinsic
     caps apply to `repeat`, `until`, `seq`, `indent`, `set`, `uniq`, `toYaml`, `toJson`, `html`, `js`, `urlquery`, and
-    regular expressions in both templates and JSON Schemas (at most `4096` bytes and `2048` compiled instructions, with
-    `format: "regex"` rejected). Packages remain trusted packager input: shared clusters must restrict them to approved
+    regular expressions in both templates and JSON Schemas (at most `4096` bytes, `16` Unicode property classes, and
+    `600` compiled instructions, with `format: "regex"` rejected, schema validation work capped across `$ref`-expanded
+    `pattern`, `propertyNames`, and `patternProperties`, and Tier 2 `regexMatch`/`regexReplaceAll` work charged against
+    the per-render step budget). Packages remain trusted packager input: shared clusters must restrict them to approved
     sources (Section 2.9).
 - **Ordered orphan cleanup and disabled-by-default debug dumps**: Removed and disabled package modules are uninstalled
   in reverse `dependsOn` order under strict controller ownership (`IsControlledBy` + UID preconditions). Status debug

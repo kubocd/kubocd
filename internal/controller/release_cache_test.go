@@ -188,3 +188,57 @@ func TestTwoReleasesTakeTurnsInACacheOfOnePackage(t *testing.T) {
 		t.Fatalf("got the packages %q put in the cache, want each loaded again at each pass", shared.sets)
 	}
 }
+
+func TestPackageCacheIsIsolatedAcrossReleasesWithSameRevision(t *testing.T) {
+	shared := &recordingCache{Cache: cache.NewCache(time.Minute, 10, 4<<20, logr.Discard())}
+	victim := newReleaseTestbed(t, fmt.Sprintf(reconciledPackage, "owner: victim"), "", "")
+	attacker := newReleaseTestbed(t, fmt.Sprintf(reconciledPackage, "owner: attacker"), "", "")
+	victim.reconciler.PackageCache, attacker.reconciler.PackageCache = shared, shared
+
+	// Give the two Releases distinct UIDs while keeping the exact same OCI revision string.
+	setReleaseUID := func(tb *releaseTestbed, uid types.UID) {
+		ctx := context.Background()
+		rel := demoRelease(t, tb)
+		rel.UID = uid
+		if err := tb.client.Update(ctx, rel); err != nil {
+			t.Fatal(err)
+		}
+		ociKey := types.NamespacedName{Namespace: "apps", Name: fmt.Sprintf(OciRepositoryNameFormat, "demo")}
+		oci := &sourcev1.OCIRepository{}
+		if err := tb.client.Get(ctx, ociKey, oci); err != nil {
+			t.Fatal(err)
+		}
+		oci.OwnerReferences[0].UID = uid
+		if err := tb.client.Update(ctx, oci); err != nil {
+			t.Fatal(err)
+		}
+		hrKey := types.NamespacedName{Namespace: "apps", Name: fmt.Sprintf(HelmRepositoryNameFormat, "demo")}
+		hr := &sourcev1.HelmRepository{}
+		if err := tb.client.Get(ctx, hrKey, hr); err != nil {
+			t.Fatal(err)
+		}
+		hr.OwnerReferences[0].UID = uid
+		if err := tb.client.Update(ctx, hr); err != nil {
+			t.Fatal(err)
+		}
+	}
+	setReleaseUID(victim, "victim-uid")
+	setReleaseUID(attacker, "attacker-uid")
+
+	// Attacker populates the shared cache first, then victim reconciles (twice so the second pass reads cache).
+	if got := attacker.reconcile(t); got.err != nil {
+		t.Fatal(got.err)
+	}
+	if got := victim.reconcile(t); got.err != nil {
+		t.Fatal(got.err)
+	}
+	if got := victim.reconcile(t); got.err != nil {
+		t.Fatal(got.err)
+	}
+	if got := string(getDemoMain(t, victim).Spec.Values.Raw); got != `{"owner":"victim"}` {
+		t.Fatalf("victim rendered poisoned values %s, want {\"owner\":\"victim\"}", got)
+	}
+	if got := string(getDemoMain(t, attacker).Spec.Values.Raw); got != `{"owner":"attacker"}` {
+		t.Fatalf("attacker rendered unexpected values %s, want {\"owner\":\"attacker\"}", got)
+	}
+}

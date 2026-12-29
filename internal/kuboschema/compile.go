@@ -23,6 +23,7 @@ import (
 	"kubocd/internal/misc"
 	"maps"
 	"reflect"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -39,10 +40,20 @@ const (
 	MaxSchemaNodes = 10000
 	// MaxRefExpansions bounds total local $ref traversals to prevent diamond $ref fanout bombs.
 	MaxRefExpansions = 1024
-	// MaxSchemaRegexes bounds total regular expressions (pattern and patternProperties) per schema.
+	// MaxSchemaRegexes bounds total regular expressions (pattern and patternProperties) per schema, including $ref expansions.
 	MaxSchemaRegexes = 128
+	// MaxSchemaPatternProperties bounds total patternProperties regexes per schema, including $ref expansions.
+	MaxSchemaPatternProperties = 16
+	// MaxSchemaRegexTotalInsts bounds cumulative compiled NFA instructions across all schema regexes, including $ref expansions.
+	MaxSchemaRegexTotalInsts = 8192
 	// maxSchemaJSONBytes caps the marshaled JSON representation of one schema.
 	maxSchemaJSONBytes = 4 << 20
+	// Validation-time regex work caps preventing gojsonschema per-key patternProperties
+	// recompilation and pattern NFA CPU exhaustion on large or adversarial documents.
+	maxValidatePatternPropChecks = 4096
+	maxValidatePatternPropWork   = 512 << 10
+	maxValidatePatternWork       = 8 << 20
+	maxValidateWalkSteps         = 100000
 )
 
 var (
@@ -66,9 +77,11 @@ var allowedMetaSchemas = map[string]bool{
 // Decoded() for defaulting and KuboCD marker discovery so every consumer sees
 // the exact same JSON representation as validation.
 type Schema struct {
-	compiled *gojsonschema.Schema
-	decoded  map[string]interface{}
-	weight   int64
+	compiled           *gojsonschema.Schema
+	decoded            map[string]interface{}
+	weight             int64
+	regexInsts         map[string]int
+	patternPropRegexes map[string]*regexp.Regexp
 }
 
 // Decoded returns the JSON-decoded schema map tree validated by CompileSchema.
@@ -92,7 +105,299 @@ func (s *Schema) Validate(document interface{}) (*gojsonschema.Result, error) {
 	if s == nil || s.compiled == nil {
 		return nil, errors.New("nil JSON schema")
 	}
+	if len(s.regexInsts) > 0 {
+		if err := s.checkValidateRegexBudget(document); err != nil {
+			return nil, err
+		}
+	}
 	return s.compiled.Validate(gojsonschema.NewGoLoader(document))
+}
+
+type validateBudgetState struct {
+	steps             int
+	patternPropChecks int
+	patternPropWork   int
+	patternWork       int
+}
+
+func (b *validateBudgetState) chargeStep() error {
+	b.steps++
+	if b.steps > maxValidateWalkSteps {
+		return errors.New("document exceeds schema validation step budget")
+	}
+	return nil
+}
+
+func (b *validateBudgetState) chargePatternWork(subjectLen, insts int) error {
+	if insts <= 0 || subjectLen <= 0 {
+		return nil
+	}
+	if subjectLen > (maxValidatePatternWork-b.patternWork)/insts {
+		return errors.New("document exceeds schema pattern validation budget")
+	}
+	b.patternWork += subjectLen * insts
+	return nil
+}
+
+func (b *validateBudgetState) chargePatternPropCompile(nKeys, compileCost int) error {
+	if nKeys <= 0 {
+		return nil
+	}
+	if nKeys > maxValidatePatternPropChecks-b.patternPropChecks {
+		return errors.New("document exceeds schema patternProperties validation budget")
+	}
+	b.patternPropChecks += nKeys
+	if compileCost > 0 {
+		if nKeys > (maxValidatePatternPropWork-b.patternPropWork)/compileCost {
+			return errors.New("document exceeds schema patternProperties validation budget")
+		}
+		b.patternPropWork += nKeys * compileCost
+	}
+	return nil
+}
+
+func (s *Schema) checkValidateRegexBudget(document interface{}) error {
+	var state validateBudgetState
+	return s.walkValidateSchema(s.decoded, document, 0, &state, make(map[schemaVisitKey]bool))
+}
+
+func asString(doc interface{}) (string, bool) {
+	if s, ok := doc.(string); ok {
+		return s, true
+	}
+	rv := reflect.ValueOf(doc)
+	if rv.IsValid() && rv.Kind() == reflect.String {
+		return rv.String(), true
+	}
+	return "", false
+}
+
+func asStringMap(doc interface{}) (map[string]interface{}, schemaVisitKey, bool) {
+	if m, ok := doc.(map[string]interface{}); ok {
+		if m == nil {
+			return nil, schemaVisitKey{}, false
+		}
+		return m, schemaVisitKey{kind: reflect.Map, ptr: reflect.ValueOf(m).Pointer()}, true
+	}
+	rv := reflect.ValueOf(doc)
+	if !rv.IsValid() || rv.Kind() != reflect.Map || rv.IsNil() || rv.Type().Key().Kind() != reflect.String {
+		return nil, schemaVisitKey{}, false
+	}
+	out := make(map[string]interface{}, rv.Len())
+	iter := rv.MapRange()
+	for iter.Next() {
+		out[iter.Key().String()] = iter.Value().Interface()
+	}
+	return out, schemaVisitKey{kind: reflect.Map, ptr: rv.Pointer()}, true
+}
+
+func asSlice(doc interface{}) ([]interface{}, schemaVisitKey, bool) {
+	if sl, ok := doc.([]interface{}); ok {
+		var key schemaVisitKey
+		if len(sl) > 0 {
+			key = schemaVisitKey{kind: reflect.Slice, ptr: reflect.ValueOf(sl).Pointer(), len: len(sl)}
+		}
+		return sl, key, true
+	}
+	rv := reflect.ValueOf(doc)
+	if !rv.IsValid() || rv.Kind() != reflect.Slice {
+		return nil, schemaVisitKey{}, false
+	}
+	out := make([]interface{}, rv.Len())
+	for i := 0; i < rv.Len(); i++ {
+		out[i] = rv.Index(i).Interface()
+	}
+	var key schemaVisitKey
+	if rv.Len() > 0 {
+		key = schemaVisitKey{kind: reflect.Slice, ptr: rv.Pointer(), len: rv.Len()}
+	}
+	return out, key, true
+}
+
+func (s *Schema) walkValidateSchema(
+	schemaNode interface{},
+	doc interface{},
+	depth int,
+	state *validateBudgetState,
+	ancestors map[schemaVisitKey]bool,
+) error {
+	sch, ok := schemaNode.(map[string]interface{})
+	if !ok || sch == nil {
+		return nil
+	}
+	if depth > MaxSchemaDepth {
+		return fmt.Errorf("document exceeds maximum nesting depth of %d", MaxSchemaDepth)
+	}
+	if err := state.chargeStep(); err != nil {
+		return err
+	}
+	if rawRef, hasRef := sch["$ref"]; hasRef {
+		if refStr, isStr := rawRef.(string); isStr {
+			if _, target, err := resolveLocalReference(s.decoded, refStr); err == nil {
+				if err := s.walkValidateSchema(target, doc, depth+1, state, ancestors); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	for _, comb := range []string{"allOf", "anyOf", "oneOf"} {
+		if subs, isSlice := sch[comb].([]interface{}); isSlice {
+			for _, sub := range subs {
+				if err := s.walkValidateSchema(sub, doc, depth+1, state, ancestors); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	for _, single := range []string{"not", "if", "then", "else"} {
+		if sub, isMap := sch[single].(map[string]interface{}); isMap {
+			if err := s.walkValidateSchema(sub, doc, depth+1, state, ancestors); err != nil {
+				return err
+			}
+		}
+	}
+	if str, isStr := asString(doc); isStr {
+		if pat, hasPat := sch["pattern"].(string); hasPat {
+			if err := state.chargePatternWork(len(str), s.regexInsts[pat]); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	if docMap, mapKey, isMap := asStringMap(doc); isMap {
+		if ancestors[mapKey] {
+			return errors.New("document contains a cyclic object")
+		}
+		// Schema-valued dependencies evaluate against the same object node (like allOf),
+		// so run them before marking mapKey in ancestors for child property traversal.
+		if deps, hasDeps := sch["dependencies"].(map[string]interface{}); hasDeps {
+			for _, depKey := range slices.Sorted(maps.Keys(deps)) {
+				if _, present := docMap[depKey]; !present {
+					continue
+				}
+				if depSch, isSub := deps[depKey].(map[string]interface{}); isSub {
+					if err := s.walkValidateSchema(depSch, docMap, depth+1, state, ancestors); err != nil {
+						return err
+					}
+				}
+			}
+		}
+		ancestors[mapKey] = true
+		defer delete(ancestors, mapKey)
+		return s.walkValidateObject(sch, docMap, depth, state, ancestors)
+	}
+	if docSlice, sliceKey, isSlice := asSlice(doc); isSlice {
+		if sliceKey.ptr != 0 {
+			if ancestors[sliceKey] {
+				return errors.New("document contains a cyclic list")
+			}
+			ancestors[sliceKey] = true
+			defer delete(ancestors, sliceKey)
+		}
+		return s.walkValidateArray(sch, docSlice, depth, state, ancestors)
+	}
+	return nil
+}
+
+func (s *Schema) walkValidateObject(
+	sch map[string]interface{},
+	doc map[string]interface{},
+	depth int,
+	state *validateBudgetState,
+	ancestors map[schemaVisitKey]bool,
+) error {
+	if propNames, isMap := sch["propertyNames"].(map[string]interface{}); isMap {
+		for k := range doc {
+			if err := s.walkValidateSchema(propNames, k, depth+1, state, ancestors); err != nil {
+				return err
+			}
+		}
+	}
+	props, _ := sch["properties"].(map[string]interface{})
+	for k, v := range doc {
+		if sub, ok := props[k]; ok {
+			if err := s.walkValidateSchema(sub, v, depth+1, state, ancestors); err != nil {
+				return err
+			}
+		}
+	}
+	addProps, hasAddProps := sch["additionalProperties"].(map[string]interface{})
+	var matchedByPatProp map[string]bool
+	if patProps, isMap := sch[schemaKeyPatternProperties].(map[string]interface{}); isMap && len(patProps) > 0 {
+		for _, pat := range slices.Sorted(maps.Keys(patProps)) {
+			inst := s.regexInsts[pat]
+			compileCost := max(inst, len(pat)/16, 1)
+			if err := state.chargePatternPropCompile(len(doc), compileCost); err != nil {
+				return err
+			}
+			re := s.patternPropRegexes[pat]
+			sub := patProps[pat]
+			for k, v := range doc {
+				if err := state.chargePatternWork(len(k), inst); err != nil {
+					return err
+				}
+				if re != nil && re.MatchString(k) {
+					if hasAddProps {
+						if matchedByPatProp == nil {
+							matchedByPatProp = make(map[string]bool)
+						}
+						matchedByPatProp[k] = true
+					}
+					if err := s.walkValidateSchema(sub, v, depth+1, state, ancestors); err != nil {
+						return err
+					}
+				}
+			}
+		}
+	}
+	if hasAddProps {
+		for k, v := range doc {
+			if _, inProps := props[k]; inProps || matchedByPatProp[k] {
+				continue
+			}
+			if err := s.walkValidateSchema(addProps, v, depth+1, state, ancestors); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func (s *Schema) walkValidateArray(
+	sch map[string]interface{},
+	doc []interface{},
+	depth int,
+	state *validateBudgetState,
+	ancestors map[schemaVisitKey]bool,
+) error {
+	switch items := sch["items"].(type) {
+	case map[string]interface{}:
+		for _, elem := range doc {
+			if err := s.walkValidateSchema(items, elem, depth+1, state, ancestors); err != nil {
+				return err
+			}
+		}
+	case []interface{}:
+		for i, elem := range doc {
+			if i < len(items) {
+				if err := s.walkValidateSchema(items[i], elem, depth+1, state, ancestors); err != nil {
+					return err
+				}
+			} else if addItems, isMap := sch["additionalItems"].(map[string]interface{}); isMap {
+				if err := s.walkValidateSchema(addItems, elem, depth+1, state, ancestors); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	if containsSch, isMap := sch["contains"].(map[string]interface{}); isMap {
+		for _, elem := range doc {
+			if err := s.walkValidateSchema(containsSch, elem, depth+1, state, ancestors); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 type schemaVisitKey struct {
@@ -154,16 +459,33 @@ func CompileSchema(rawSchema map[string]interface{}) (*Schema, error) {
 	if err := json.Unmarshal(rawBytes, &decodedRoot); err != nil || decodedRoot == nil {
 		return nil, errors.New("invalid JSON schema")
 	}
-	regexInsts, err := validateDecodedSchemaWithWeight(decodedRoot)
+	summary, err := validateDecodedSchemaWithBudget(decodedRoot)
 	if err != nil {
 		return nil, err
+	}
+	var patPropRegexes map[string]*regexp.Regexp
+	if len(summary.patternPropKeys) > 0 {
+		patPropRegexes = make(map[string]*regexp.Regexp, len(summary.patternPropKeys))
+		for pat := range summary.patternPropKeys {
+			re, err := regexp.Compile(pat)
+			if err != nil {
+				return nil, fmt.Errorf("invalid schema patternProperties: %w", err)
+			}
+			patPropRegexes[pat] = re
+		}
 	}
 	compiled, err := compileClosedSchema(rawBytes)
 	if err != nil {
 		return nil, errors.New("invalid JSON schema")
 	}
-	weight := int64(regexInsts) * 64
-	return &Schema{compiled: compiled, decoded: decodedRoot, weight: weight}, nil
+	weight := int64(summary.weightInsts) * 64
+	return &Schema{
+		compiled:           compiled,
+		decoded:            decodedRoot,
+		weight:             weight,
+		regexInsts:         summary.instCache,
+		patternPropRegexes: patPropRegexes,
+	}, nil
 }
 
 func compileClosedSchema(rawBytes []byte) (compiled *gojsonschema.Schema, err error) {
@@ -308,56 +630,103 @@ func ValidateSchemaAST(root map[string]interface{}) error {
 }
 
 func validateDecodedSchema(root map[string]interface{}) error {
-	_, err := validateDecodedSchemaWithWeight(root)
+	_, err := validateDecodedSchemaWithBudget(root)
 	return err
 }
 
-type schemaRegexBudget struct {
-	count int
-	insts int
+type schemaRegexSummary struct {
+	weightInsts     int
+	instCache       map[string]int
+	patternPropKeys map[string]struct{}
 }
 
-func (b *schemaRegexBudget) check(label, pattern string) error {
+type schemaRegexBudget struct {
+	count            int
+	patternPropCount int
+	insts            int
+	instCache        map[string]int
+	patternPropKeys  map[string]struct{}
+}
+
+func (b *schemaRegexBudget) check(label, pattern string, isPatternProperty bool) error {
 	if b != nil {
 		b.count++
 		if b.count > MaxSchemaRegexes {
 			return fmt.Errorf("schema exceeds maximum of %d regular expressions", MaxSchemaRegexes)
 		}
+		if isPatternProperty {
+			b.patternPropCount++
+			if b.patternPropCount > MaxSchemaPatternProperties {
+				return fmt.Errorf("schema exceeds maximum of %d patternProperties regular expressions", MaxSchemaPatternProperties)
+			}
+		}
 	}
-	insts, err := misc.ValidateBoundedRegex(label, pattern, misc.DefaultMaxRegexPatternLen, misc.DefaultMaxRegexProgInst)
-	if err != nil {
-		return fmt.Errorf("invalid %s: %w", label, err)
+	var (
+		insts int
+		ok    bool
+	)
+	if b != nil && b.instCache != nil {
+		insts, ok = b.instCache[pattern]
+	}
+	if !ok {
+		var err error
+		insts, err = misc.ValidateBoundedRegex(label, pattern, misc.DefaultMaxRegexPatternLen, misc.DefaultMaxRegexProgInst)
+		if err != nil {
+			return fmt.Errorf("invalid %s: %w", label, err)
+		}
+		if b != nil {
+			if b.instCache == nil {
+				b.instCache = make(map[string]int)
+			}
+			b.instCache[pattern] = insts
+		}
 	}
 	if b != nil {
+		if insts > MaxSchemaRegexTotalInsts-b.insts {
+			return fmt.Errorf("schema exceeds maximum total regular expression complexity of %d instructions", MaxSchemaRegexTotalInsts)
+		}
 		b.insts += insts
+		if isPatternProperty {
+			if b.patternPropKeys == nil {
+				b.patternPropKeys = make(map[string]struct{})
+			}
+			b.patternPropKeys[pattern] = struct{}{}
+		}
 	}
 	return nil
 }
 
-func validateDecodedSchemaWithWeight(root map[string]interface{}) (int, error) {
+func validateDecodedSchemaWithBudget(root map[string]interface{}) (schemaRegexSummary, error) {
 	nodes := 0
-	var regexes schemaRegexBudget
-	if err := validateSchemaNode(root, nodeSchemaObject, 0, &nodes, &regexes); err != nil {
-		return 0, err
+	instCache := make(map[string]int)
+	patternPropKeys := make(map[string]struct{})
+	rawRegexes := schemaRegexBudget{instCache: instCache, patternPropKeys: patternPropKeys}
+	if err := validateSchemaNode(root, nodeSchemaObject, 0, &nodes, &rawRegexes); err != nil {
+		return schemaRegexSummary{}, err
 	}
 	rootRef, err := gojsonreference.NewJsonReference("#")
 	if err != nil {
-		return 0, errors.New("invalid root schema reference")
+		return schemaRegexSummary{}, errors.New("invalid root schema reference")
 	}
 	idNodes := 0
 	if err := scanSchemaPoolIDs(root, rootRef, false, false, 0, &idNodes); err != nil {
-		return 0, err
+		return schemaRegexSummary{}, err
 	}
 	expansions := 0
 	expandedNodes := 0
+	expandedRegexes := schemaRegexBudget{instCache: instCache, patternPropKeys: patternPropKeys}
 	if err := checkRefGraph(
 		root, root, nodeSchemaObject, 0,
 		make(map[string]bool), make(map[uintptr]bool),
-		&expansions, &expandedNodes, false,
+		&expansions, &expandedNodes, &expandedRegexes, false, true,
 	); err != nil {
-		return 0, err
+		return schemaRegexSummary{}, err
 	}
-	return regexes.insts, nil
+	return schemaRegexSummary{
+		weightInsts:     max(rawRegexes.insts, expandedRegexes.insts),
+		instCache:       instCache,
+		patternPropKeys: patternPropKeys,
+	}, nil
 }
 
 func validateSchemaNode(node interface{}, kind schemaNodeKind, depth int, nodes *int, regexes *schemaRegexBudget) error {
@@ -449,7 +818,7 @@ func validateSchemaObjectKeywords(v map[string]interface{}, regexes *schemaRegex
 		if !isStr {
 			return errors.New("schema pattern must be a string")
 		}
-		if err := regexes.check("schema pattern", pat); err != nil {
+		if err := regexes.check("schema pattern", pat, false); err != nil {
 			return err
 		}
 	}
@@ -459,7 +828,7 @@ func validateSchemaObjectKeywords(v map[string]interface{}, regexes *schemaRegex
 			return errors.New("schema patternProperties must be an object")
 		}
 		for _, pat := range slices.Sorted(maps.Keys(patMap)) {
-			if err := regexes.check("schema patternProperties", pat); err != nil {
+			if err := regexes.check("schema patternProperties", pat, true); err != nil {
 				return err
 			}
 		}
@@ -625,7 +994,9 @@ func checkRefGraph(
 	activeTargets map[uintptr]bool,
 	expansions *int,
 	expandedNodes *int,
+	regexes *schemaRegexBudget,
 	inRefTarget bool,
+	trackBudget bool,
 ) error {
 	if kind == nodeLiteralData {
 		return nil
@@ -641,16 +1012,20 @@ func checkRefGraph(
 	case map[string]interface{}:
 		childInRef := inRefTarget
 		if kind == nodeSchemaObject {
-			if inRefTarget {
+			if trackBudget {
+				if err := validateSchemaObjectKeywords(v, regexes); err != nil {
+					return err
+				}
+			} else if inRefTarget {
 				if err := validateSchemaObjectKeywords(v, nil); err != nil {
 					return err
 				}
-				if hasKuboCDMarker(v) {
-					return errors.New("KuboCD schema markers are not allowed inside $ref targets")
-				}
+			}
+			if inRefTarget && hasKuboCDMarker(v) {
+				return errors.New("KuboCD schema markers are not allowed inside $ref targets")
 			}
 			if rawRef, ok := v["$ref"]; ok {
-				if err := expandLocalRef(root, rawRef, depth, activePointers, activeTargets, expansions, expandedNodes); err != nil {
+				if err := expandLocalRef(root, rawRef, depth, activePointers, activeTargets, expansions, expandedNodes, regexes, trackBudget); err != nil {
 					return err
 				}
 				childInRef = true
@@ -659,8 +1034,12 @@ func checkRefGraph(
 		for _, k := range slices.Sorted(maps.Keys(v)) {
 			child := v[k]
 			childKind := nextChildKind(kind, k, child)
+			childTrack := trackBudget
+			if kind == nodeSchemaObject && (k == "definitions" || k == "$defs") {
+				childTrack = false
+			}
 			if err := checkRefGraph(
-				root, child, childKind, depth+1, activePointers, activeTargets, expansions, expandedNodes, childInRef,
+				root, child, childKind, depth+1, activePointers, activeTargets, expansions, expandedNodes, regexes, childInRef, childTrack,
 			); err != nil {
 				return err
 			}
@@ -668,7 +1047,7 @@ func checkRefGraph(
 	case []interface{}:
 		for _, item := range v {
 			if err := checkRefGraph(
-				root, item, nodeSchemaObject, depth+1, activePointers, activeTargets, expansions, expandedNodes, inRefTarget,
+				root, item, nodeSchemaObject, depth+1, activePointers, activeTargets, expansions, expandedNodes, regexes, inRefTarget, trackBudget,
 			); err != nil {
 				return err
 			}
@@ -685,6 +1064,8 @@ func expandLocalRef(
 	activeTargets map[uintptr]bool,
 	expansions *int,
 	expandedNodes *int,
+	regexes *schemaRegexBudget,
+	trackBudget bool,
 ) error {
 	refStr, isStr := rawRef.(string)
 	if !isStr || !strings.HasPrefix(refStr, "#/") {
@@ -712,7 +1093,7 @@ func expandLocalRef(
 	if targetPtr != 0 {
 		activeTargets[targetPtr] = true
 	}
-	err = checkRefGraph(root, target, nodeSchemaObject, depth+1, activePointers, activeTargets, expansions, expandedNodes, true)
+	err = checkRefGraph(root, target, nodeSchemaObject, depth+1, activePointers, activeTargets, expansions, expandedNodes, regexes, true, trackBudget)
 	delete(activePointers, canonicalPtr)
 	if targetPtr != 0 {
 		delete(activeTargets, targetPtr)

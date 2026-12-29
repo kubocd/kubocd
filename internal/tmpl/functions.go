@@ -42,11 +42,16 @@ import (
 )
 
 const (
-	maxRegexPatternLen     = misc.DefaultMaxRegexPatternLen
-	maxRegexProgInst       = misc.DefaultMaxRegexProgInst
-	maxSemverConstraintLen = 4096
-	maxSemverVersionLen    = 256
-	maxUniqComplexItems    = 256
+	maxRegexPatternLen        = misc.DefaultMaxRegexPatternLen
+	maxRegexProgInst          = misc.DefaultMaxRegexProgInst
+	maxRegexWorkUnits         = 48 << 20
+	maxComplexRegexWorkUnits  = 2 << 20
+	regexSimpleProgInstThresh = 32
+	regexWorkTicksDivisor     = 4096
+	regexComplexTicksDivisor  = 128
+	maxSemverConstraintLen    = 4096
+	maxSemverVersionLen       = 256
+	maxUniqComplexItems       = 256
 )
 
 var (
@@ -702,6 +707,9 @@ func bindPackageReadOnlyGuardedFuncs(base, funcs template.FuncMap, state *Packag
 		}
 		return origDig(ps...)
 	}
+	funcs["regexMatch"] = func(pattern, s string) (bool, error) {
+		return regexMatchWithState(state, pattern, s)
+	}
 }
 
 func bindPackageRetainedSprigStringFuncs(base, funcs template.FuncMap, state *PackageState) {
@@ -902,7 +910,10 @@ func bindPackageRetainedKubocdFuncs(base, funcs template.FuncMap, state *Package
 	wrapPkg2[string, map[string]interface{}, map[string]interface{}](base, funcs, state, "imageRedirect")
 	wrapPkg2[string, string, map[string]string](base, funcs, state, "split")
 	wrapPkg2[string, string, []string](base, funcs, state, "splitList")
-	wrapPkg3[string, string, string, string](base, funcs, state, "replace", "regexReplaceAll")
+	wrapPkg3[string, string, string, string](base, funcs, state, "replace")
+	funcs["regexReplaceAll"] = func(pattern, source, replacement string) (string, error) {
+		return regexReplaceAllWithState(state, pattern, source, replacement)
+	}
 	wrapPkg3[string, int, string, map[string]string](base, funcs, state, "splitn")
 	wrapPkg3[int, int, int, []int](base, funcs, state, "untilStep")
 	wrapPkgVar[interface{}, string](base, funcs, state, fnPrint, fnPrintln, "quote", "html", "js", "urlquery")
@@ -1764,24 +1775,55 @@ func join(separator string, value interface{}) (string, error) {
 	return sprigJoin(separator, value), nil
 }
 
-// compileBoundedRegex parses and validates pattern with regexp/syntax before
-// compiling, enforcing source length and compiled instruction caps.
-func compileBoundedRegex(name, pattern string) (*regexp.Regexp, error) {
-	re, err := misc.CompileBoundedRegex(name, pattern, maxRegexPatternLen, maxRegexProgInst)
+// compileBoundedRegexWithInsts parses and validates pattern with regexp/syntax
+// before compiling, enforcing source length and compiled instruction caps.
+func compileBoundedRegexWithInsts(name, pattern string) (*regexp.Regexp, int, error) {
+	re, insts, err := misc.CompileBoundedRegexWithInsts(name, pattern, maxRegexPatternLen, maxRegexProgInst)
 	if err != nil {
 		if errors.Is(err, misc.ErrRegexLimit) {
-			return nil, &limitError{
+			return nil, 0, &limitError{
 				msg: strings.TrimPrefix(err.Error(), misc.ErrRegexLimit.Error()+": "),
 			}
 		}
-		return nil, err
+		return nil, 0, err
 	}
-	return re, nil
+	return re, insts, nil
+}
+
+func checkRegexWorkBudget(name string, patternLen, subjectLen, insts, passes int, state *PackageState) error {
+	workLimit := maxRegexWorkUnits
+	tickDivisor := regexWorkTicksDivisor
+	if insts > regexSimpleProgInstThresh {
+		workLimit = maxComplexRegexWorkUnits
+		tickDivisor = regexComplexTicksDivisor
+	}
+	if insts > 0 && subjectLen > workLimit/insts {
+		return &limitError{msg: fmt.Sprintf("%s: input and pattern complexity exceed execution limit", name)}
+	}
+	if state != nil {
+		work := subjectLen * insts
+		compileWork := max(patternLen*8, insts*16)
+		ticks := max(1, (compileWork+work*passes)/tickDivisor)
+		if err := state.chargeTicks(ticks); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func regexMatchBounded(pattern, s string) (bool, error) {
-	re, err := compileBoundedRegex("regexMatch", pattern)
+	return regexMatchWithState(nil, pattern, s)
+}
+
+func regexMatchWithState(state *PackageState, pattern, s string) (bool, error) {
+	if err := state.checkDeadline(); err != nil {
+		return false, err
+	}
+	re, insts, err := compileBoundedRegexWithInsts("regexMatch", pattern)
 	if err != nil {
+		return false, err
+	}
+	if err := checkRegexWorkBudget("regexMatch", len(pattern), len(s), insts, 1, state); err != nil {
 		return false, err
 	}
 	return re.MatchString(s), nil
@@ -1790,8 +1832,18 @@ func regexMatchBounded(pattern, s string) (bool, error) {
 // regexReplaceAll is the sprig function, except that it enforces bounded regex
 // compilation and refuses results whose bound exceeds maxRenderedText.
 func regexReplaceAll(pattern, source, replacement string) (string, error) {
-	re, err := compileBoundedRegex("regexReplaceAll", pattern)
+	return regexReplaceAllWithState(nil, pattern, source, replacement)
+}
+
+func regexReplaceAllWithState(state *PackageState, pattern, source, replacement string) (string, error) {
+	if err := state.checkDeadline(); err != nil {
+		return "", err
+	}
+	re, insts, err := compileBoundedRegexWithInsts("regexReplaceAll", pattern)
 	if err != nil {
+		return "", err
+	}
+	if err := checkRegexWorkBudget("regexReplaceAll", len(pattern), len(source), insts, 2, state); err != nil {
 		return "", err
 	}
 	dollars := strings.Count(replacement, "$")
@@ -1808,7 +1860,16 @@ func regexReplaceAll(pattern, source, replacement string) (string, error) {
 	if total > maxRenderedText {
 		return "", textBoundLimit("regexReplaceAll")
 	}
-	return re.ReplaceAllString(source, replacement), nil
+	if err := state.checkDeadline(); err != nil {
+		return "", err
+	}
+	res := re.ReplaceAllString(source, replacement)
+	if state != nil {
+		if err := chargePackageResult(state, "regexReplaceAll", res); err != nil {
+			return "", err
+		}
+	}
+	return res, nil
 }
 
 func semverCompareBounded(constraint, version string) (bool, error) {

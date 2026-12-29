@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestCompileSchemaRejectsPercentEncodedCyclesAndDiamonds(t *testing.T) {
@@ -471,4 +472,261 @@ func TestCompileSchemaDeterministicPatternPropertiesErrors(t *testing.T) {
 			t.Fatalf("non-deterministic compile error: got %q, want %q", err.Error(), first)
 		}
 	}
+}
+
+func TestSchemaRegexRefFanoutAndValidationWorkBounds(t *testing.T) {
+	const draft07 = "http://json-schema.org/draft-07/schema#"
+
+	t.Run("rejects $ref fanout multiplying patternProperties beyond MaxSchemaPatternProperties", func(t *testing.T) {
+		patProps := make(map[string]interface{}, 10)
+		for i := range 10 {
+			patProps[fmt.Sprintf("^k%d$", i)] = true
+		}
+		sch := map[string]interface{}{
+			"$schema": draft07,
+			"definitions": map[string]interface{}{
+				"p": map[string]interface{}{"type": "object", "patternProperties": patProps},
+			},
+			"allOf": []interface{}{
+				map[string]interface{}{"$ref": "#/definitions/p"},
+				map[string]interface{}{"$ref": "#/definitions/p"},
+			},
+		}
+		if _, err := CompileSchema(sch); err == nil {
+			t.Fatal("expected $ref fanout exceeding MaxSchemaPatternProperties to be rejected")
+		}
+	})
+
+	t.Run("rejects $ref fanout multiplying pattern beyond MaxSchemaRegexTotalInsts", func(t *testing.T) {
+		allOf := make([]interface{}, 20)
+		for i := range allOf {
+			allOf[i] = map[string]interface{}{"$ref": "#/definitions/r"}
+		}
+		sch := map[string]interface{}{
+			"$schema": draft07,
+			"definitions": map[string]interface{}{
+				"r": map[string]interface{}{"type": "string", "pattern": "a{0,240}b"},
+			},
+			"allOf": allOf,
+		}
+		if _, err := CompileSchema(sch); err == nil {
+			t.Fatal("expected $ref fanout exceeding MaxSchemaRegexTotalInsts to be rejected")
+		}
+	})
+
+	t.Run("rejects flat patternProperties key multiplication and oversized keys at Validate time", func(t *testing.T) {
+		patProps := make(map[string]interface{}, MaxSchemaPatternProperties)
+		for i := range MaxSchemaPatternProperties {
+			patProps[fmt.Sprintf("^a{0,200}%d$", i)] = true
+		}
+		compiled, err := CompileSchema(map[string]interface{}{
+			"$schema":           draft07,
+			"type":              "object",
+			"patternProperties": patProps,
+		})
+		if err != nil {
+			t.Fatalf("expected bounded patternProperties schema to compile: %v", err)
+		}
+
+		// Many keys -> exceeds patternProperties validation budget immediately.
+		manyKeys := make(map[string]interface{}, 500)
+		for i := range 500 {
+			manyKeys[fmt.Sprintf("k%d", i)] = "v"
+		}
+		start := time.Now()
+		if _, err := compiled.Validate(manyKeys); err == nil {
+			t.Fatal("expected Validate to reject oversized patternProperties key fanout")
+		}
+		if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+			t.Fatalf("patternProperties rejection took too long: %s", elapsed)
+		}
+
+		// Oversized single key -> exceeds patternProperties key-byte budget immediately.
+		hugeKey := map[string]interface{}{strings.Repeat("a", 64*1024): "v"}
+		if _, err := compiled.Validate(hugeKey); err == nil {
+			t.Fatal("expected Validate to reject oversized map key against patternProperties")
+		}
+
+		// Empty object and small valid object succeed.
+		for _, validDoc := range []map[string]interface{}{{}, {"x": "ok"}} {
+			res, err := compiled.Validate(validDoc)
+			if err != nil || !res.Valid() {
+				t.Fatalf("expected valid document %v to pass, got res=%v err=%v", validDoc, res, err)
+			}
+		}
+	})
+
+	t.Run("rejects large string against heavy $ref-expanded pattern at Validate time and allows legitimate SHA-512 $ref", func(t *testing.T) {
+		allOf := make([]interface{}, 12)
+		for i := range allOf {
+			allOf[i] = map[string]interface{}{"$ref": "#/definitions/r"}
+		}
+		compiled, err := CompileSchema(map[string]interface{}{
+			"$schema": draft07,
+			"definitions": map[string]interface{}{
+				"r": map[string]interface{}{"type": "string", "pattern": "a{0,240}b"},
+			},
+			"allOf": allOf,
+		})
+		if err != nil {
+			t.Fatalf("expected bounded $ref pattern schema to compile: %v", err)
+		}
+		start := time.Now()
+		if _, err := compiled.Validate(strings.Repeat("a", 256*1024)); err == nil {
+			t.Fatal("expected Validate to reject large string exceeding pattern work budget")
+		}
+		if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+			t.Fatalf("pattern work rejection took too long: %s", elapsed)
+		}
+
+		// Positive business case: legitimate SHA-512 hex, 255-char label, and a large PEM cert
+		// in an unrelated non-pattern field must all pass without false-positive budget rejection.
+		shaSchema, err := CompileSchema(map[string]interface{}{
+			"$schema": draft07,
+			"type":    "object",
+			"definitions": map[string]interface{}{
+				"sha512": map[string]interface{}{"type": "string", "pattern": "^[0-9a-f]{128}$"},
+				"onePat": map[string]interface{}{
+					"type":              "object",
+					"patternProperties": map[string]interface{}{"^x-": map[string]interface{}{"type": "string"}},
+				},
+			},
+			"properties": map[string]interface{}{
+				"a":       map[string]interface{}{"$ref": "#/definitions/sha512"},
+				"b":       map[string]interface{}{"$ref": "#/definitions/sha512"},
+				"label":   map[string]interface{}{"type": "string", "pattern": "^.{0,255}$"},
+				"tlsCert": map[string]interface{}{"type": "string"},
+				"meta":    map[string]interface{}{"$ref": "#/definitions/onePat"},
+			},
+		})
+		if err != nil {
+			t.Fatalf("legitimate SHA-512/label/PEM schema rejected: %v", err)
+		}
+		hex128 := strings.Repeat("a", 128)
+		pemCert := "-----BEGIN CERTIFICATE-----\n" + strings.Repeat("A", 100*1024) + "\n-----END CERTIFICATE-----\n"
+		res, err := shaSchema.Validate(map[string]interface{}{
+			"a":       hex128,
+			"b":       hex128,
+			"label":   strings.Repeat("x", 255),
+			"tlsCert": pemCert,
+			"meta":    map[string]interface{}{"x-env": "prod"},
+		})
+		if err != nil || !res.Valid() {
+			t.Fatalf("legitimate SHA-512/PEM validation failed: res=%v err=%v", res, err)
+		}
+	})
+}
+
+func TestSchemaPropertyNamesUnicodeFoldAndDependencies(t *testing.T) {
+	const draft07 = "http://json-schema.org/draft-07/schema#"
+	t.Run("enforces propertyNames pattern budget, rejects Unicode class amplification, and avoids double-counting definitions", func(t *testing.T) {
+		// propertyNames with heavy $ref pattern and non-string values must still charge map key bytes.
+		allOf := make([]interface{}, 12)
+		for i := range allOf {
+			allOf[i] = map[string]interface{}{"$ref": "#/definitions/r"}
+		}
+		propNamesSchema, err := CompileSchema(map[string]interface{}{
+			"$schema": draft07,
+			"type":    "object",
+			"definitions": map[string]interface{}{
+				"r": map[string]interface{}{"type": "string", "pattern": "a{0,240}b"},
+			},
+			"propertyNames": map[string]interface{}{"allOf": allOf},
+		})
+		if err != nil {
+			t.Fatalf("expected bounded propertyNames schema to compile: %v", err)
+		}
+		if _, err := propNamesSchema.Validate(map[string]interface{}{strings.Repeat("a", 512*1024): 1}); err == nil {
+			t.Fatal("expected propertyNames oversized key to exceed pattern validation budget")
+		}
+		if res, err := propNamesSchema.Validate(map[string]interface{}{"ab": 1}); err != nil || !res.Valid() {
+			t.Fatalf("expected valid short propertyNames key to pass: res=%v err=%v", res, err)
+		}
+
+		// Unicode property class amplification ([\pL\pL...]) must be rejected at CompileSchema.
+		unicodeBomb := "[" + strings.Repeat(`\pL`, 100) + "]"
+		if _, err := CompileSchema(map[string]interface{}{
+			"$schema":           draft07,
+			"type":              "object",
+			"patternProperties": map[string]interface{}{unicodeBomb: true},
+		}); err == nil {
+			t.Fatal("expected Unicode property class amplification in patternProperties to be rejected")
+		}
+
+		// Definition with 1 patternProperties referenced exactly MaxSchemaPatternProperties times succeeds (no double-counting).
+		exactRefs := make([]interface{}, MaxSchemaPatternProperties)
+		for i := range exactRefs {
+			exactRefs[i] = map[string]interface{}{"$ref": "#/definitions/p"}
+		}
+		if _, err := CompileSchema(map[string]interface{}{
+			"$schema": draft07,
+			"definitions": map[string]interface{}{
+				"p": map[string]interface{}{
+					"type":              "object",
+					"patternProperties": map[string]interface{}{"^x-": true},
+				},
+			},
+			"allOf": exactRefs,
+		}); err != nil {
+			t.Fatalf("expected %d $ref uses of 1 patternProperties definition to succeed: %v", MaxSchemaPatternProperties, err)
+		}
+
+		// Case-folded wide class range ((?i)[B-\U0001e943] / (?i)[B-\x{1e942}]) must be rejected pre-parse.
+		for _, badPat := range []string{
+			"(?i)[B-\U0001e943]",
+			`(?i)[B-\x{1e942}]`,
+			`(?msUi:[\102-\x{1e942}])`,
+			`(?i)[]-\x{1e942}]`,
+			"[0-[:](?i)[B-\U0001e943]:]",
+			`[!-[:](?i)[B-\x{1e942}]:]`,
+			`(?i)[[:foo][B-\x{1e942}]:]`,
+		} {
+			if _, err := CompileSchema(map[string]interface{}{
+				"$schema": draft07,
+				"type":    "string",
+				"pattern": badPat,
+			}); err == nil {
+				t.Fatalf("expected case-folded wide range %q to be rejected", badPat)
+			}
+		}
+		// Legitimate case-insensitive ASCII/Latin-1/POSIX classes pass.
+		for _, okPat := range []string{`(?i)^[a-z0-9_-]+$`, `(?i)[[:alpha:]a-zÀ-ÿ]+`, `(?-i)[B-\x{1e942}]`} {
+			if _, err := CompileSchema(map[string]interface{}{
+				"$schema": draft07,
+				"type":    "string",
+				"pattern": okPat,
+			}); err != nil {
+				t.Fatalf("legitimate case-folded pattern %q rejected: %v", okPat, err)
+			}
+		}
+
+		// Schema-valued dependencies alongside a pattern must validate without false cyclic-object errors,
+		// while still enforcing pattern budgets inside dependencies.
+		depSchema, err := CompileSchema(map[string]interface{}{
+			"$schema": draft07,
+			"type":    "object",
+			"properties": map[string]interface{}{
+				"name": map[string]interface{}{"type": "string", "pattern": "^[a-z]+$"},
+				"tls":  map[string]interface{}{"type": "boolean"},
+				"cert": map[string]interface{}{"type": "string"},
+			},
+			"dependencies": map[string]interface{}{
+				"tls": map[string]interface{}{
+					"required": []interface{}{"cert"},
+					"properties": map[string]interface{}{
+						"cert": map[string]interface{}{"type": "string", "pattern": "a{0,240}b"},
+					},
+				},
+			},
+		})
+		if err != nil {
+			t.Fatalf("valid schema-valued dependencies rejected at compile: %v", err)
+		}
+		if res, err := depSchema.Validate(map[string]interface{}{"name": "ok", "tls": true, "cert": "ab"}); err != nil || !res.Valid() {
+			t.Fatalf("valid schema-valued dependencies failed Validate: res=%v err=%v", res, err)
+		}
+		if _, err := depSchema.Validate(map[string]interface{}{"name": "ok", "tls": true, "cert": strings.Repeat("a", 64*1024)}); err == nil {
+			t.Fatal("expected over-budget pattern inside schema-valued dependencies to be rejected")
+		}
+	})
 }

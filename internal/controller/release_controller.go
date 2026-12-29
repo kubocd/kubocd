@@ -422,7 +422,7 @@ func (r *ReleaseReconciler) reconcile2(ctx context.Context, req ctrl.Request, lo
 	}
 
 	configVersion := r.ConfigStore.Version()
-	packageKey := fmt.Sprintf("%s#%d", revision, configVersion)
+	packageKey := fmt.Sprintf("%s/%s/%s#%s#%d", op.release.Namespace, op.release.Name, op.release.UID, revision, configVersion)
 	if !published {
 		stagedContainer, metaSize, stageErr := r.stageAndPublishPackage(op, ociArtifact, revision, helmRepositoryFolder, metaFolder, publishedDir)
 		if stageErr != nil {
@@ -562,6 +562,9 @@ func (r *ReleaseReconciler) reconcile2(ctx context.Context, req ctrl.Request, lo
 	model, err := BuildModel(theContext, parameters, release, r.ConfigStore)
 	if err != nil {
 		return r.reportError(op, NewReconcileError(err, true, "Model"), forceUpdate)
+	}
+	if op.release.Spec.Suspended {
+		return r.updateStatus(op, kv1alpha1.ReleasePhaseSuspended, "", forceUpdate)
 	}
 
 	// -------------------------------------------------------------------- Render inputs
@@ -720,12 +723,6 @@ func (r *ReleaseReconciler) reconcile2(ctx context.Context, req ctrl.Request, lo
 	op.helmReleaseNameByModuleName = make(map[string]string)
 	for _, module := range op.pckContainer.Package.Modules {
 		op.helmReleaseNameByModuleName[module.Name] = BuildHelmReleaseName(op.release.Name, module.Name)
-	}
-
-	// ------------------------------------------------------------------Prepare status update
-
-	if op.release.Spec.Suspended {
-		return r.updateStatus(op, kv1alpha1.ReleasePhaseSuspended, "", forceUpdate)
 	}
 
 	// ---------------------------------------------------------- Test if our dependencies are OK. If not, set status and loop back after 5s

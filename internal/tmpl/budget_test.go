@@ -634,3 +634,102 @@ func TestTier2ResolveDNSRespectsPackageDeadlineAndPostExecCheck(t *testing.T) {
 		}
 	})
 }
+
+func TestTier2RegexWorkBudgetAndTickCharging(t *testing.T) {
+	t.Run("rejects heavy single-call regexMatch and regexReplaceAll on large inputs promptly", func(t *testing.T) {
+		for name, src := range map[string]string{
+			"regexMatch_inst_cap":        `{{ regexMatch "a{0,900}b" "a" }}`,
+			"regexReplaceAll_inst_cap":   `{{ regexReplaceAll "a{0,900}b" "a" "" }}`,
+			"regexMatch_work_budget":     `{{ $s := repeat 4194304 "a" }}{{ regexMatch "a{0,240}b" $s }}`,
+			"regexReplaceAll_work_limit": `{{ $s := repeat 4194304 "a" }}{{ regexReplaceAll "a{0,240}b" $s "" }}`,
+		} {
+			t.Run(name, func(t *testing.T) {
+				tt, err := New("", src, "", PackageFunctions(false))
+				if err != nil {
+					t.Fatal(err)
+				}
+				start := time.Now()
+				_, err = NewPackageRenderer().RenderToText(tt, map[string]interface{}{})
+				if err == nil || !errors.Is(err, ErrLimit) {
+					t.Fatalf("%s: expected deterministic ErrLimit, got %v", name, err)
+				}
+				if elapsed := time.Since(start); elapsed > time.Second {
+					t.Fatalf("%s took too long: %s", name, elapsed)
+				}
+			})
+		}
+	})
+
+	t.Run("chained regexMatch calls inside one action hit deterministic ErrLimit via tick charging", func(t *testing.T) {
+		var calls strings.Builder
+		calls.WriteString(`{{ $s := repeat 4096 "a" }}{{ if or`)
+		for range 100 {
+			calls.WriteString(` (regexMatch "a{0,240}b" $s)`)
+		}
+		calls.WriteString(` }}yes{{ end }}`)
+		tt, err := New("", calls.String(), "", PackageFunctions(false))
+		if err != nil {
+			t.Fatal(err)
+		}
+		start := time.Now()
+		_, err = NewPackageRenderer().RenderToText(tt, map[string]interface{}{})
+		if err == nil || !errors.Is(err, ErrLimit) {
+			t.Fatalf("chained regexMatch: expected deterministic ErrLimit, got %v", err)
+		}
+		if elapsed := time.Since(start); elapsed > 2*time.Second {
+			t.Fatalf("chained regexMatch took too long (%s), expected prompt step limit", elapsed)
+		}
+	})
+
+	t.Run("empty-subject compile loop and Unicode class amplification hit deterministic ErrLimit", func(t *testing.T) {
+		ttUnicode, err := New("", `{{ regexMatch .pat "" }}`, "", PackageFunctions(false))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := NewPackageRenderer().RenderToText(ttUnicode, map[string]interface{}{
+			"pat": "[" + strings.Repeat(`\pL`, 100) + "]",
+		}); err == nil || !errors.Is(err, ErrLimit) {
+			t.Fatalf("expected ErrLimit on Unicode property class amplification, got %v", err)
+		}
+		if _, err := NewPackageRenderer().RenderToText(ttUnicode, map[string]interface{}{
+			"pat": "(?i)[" + strings.Repeat("B-\U0001e943", 100) + "]",
+		}); err == nil || !errors.Is(err, ErrLimit) {
+			t.Fatalf("expected ErrLimit on case-folded wide range amplification, got %v", err)
+		}
+		if _, err := NewPackageRenderer().RenderToText(ttUnicode, map[string]interface{}{
+			"pat": "[0-[:](?i)[" + strings.Repeat("B-\U0001e943", 100) + "]:]",
+		}); err == nil || !errors.Is(err, ErrLimit) {
+			t.Fatalf("expected ErrLimit on range-bracket (?i) bypass, got %v", err)
+		}
+
+		ttLoop, err := New("", `{{ range until 24000 }}{{ $_ := regexMatch "a{0,240}b" "" }}{{ end }}`, "", PackageFunctions(false))
+		if err != nil {
+			t.Fatal(err)
+		}
+		start := time.Now()
+		_, err = NewPackageRenderer().RenderToText(ttLoop, map[string]interface{}{})
+		if err == nil || !errors.Is(err, ErrLimit) {
+			t.Fatalf("empty-subject compile loop: expected deterministic ErrLimit, got %v", err)
+		}
+		if elapsed := time.Since(start); elapsed > 2*time.Second {
+			t.Fatalf("empty-subject compile loop took too long (%s)", elapsed)
+		}
+	})
+
+	t.Run("legitimate regexMatch and regexReplaceAll succeed under Tier 2 budgets", func(t *testing.T) {
+		tt, err := New("", `{{ regexMatch "^[0-9a-f]{128}$" .hex }}:{{ regexMatch "^.{0,255}$" .lbl }}:{{ regexReplaceAll "[0-9]+" "v12-r34" "X" }}`, "", PackageFunctions(false))
+		if err != nil {
+			t.Fatal(err)
+		}
+		out, err := NewPackageRenderer().RenderToText(tt, map[string]interface{}{
+			"hex": strings.Repeat("a", 128),
+			"lbl": strings.Repeat("x", 255),
+		})
+		if err != nil {
+			t.Fatalf("legitimate regex template failed: %v", err)
+		}
+		if out != "true:true:vX-rX" {
+			t.Fatalf("got %q, want true:true:vX-rX", out)
+		}
+	})
+}

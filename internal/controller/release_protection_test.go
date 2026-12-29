@@ -29,6 +29,7 @@ import (
 	"time"
 
 	sourcev1 "github.com/fluxcd/source-controller/api/v1"
+	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -670,4 +671,67 @@ func TestRedirectInsecureFlipClearsStaleProtection(t *testing.T) {
 			t.Fatalf("stale PrintProtected %v remained in etcd during OCIRepository patch(es)", staleSeen)
 		}
 	})
+}
+
+func TestSuspendedReleaseDoesNotMutateOwnedClaimsOrExitSuspended(t *testing.T) {
+	bed := newReleaseTestbed(t, claimPackage, `{"db": {"provisioner": "postgresql", "requirements": {"dbName": "hive"}}}`, "", withConnectionsGate)
+	// First reconcile creates the owned Claim and enters WAIT_CLAIM.
+	bed.reconcile(t)
+	claimKey := types.NamespacedName{Namespace: "apps", Name: "demo-db"}
+	before := &kv1alpha1.Claim{}
+	if err := bed.client.Get(context.Background(), claimKey, before); err != nil {
+		t.Fatalf("expected owned Claim before suspend: %v", err)
+	}
+
+	// Suspend the Release and stage conflicting claim target + requirements edits plus a second claim.
+	changeRelease(t, bed, func(r *kv1alpha1.Release) {
+		r.Spec.Suspended = true
+		r.Spec.Parameters = &apiextensionsv1.JSON{
+			Raw: []byte(`{"db": {"provisioner": "mysql", "requirements": {"dbName": "other"}}, "examples": {"provisioner": "postgresql"}}`),
+		}
+	})
+	claimMutated := false
+	bed.reconciler.Client = interceptor.NewClient(bed.client, interceptor.Funcs{
+		Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+			if _, ok := obj.(*kv1alpha1.Claim); ok {
+				claimMutated = true
+			}
+			return c.Create(ctx, obj, opts...)
+		},
+		Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+			if _, ok := obj.(*kv1alpha1.Claim); ok {
+				claimMutated = true
+			}
+			return c.Patch(ctx, obj, patch, opts...)
+		},
+		Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+			if _, ok := obj.(*kv1alpha1.Claim); ok {
+				claimMutated = true
+			}
+			return c.Delete(ctx, obj, opts...)
+		},
+	})
+
+	got := bed.reconcile(t)
+	if got.err != nil {
+		t.Fatalf("suspended reconcile failed: %v", got.err)
+	}
+	if claimMutated {
+		t.Fatal("suspended Release created, patched, or deleted an owned Claim")
+	}
+	rel := demoRelease(t, bed)
+	if rel.Status.Phase != kv1alpha1.ReleasePhaseSuspended {
+		t.Fatalf("phase = %q, want SUSPENDED (must not exit into WAIT_CLAIM/WAIT_ICNX)", rel.Status.Phase)
+	}
+	if rel.Status.ProtectedGeneration != rel.Generation || rel.Status.PrintProtected != "-" {
+		t.Fatalf("suspended Release must still record protection: print=%q protGen=%d gen=%d",
+			rel.Status.PrintProtected, rel.Status.ProtectedGeneration, rel.Generation)
+	}
+	after := &kv1alpha1.Claim{}
+	if err := bed.client.Get(context.Background(), claimKey, after); err != nil {
+		t.Fatalf("existing owned Claim vanished during suspended reconcile: %v", err)
+	}
+	if after.Spec.Target.Provisioner != "postgresql" {
+		t.Fatalf("existing Claim target changed while suspended: got %q, want postgresql", after.Spec.Target.Provisioner)
+	}
 }

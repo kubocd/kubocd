@@ -91,7 +91,9 @@
   with the validator's JSON Reference semantics, including percent-encoded pointers, within `1024` expansions and
   `10000` expanded nodes). Cyclic references (including `$ref: "#"`), external `$ref`, `$recursiveRef`, `$dynamicRef`,
   unknown `$schema` URIs, re-anchoring `$id`/`id` values, `format: "regex"`, `pattern` / `patternProperties` regular
-  expressions exceeding `4096` bytes or `2048` compiled instructions (maximum `128` regexes per schema), and KuboCD
+  expressions exceeding `4096` bytes, `16` Unicode property classes, or `600` compiled instructions (maximum `128`
+  regexes, `16` `patternProperties`, and `8192` total compiled instructions per schema including `$ref` expansions,
+  plus schema-guided validation regex work caps), and KuboCD
   markers on or under a `$ref`-bearing schema object or inside a referenced subtree are rejected. YAML manifest and
   `Chart.yaml` decoding fail closed on alias amplification, excessive nesting depth, and node limits, and chart `.tgz`
   archives must share a single top-level chart directory. Generated Flux `OCIRepository`, `HelmRepository`, and
@@ -153,7 +155,8 @@
 - Removed and disabled package modules uninstall their owned `HelmRelease`s in reverse `dependsOn` order under strict
   `IsControlledBy` and UID preconditions, holding `WAIT_HREL` until gone.
 - Package template functions keep intrinsic caps on `repeat`, `until`, `seq`, `indent`, `set`, `toYaml`, `toJson`,
-  `html`, `js`, `urlquery`, and regular expressions (at most `2048` compiled instructions), and `Release.status.usage`
+  `html`, `js`, `urlquery`, and regular expressions (at most `600` compiled instructions, `16` Unicode property classes,
+  bounded execution work, and proportional step-budget charging on `regexMatch` and `regexReplaceAll`), and `Release.status.usage`
   and `printDescription` are bounded in size. `RoleStore` lookups cost `O(1)` in the requester namespace and
   `O(|trustedRoleNamespaces|)` across namespaces, `Context` parent graphs fail fatally on cycles and are bounded to a
   depth of `32` and `256` nodes (recoverable errors), and `ClusterContract` schemas and CEL expressions are
