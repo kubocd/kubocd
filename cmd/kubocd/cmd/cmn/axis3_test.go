@@ -290,3 +290,73 @@ func TestUpdateChartDependenciesSurfacesRedactedFailureOutput(t *testing.T) {
 		}
 	}
 }
+
+func TestGitPolicyRejectsMalformedUserinfoAndSanitizesDottedMultiAt(t *testing.T) {
+	t.Setenv("GITHUB_TOKEN", "")
+	t.Setenv("KCD_GIT_TOKEN_HOSTS", "")
+
+	// 1. newGitCredentialPolicy rejects malformed/multi-@ userinfo upfront (no outbound DNS/HTTP or TLS-gate bypass).
+	for _, bad := range []string{
+		"https://eyJhbGci.eyJzdWI.sig#sec@github.com",
+		"http://eyJhbGci.eyJzdWI.sig#sec@github.com",
+		"https://user:123/sec@github.com/org/repo.git",
+		"https://user:p@ss.word#sec@github.com/org/repo.git",
+		"https://user:p@ss.word?sec@github.com/org/repo.git",
+		"https://user:p@ss.word/w@github.com/org/repo.git",
+		"ssh://git:p@ss.word/w@github.com/org/repo.git",
+	} {
+		if _, err := newGitCredentialPolicy(bad); err == nil {
+			t.Errorf("newGitCredentialPolicy(%q) succeeded, want rejection", bad)
+		}
+	}
+
+	// 2. Benign unauthenticated @-in-path/query and passwordless ssh:// URLs remain allowed.
+	for _, okURL := range []string{
+		"https://git.test/team@work/repo.git",
+		"https://charts.example.invalid?owner=dev@work",
+		"ssh://git@gitlab.example.invalid/team@corp.invalid/repo.git",
+	} {
+		if _, err := newGitCredentialPolicy(okURL); err != nil {
+			t.Errorf("newGitCredentialPolicy(%q) rejected benign URL: %v", okURL, err)
+		}
+	}
+
+	// 3. stripURLCredentialsAndQuery (SanitizePackageURLCredentials) fails closed on dotted double-@ passwords.
+	for _, leaky := range []string{
+		"https://user:p@ss.word/w@github.com/org/repo.git",
+		"ssh://git:p@ss.word/w@github.com/org/repo.git",
+		"https://user:p@ss.word/w?sec@github.com/org/repo.git",
+		"https://user:p@ss.word/w#sec@github.com/org/repo.git",
+	} {
+		got := stripURLCredentialsAndQuery(leaky)
+		if got != "<redacted-url>" || strings.Contains(got, "ss.word") {
+			t.Errorf("stripURLCredentialsAndQuery(%q) = %q, want <redacted-url>", leaky, got)
+		}
+	}
+	const safeHTTPS = "https://gitlab.example.invalid/team@corp.invalid/repo.git"
+	if got := stripURLCredentialsAndQuery(safeHTTPS); got != safeHTTPS {
+		t.Errorf("stripURLCredentialsAndQuery damaged benign URL: %q", got)
+	}
+	const safeSSH = "ssh://git@gitlab.example.invalid/team@corp.invalid/repo.git"
+	if got := stripURLCredentialsAndQuery(safeSSH); got != safeSSH {
+		t.Errorf("stripURLCredentialsAndQuery damaged benign SSH URL: %q", got)
+	}
+}
+
+func TestUpdateChartDependenciesSeedsIsolatedRegistryAndDockerConfigs(t *testing.T) {
+	bin := t.TempDir()
+	script := "#!/bin/sh\n" +
+		"set -eu\n" +
+		"[ -n \"${HELM_REGISTRY_CONFIG:-}\" ] && [ -f \"$HELM_REGISTRY_CONFIG\" ]\n" +
+		"[ -n \"${DOCKER_CONFIG:-}\" ] && [ -f \"$DOCKER_CONFIG/config.json\" ]\n" +
+		"grep -q '\"invalid.invalid\"' \"$HELM_REGISTRY_CONFIG\"\n" +
+		"grep -q '\"invalid.invalid\"' \"$DOCKER_CONFIG/config.json\"\n" +
+		"exit 0\n"
+	if err := os.WriteFile(filepath.Join(bin, "helm"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	if err := updateChartDependencies(t.TempDir()); err != nil {
+		t.Fatalf("updateChartDependencies did not seed isolated registry/docker auth configs: %v", err)
+	}
+}

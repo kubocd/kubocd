@@ -19,7 +19,9 @@ package misc
 
 import (
 	"errors"
+	"strings"
 	"testing"
+	"time"
 
 	yamlv2 "go.yaml.in/yaml/v2"
 	"sigs.k8s.io/yaml"
@@ -99,5 +101,146 @@ func TestJSONKeyIsTheKeyOfSigsYAML(t *testing.T) {
 				t.Errorf("%s: jsonKey converts %#v", key, typedKey)
 			}
 		}
+	}
+}
+
+func TestCheckYAMLKeysPrecheckRejectsNodeBombsAndPreservesLegitimateYAML(t *testing.T) {
+	t.Run("rejects 4 MiB flow map bomb promptly before yaml.v3 unmarshal", func(t *testing.T) {
+		doc := []byte("{" + strings.Repeat("a,", 1500000) + "a}")
+		start := time.Now()
+		err := CheckYAMLKeys(doc)
+		if !errors.Is(err, ErrYAMLTooManyNodes) {
+			t.Fatalf("expected ErrYAMLTooManyNodes, got %v", err)
+		}
+		if elapsed := time.Since(start); elapsed > 200*time.Millisecond {
+			t.Fatalf("flow bomb rejection took too long: %s", elapsed)
+		}
+	})
+
+	t.Run("rejects apostrophe-preceded flow bomb and deep inline sequences", func(t *testing.T) {
+		apostropheBomb := []byte("msg: it's fine\nbomb: {" + strings.Repeat("a,", maxYAMLNodes+5) + "a}\n")
+		if err := CheckYAMLKeys(apostropheBomb); !errors.Is(err, ErrYAMLTooManyNodes) {
+			t.Fatalf("apostrophe-preceded flow bomb: expected ErrYAMLTooManyNodes, got %v", err)
+		}
+		deepSeq := []byte(strings.Repeat("- ", maxYAMLDepth+2) + "x\n")
+		if err := CheckYAMLKeys(deepSeq); !errors.Is(err, ErrYAMLTooDeep) {
+			t.Fatalf("deep inline sequence: expected ErrYAMLTooDeep, got %v", err)
+		}
+		deepFlow := []byte(strings.Repeat("[", maxYAMLDepth+2) + strings.Repeat("]", maxYAMLDepth+2))
+		if err := CheckYAMLKeys(deepFlow); !errors.Is(err, ErrYAMLTooDeep) {
+			t.Fatalf("deep flow sequence: expected ErrYAMLTooDeep, got %v", err)
+		}
+	})
+
+	t.Run("accepts large block scalar PEM cert, tagged/anchored keys, and valid JSON flow maps", func(t *testing.T) {
+		var block strings.Builder
+		block.WriteString("items:\n  - cert: |\n      -----BEGIN CERTIFICATE-----\n")
+		for range 12000 {
+			block.WriteString("      MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA7p0v9k3m2n1p0q2r3s4t\n")
+		}
+		block.WriteString("      -----END CERTIFICATE-----\n")
+		block.WriteString("    tags: a,b,c\n")
+		block.WriteString("    url: https://example.com:8443/path#frag\n")
+		block.WriteString("    quoted: \"{a,b,c,d}\"\n")
+		block.WriteString("    json: {\"k1\":1,\"k2\" :2}\n")
+		if err := CheckYAMLKeys([]byte(block.String())); err != nil {
+			t.Fatalf("legitimate YAML with large PEM block scalar rejected: %v", err)
+		}
+		for name, doc := range map[string]string{
+			"tagged_key":   "a:\n  !!str k: |\n" + strings.Repeat("   hello world\n", 1000),
+			"anchored_key": "a:\n  &myanchor k: |\n" + strings.Repeat("   hello world\n", 1000),
+		} {
+			if err := CheckYAMLKeys([]byte(doc)); err != nil {
+				t.Fatalf("legitimate %s YAML rejected: %v", name, err)
+			}
+		}
+	})
+}
+
+func TestCheckYAMLKeysPrecheckZeroSkipRejectsAllParserDifferentials(t *testing.T) {
+	bomb := "{" + strings.Repeat("a,", maxRawYAMLIndicators+5) + "a}"
+	for name, doc := range map[string][]byte{
+		"cr_comment":              []byte("#\r" + bomb),
+		"nel_comment":             []byte("#\xc2\x85" + bomb),
+		"ls_comment":              []byte("#\xe2\x80\xa8" + bomb),
+		"ps_comment":              []byte("#\xe2\x80\xa9" + bomb),
+		"utf8_bom":                append([]byte{0xef, 0xbb, 0xbf}, []byte(bomb)...),
+		"compact_flow_key_block":  []byte("- [a]: |1\n  b: " + bomb),
+		"compact_flow_key_lines":  []byte("- [a]: |\n" + strings.Repeat("  a:\n", maxRawYAMLIndicators+5)),
+		"anchored_key_lines":      []byte("    &a: |\n" + strings.Repeat("    a:\n", maxRawYAMLIndicators+5)),
+		"plain_cont_double_quote": []byte("a: x\n  \"\nb: " + bomb + "\n"),
+		"plain_cont_single_quote": []byte("a: x\n  '\nb: " + bomb + "\n"),
+		"plain_cont_pipe":         []byte("a: x\n  |\nb: " + bomb + "\n"),
+		"plain_cont_gt":           []byte("a: x\n  >\nb: " + bomb + "\n"),
+		"nextline_block_scalar":   []byte("a:\n  |\nb: " + bomb + "\n"),
+		"blank_indent_block":      []byte("a: |\n    \nb: " + bomb + "\n"),
+	} {
+		t.Run("rejects_"+name, func(t *testing.T) {
+			start := time.Now()
+			err := CheckYAMLKeys(doc)
+			if !errors.Is(err, ErrYAMLTooManyNodes) {
+				t.Fatalf("%s: expected ErrYAMLTooManyNodes, got %v", name, err)
+			}
+			if elapsed := time.Since(start); elapsed > 200*time.Millisecond {
+				t.Fatalf("%s took too long: %s", name, elapsed)
+			}
+		})
+	}
+
+	t.Run("rejects UTF-16 BOM and NUL bytes", func(t *testing.T) {
+		if err := CheckYAMLKeys([]byte{0xff, 0xfe, 'a', 0, ':', 0, ' ', 0, '1', 0}); err == nil {
+			t.Fatal("expected UTF-16LE YAML to be rejected")
+		}
+		if err := CheckYAMLKeys([]byte("a: 1\x00")); err == nil {
+			t.Fatal("expected NUL byte YAML to be rejected")
+		}
+	})
+
+	t.Run("accepts multiline plain scalar with leading bracket or apostrophe before PEM block", func(t *testing.T) {
+		var sb strings.Builder
+		sb.WriteString("notes: see section\n  [appendix A\n  '90s style\ncert: |\n")
+		for range 5000 {
+			sb.WriteString("  MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA7p0v9k3m2n1p0q2r3s4t\n")
+		}
+		if err := CheckYAMLKeys([]byte(sb.String())); err != nil {
+			t.Fatalf("valid multiline plain scalar + block scalar rejected: %v", err)
+		}
+	})
+}
+
+func TestCheckYAMLKeysWithLimitBoundsAliasesAndHTMLEscaping(t *testing.T) {
+	// 1. Alias expansion past explicit manifest limit is rejected with ErrYAMLTooManyNodes.
+	aliasDoc := "a: &x " + strings.Repeat("v", 2048) + "\nitems:\n" + strings.Repeat("  - *x\n", 100)
+	if _, err := CheckYAMLKeysWithLimit([]byte(aliasDoc), 64<<10); !errors.Is(err, ErrYAMLTooManyNodes) {
+		t.Fatalf("expected alias expansion > 64 KiB to fail with ErrYAMLTooManyNodes, got %v", err)
+	}
+
+	// 2. '<' HTML-escape 6x amplification is accounted for in DecodedBytes and rejected.
+	ltDoc := "a: &x " + strings.Repeat("<", 4000) + "\nitems:\n" + strings.Repeat("  - *x\n", 10)
+	if _, err := CheckYAMLKeysWithLimit([]byte(ltDoc), 100000); !errors.Is(err, ErrYAMLTooManyNodes) {
+		t.Fatalf("expected '<' 6x JSON-escape alias expansion to fail with ErrYAMLTooManyNodes, got %v", err)
+	}
+
+	// 3. Valid mapping, empty doc, and top-level sequence report exact RootIsMapping/RootIsEmpty/DecodedBytes.
+	mapStats, err := CheckYAMLKeysWithLimit([]byte("k: hello\nn: 1\n"), 4096)
+	if err != nil || !mapStats.RootIsMapping || mapStats.RootIsEmpty || mapStats.DecodedBytes < 7 {
+		t.Fatalf("valid mapping stats=%+v err=%v", mapStats, err)
+	}
+	emptyStats, err := CheckYAMLKeysWithLimit([]byte("# comment only\n"), 4096)
+	if err != nil || !emptyStats.RootIsEmpty || emptyStats.RootIsMapping {
+		t.Fatalf("empty doc stats=%+v err=%v", emptyStats, err)
+	}
+	seqStats, err := CheckYAMLKeysWithLimit([]byte("- a\n- b\n"), 4096)
+	if err != nil || seqStats.RootIsMapping || seqStats.RootIsEmpty {
+		t.Fatalf("sequence doc stats=%+v err=%v", seqStats, err)
+	}
+
+	// 4. !!binary scalar JSON \u0000 expansion (up to 4.5x) is accounted for against limit.
+	binBomb := "b: !!binary " + strings.Repeat("A", 16000) + "\n"
+	if _, err := CheckYAMLKeysWithLimit([]byte(binBomb), 64<<10); !errors.Is(err, ErrYAMLTooManyNodes) {
+		t.Fatalf("expected !!binary expansion > 64 KiB to fail with ErrYAMLTooManyNodes, got %v", err)
+	}
+	if _, err := CheckYAMLKeysWithLimit([]byte("b: !!binary SGVsbG8=\n"), 4096); err != nil {
+		t.Fatalf("expected small valid !!binary scalar to succeed, got %v", err)
 	}
 }

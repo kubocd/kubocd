@@ -49,7 +49,7 @@ const (
 	defaultWebhookReadHeaderTO    = 5 * time.Second
 	defaultWebhookReadTimeout     = 15 * time.Second
 	defaultWebhookWriteTimeout    = 15 * time.Second
-	defaultWebhookIdleTimeout     = 60 * time.Second
+	defaultWebhookIdleTimeout     = 15 * time.Second
 	defaultWebhookMaxHeaderBytes  = 1 << 20
 	releaseWebhookValidatePath    = "/validate-kubocd-kubotal-io-v1alpha1-release"
 	contextWebhookValidatePath    = "/validate-kubocd-kubotal-io-v1alpha1-context"
@@ -443,7 +443,7 @@ func buildWebhookMetricsServer(cfg webhookServerConfig) (metricsserver.Server, *
 	return metricsSrv, metricsCertWatcher, nil
 }
 
-func newWebhookMux(maxBodyBytes int64, logger logr.Logger) *http.ServeMux {
+func newWebhookMux(maxBodyBytes int64, logger logr.Logger) http.Handler {
 	releaseHandler := admission.WithValidator(
 		scheme,
 		webhookkubocdv1alpha1.NewReleaseCustomValidator(logger.WithName("release-webhook-validator")),
@@ -455,16 +455,25 @@ func newWebhookMux(maxBodyBytes int64, logger logr.Logger) *http.ServeMux {
 	mux := http.NewServeMux()
 	mux.Handle(releaseWebhookValidatePath, limitRequestBody(releaseHandler, maxBodyBytes))
 	mux.Handle(contextWebhookValidatePath, limitRequestBody(contextHandler, maxBodyBytes))
-	return mux
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != releaseWebhookValidatePath && r.URL.Path != contextWebhookValidatePath {
+			w.Header().Set("Connection", "close")
+			http.NotFound(w, r)
+			return
+		}
+		mux.ServeHTTP(w, r)
+	})
 }
 
 func limitRequestBody(next http.Handler, maxBytes int64) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
+			w.Header().Set("Connection", "close")
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 			return
 		}
 		if r.ContentLength > maxBytes {
+			w.Header().Set("Connection", "close")
 			http.Error(w, "request body too large", http.StatusRequestEntityTooLarge)
 			return
 		}

@@ -1,8 +1,10 @@
 
 {{- $np := .Values.networkPolicies | default dict }}
+{{- $npEnabled := eq (include "kubocd.controller.networkPolicies.enabled" .) "true" }}
+{{- $controllerEnabled := eq (include "kubocd.controller.enabled" .) "true" }}
+{{- $metricsEnabled := eq (include "kubocd.controller.metrics.enabled" .) "true" }}
 {{- $fluxNamespace := $np.fluxNamespace | default "flux-system" }}
-{{- $metrics := .Values.controller.metrics | default dict }}
-{{ if $np.enabled }}
+{{ if $npEnabled }}
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -16,7 +18,7 @@ spec:
         - podSelector: {}
         - namespaceSelector:
             matchLabels:
-              kubernetes.io/metadata.name: {{ .Release.Namespace }}
+              kubernetes.io/metadata.name: {{ .Release.Namespace | quote }}
           podSelector:
             matchLabels:
               {{- include "kubocd.controller.selectorLabels" . | nindent 14 }}
@@ -32,7 +34,7 @@ spec:
   policyTypes:
     - Ingress
 {{ end }}
-{{ if and $np.enabled .Values.controller.enabled }}
+{{ if and $npEnabled $controllerEnabled }}
 ---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
@@ -61,7 +63,7 @@ spec:
       ports:
         - port: 9090
           protocol: TCP
-    {{- if $metrics.enabled }}
+    {{- if $metricsEnabled }}
     - ports:
         - port: 8443
           protocol: TCP

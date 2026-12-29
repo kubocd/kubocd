@@ -70,6 +70,10 @@ const ContextPhaseError = ContextPhase("ERROR")
 type ContextStatus struct {
 	Phase ContextPhase `json:"phase"`
 
+	// ObservedGeneration is the metadata.generation most recently reconciled into status.
+	// +kubebuilder:validation:Optional
+	ObservedGeneration int64 `json:"observedGeneration,omitempty"`
+
 	// Parents is a string to list our parents. Not technically used, but intended to be displayed
 	// as printcolumn
 	Parents string `json:"parents,omitempty"`
@@ -95,6 +99,14 @@ type Context struct {
 
 	Spec   ContextSpec   `json:"spec,omitempty"`
 	Status ContextStatus `json:"status,omitempty"`
+}
+
+// IsReady reports whether the Context is READY for its current spec generation and not terminating.
+func (c *Context) IsReady() bool {
+	return c != nil &&
+		c.DeletionTimestamp.IsZero() &&
+		c.Status.Phase == ContextPhaseReady &&
+		c.Status.ObservedGeneration == c.Generation
 }
 
 // AllowsNamespace reports whether consumerNamespace is permitted to read this Context.

@@ -37,7 +37,6 @@ import (
 	"k8s.io/apimachinery/pkg/util/validation"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
-	"sigs.k8s.io/yaml"
 )
 
 // +kubebuilder:rbac:groups=helm.toolkit.fluxcd.io,resources=helmreleases,verbs=get;list;watch;create;patch;delete
@@ -339,6 +338,9 @@ func helmReleaseReconcileError(err error, defaultReason string) ReconcileError {
 	if errors.Is(err, kubopackage.ErrNamespaceBoundary) {
 		return NewReconcileError(err, true, "NamespaceBoundary")
 	}
+	if errors.Is(err, errSpecPatchInvalid) {
+		return NewReconcileError(err, true, defaultReason)
+	}
 	return NewReconcileError(err, false, defaultReason)
 }
 
@@ -584,7 +586,7 @@ func helmReleaseSpec(
 				if override == nil {
 					override = &release.Spec.ModuleOverrides[idx]
 				} else {
-					return nil, fmt.Errorf("override for module '%s' defined twice", module.Name)
+					return nil, fmt.Errorf("%w: override for module '%s' defined twice", errSpecPatchInvalid, module.Name)
 				}
 			}
 		}
@@ -603,7 +605,7 @@ func helmReleaseSpec(
 			var err error
 			spec, err = Merge(spec, override.SpecPatch)
 			if err != nil {
-				return nil, fmt.Errorf("failed to merge spec patch for module '%s': %w", module.Name, err)
+				return nil, fmt.Errorf("%w: failed to merge spec patch for module '%s': %w", errSpecPatchInvalid, module.Name, err)
 			}
 		}
 		if override.Timeout != nil && override.Timeout.Duration > 0 {
@@ -617,22 +619,25 @@ func helmReleaseSpec(
 }
 
 var (
-	errUndefinedField = errors.New("a field that HelmRelease does not define")
-	errWrongValue     = errors.New("a value of the wrong type or format")
+	errUndefinedField   = errors.New("a field that HelmRelease does not define")
+	errWrongValue       = errors.New("a value of the wrong type or format")
+	errSpecPatchInvalid = errors.New("invalid specPatch")
 )
 
 // decodeHelmReleaseSpec decodes spec into target, rejecting the fields that
 // HelmRelease does not define. Its error is a category: the decoder message
 // quotes the field or the value at fault.
 func decodeHelmReleaseSpec(spec map[string]interface{}, target *fluxv2.HelmReleaseSpec) error {
-	specTxt, err := yaml.Marshal(spec)
+	specJSON, err := json.Marshal(spec)
 	if err != nil {
 		return errWrongValue
 	}
-	if yaml.UnmarshalStrict(specTxt, target) == nil {
+	strict := json.NewDecoder(bytes.NewReader(specJSON))
+	strict.DisallowUnknownFields()
+	if strict.Decode(target) == nil {
 		return nil
 	}
-	if yaml.Unmarshal(specTxt, &fluxv2.HelmReleaseSpec{}) == nil {
+	if json.Unmarshal(specJSON, &fluxv2.HelmReleaseSpec{}) == nil {
 		return errUndefinedField
 	}
 	return errWrongValue
@@ -644,11 +649,10 @@ func decodeHelmReleaseSpec(spec map[string]interface{}, target *fluxv2.HelmRelea
 // for the others what a new HelmRelease gets. spec.suspend stays as found when
 // spec does not set it, as flux suspend sets it on the HelmRelease itself.
 func retainedSpec(existing *fluxv2.HelmReleaseSpec, spec map[string]interface{}) *fluxv2.HelmReleaseSpec {
-	specTxt, err := yaml.Marshal(spec)
-	if err != nil {
+	if existing == nil || reflect.ValueOf(*existing).IsZero() {
 		return &fluxv2.HelmReleaseSpec{}
 	}
-	specJSON, err := yaml.YAMLToJSON(specTxt)
+	specJSON, err := json.Marshal(spec)
 	if err != nil {
 		return &fluxv2.HelmReleaseSpec{}
 	}
@@ -665,13 +669,30 @@ func retainedSpec(existing *fluxv2.HelmReleaseSpec, spec map[string]interface{})
 	kept := existing.DeepCopy()
 	suspend := kept.Suspend
 	keepSetFields(reflect.ValueOf(kept).Elem(), object)
-	if len(fieldKeys(object, "suspend")) == 0 {
+	if !hasFieldKey(object, "suspend") {
 		kept.Suspend = suspend
 	}
 	return kept
 }
 
 var jsonUnmarshaler = reflect.TypeFor[json.Unmarshaler]()
+
+func needsRecursiveRetention(v reflect.Value) bool {
+	if v.CanAddr() && v.Addr().Type().Implements(jsonUnmarshaler) {
+		return false
+	}
+	switch v.Kind() {
+	case reflect.Pointer:
+		if v.IsNil() {
+			return false
+		}
+		return needsRecursiveRetention(v.Elem())
+	case reflect.Struct, reflect.Map, reflect.Slice, reflect.Array:
+		return true
+	default:
+		return false
+	}
+}
 
 // keepSetFields zeroes, in v, what tree does not set, tree being the JSON that
 // encoding/json decodes into v: a field or a map key that tree lacks. A value
@@ -693,16 +714,25 @@ func keepSetFields(v reflect.Value, tree interface{}) {
 			return
 		}
 		for _, field := range jsonFields(v) {
+			if field.value.IsZero() {
+				continue
+			}
+			if !needsRecursiveRetention(field.value) {
+				if !hasFieldKey(object, field.name) {
+					field.value.SetZero()
+				}
+				continue
+			}
 			keys := fieldKeys(object, field.name)
 			if len(keys) == 0 {
 				field.value.SetZero()
 				continue
 			}
-			tree := object[keys[0]]
+			merged := object[keys[0]]
 			for _, key := range keys[1:] {
-				tree = unionTree(tree, object[key])
+				merged = mergeUnionTree(merged, object[key])
 			}
-			keepSetFields(field.value, tree)
+			keepSetFields(field.value, merged)
 		}
 	case reflect.Map:
 		object, ok := tree.(map[string]interface{})
@@ -725,42 +755,49 @@ func keepSetFields(v reflect.Value, tree interface{}) {
 	}
 }
 
-// unionTree returns a tree that sets what a or b sets, for two members of an
-// object that encoding/json decodes into the same field, one after the other.
-// A value other than an object or a list keeps the field whole.
-func unionTree(a, b interface{}) interface{} {
+// mergeUnionTree merges b into a in place so folding N case-colliding keys stays
+// O(N) total work instead of cloning the accumulator on every key. Because the
+// tree is freshly decoded inside retainedSpec, subtrees are never aliased.
+func mergeUnionTree(a, b interface{}) interface{} {
 	aObject, aIsObject := a.(map[string]interface{})
 	bObject, bIsObject := b.(map[string]interface{})
 	if aIsObject && bIsObject {
-		union := make(map[string]interface{}, len(aObject)+len(bObject))
-		for key, value := range aObject {
-			union[key] = value
+		if aObject == nil {
+			return bObject
 		}
 		for key, value := range bObject {
-			if former, ok := union[key]; ok {
-				value = unionTree(former, value)
+			if former, ok := aObject[key]; ok {
+				value = mergeUnionTree(former, value)
 			}
-			union[key] = value
+			aObject[key] = value
 		}
-		return union
+		return aObject
 	}
 	aList, aIsList := a.([]interface{})
 	bList, bIsList := b.([]interface{})
 	if aIsList && bIsList {
-		union := make([]interface{}, max(len(aList), len(bList)))
-		for i := range union {
-			switch {
-			case i < len(aList) && i < len(bList):
-				union[i] = unionTree(aList[i], bList[i])
-			case i < len(aList):
-				union[i] = aList[i]
-			default:
-				union[i] = bList[i]
-			}
+		common := min(len(aList), len(bList))
+		for i := 0; i < common; i++ {
+			aList[i] = mergeUnionTree(aList[i], bList[i])
 		}
-		return union
+		if len(bList) > len(aList) {
+			aList = append(aList, bList[len(aList):]...)
+		}
+		return aList
 	}
 	return nil
+}
+
+func hasFieldKey(object map[string]interface{}, name string) bool {
+	if _, exact := object[name]; exact {
+		return true
+	}
+	for key := range object {
+		if strings.EqualFold(key, name) {
+			return true
+		}
+	}
+	return false
 }
 
 // fieldKeys returns the keys of object that encoding/json decodes into the

@@ -165,7 +165,7 @@
   it only when `webhook.metrics.enabled && webhook.metrics.secured`), fixes `cert-manager.io/inject-ca-from` to
   reference `kubocd.webhook.certificateName` instead of `kubocd.webhook.secretName`, and runs a standalone TLS 1.2+
   server (`--webhookBindAddress`, default `:9443`) with `certwatcher` hot-reload, 4 MiB request body cap, and bounded
-  HTTP timeouts (`5s/15s/15s/60s`).
+  HTTP timeouts (`5s/15s/15s/15s`).
 - `kubocd` CLI hardens `package` and `render`: strips URL credentials from published manifests (keeping the non-secret
   `git@` user of `ssh://` URLs), enforces `.git` and `.helmignore` filtering on local charts, rejects chart
   `name-version.tgz` SHA-256 collisions, unifies archive reading on `internal/archiveio` (accepting PAX global headers),

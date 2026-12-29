@@ -348,4 +348,26 @@ func TestPackageGroomEnforcesTemplateHeaderAndExpansionCaps(t *testing.T) {
 			t.Fatalf("expected CacheWeight to account expanded templateHeader ASTs, got %d", got)
 		}
 	})
+
+	t.Run("cumulative AST nodes are capped and headerless AST weight is accounted in CacheWeight", func(t *testing.T) {
+		pck := newMinimal()
+		// 12,000 {{.}} actions (~60 KiB header) = ~36,000 AST nodes per template;
+		// 4 usage templates + package templates exceed MaxPackageASTNodes (100,000) well before 4 MiB source bytes.
+		pck.TemplateHeader = strings.Repeat("{{.}}", 12000)
+		pck.Usage = map[string]KcdTemplateString{"a": "1", "b": "2", "c": "3", "d": "4"}
+		if err := pck.Groom(nil, tmpl.PackageFunctions(false)); err == nil ||
+			!strings.Contains(err.Error(), "AST node limit") {
+			t.Fatalf("expected cumulative AST node limit rejection, got %v", err)
+		}
+
+		headerless := newMinimal()
+		headerless.Description = KcdTemplateString(strings.Repeat("{{.}}", 2000))
+		container := &PckContainer{}
+		if err := container.SetPackage(headerless, &Status{}, "0.1.0@sha256:0123456789abcdef", nil, tmpl.PackageFunctions(false)); err != nil {
+			t.Fatalf("valid headerless package rejected: %v", err)
+		}
+		if got := container.CacheWeight(10000); got < 10000+2000*3*256 {
+			t.Fatalf("expected headerless CacheWeight to account AST nodes, got %d", got)
+		}
+	})
 }

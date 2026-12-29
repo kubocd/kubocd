@@ -1,6 +1,9 @@
 
+{{- $controllerEnabled := eq (include "kubocd.controller.enabled" .) "true" }}
+{{- $metricsEnabled := eq (include "kubocd.controller.metrics.enabled" .) "true" }}
+{{- $metricsSecured := eq (include "kubocd.controller.metrics.secured" .) "true" }}
 {{- $metrics := .Values.controller.metrics | default dict }}
-{{ if and .Values.controller.enabled $metrics.enabled $metrics.secured }}
+{{ if and $controllerEnabled $metricsEnabled $metricsSecured }}
 
 {{ if not $metrics.certificateClusterIssuer }}
 ---

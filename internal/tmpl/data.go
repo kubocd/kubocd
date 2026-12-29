@@ -20,6 +20,8 @@ import (
 	"fmt"
 	"reflect"
 	"slices"
+	"strconv"
+	"strings"
 )
 
 const (
@@ -35,11 +37,36 @@ type visitKey struct {
 	len  int
 }
 
+type pathStep struct {
+	key     string
+	index   int
+	isIndex bool
+}
+
 type copyState struct {
 	ancestors  map[visitKey]bool
 	nodes      int
+	path       []pathStep
 	violations []string
 	limitErr   error
+	pkgState   *PackageState
+}
+
+func (s *copyState) formatPath() string {
+	var b strings.Builder
+	for i, step := range s.path {
+		if step.isIndex {
+			b.WriteByte('[')
+			b.WriteString(strconv.Itoa(step.index))
+			b.WriteByte(']')
+			continue
+		}
+		if i > 0 {
+			b.WriteByte('.')
+		}
+		b.WriteString(step.key)
+	}
+	return b.String()
 }
 
 // PreparedModel holds a validated, deep-copied plain template model that can be
@@ -62,7 +89,17 @@ func PrepareModel(model map[string]interface{}) (*PreparedModel, error) {
 // methods of any other value it reaches. It can also modify the maps and
 // lists it receives (set), hence a copy when a template may mutate its input.
 func plainCopy(model map[string]interface{}) (map[string]interface{}, error) {
-	state := &copyState{ancestors: make(map[visitKey]bool)}
+	return plainCopyWithState(model, nil)
+}
+
+func plainCopyWithState(model map[string]interface{}, pkgState *PackageState) (map[string]interface{}, error) {
+	if err := pkgState.checkDeadline(); err != nil {
+		return nil, err
+	}
+	state := &copyState{
+		ancestors: make(map[visitKey]bool),
+		pkgState:  pkgState,
+	}
 	if model != nil {
 		rootKey := visitKey{kind: reflect.Map, ptr: reflect.ValueOf(model).Pointer()}
 		state.ancestors[rootKey] = true
@@ -70,7 +107,9 @@ func plainCopy(model map[string]interface{}) (map[string]interface{}, error) {
 	}
 	data := make(map[string]interface{}, len(model))
 	for key, value := range model {
-		data[key] = copyValue(key, value, 1, state)
+		state.path = append(state.path, pathStep{key: key})
+		data[key] = copyValue(value, 1, state)
+		state.path = state.path[:len(state.path)-1]
 		if state.limitErr != nil {
 			return nil, state.limitErr
 		}
@@ -84,7 +123,7 @@ func plainCopy(model map[string]interface{}) (map[string]interface{}, error) {
 
 const errTemplateDataCycle = "the template data contains a cycle"
 
-func copyValue(path string, value interface{}, depth int, state *copyState) interface{} {
+func copyValue(value interface{}, depth int, state *copyState) interface{} {
 	if state.limitErr != nil {
 		return nil
 	}
@@ -96,6 +135,12 @@ func copyValue(path string, value interface{}, depth int, state *copyState) inte
 	if state.nodes > maxPlainCopyNodes {
 		state.limitErr = &limitError{msg: fmt.Sprintf("the template data exceeds the maximum node count of %d", maxPlainCopyNodes)}
 		return nil
+	}
+	if state.pkgState != nil && state.nodes&0x1f == 0 {
+		if err := state.pkgState.chargeTicks(1); err != nil {
+			state.limitErr = err
+			return nil
+		}
 	}
 	switch v := value.(type) {
 	case nil, string, bool, int, int8, int16, int32, int64, uint, uint8, uint16, uint32, uint64, float32, float64:
@@ -113,7 +158,9 @@ func copyValue(path string, value interface{}, depth int, state *copyState) inte
 		defer delete(state.ancestors, vk)
 		out := make(map[string]interface{}, len(v))
 		for key, item := range v {
-			out[key] = copyValue(path+"."+key, item, depth+1, state)
+			state.path = append(state.path, pathStep{key: key})
+			out[key] = copyValue(item, depth+1, state)
+			state.path = state.path[:len(state.path)-1]
 			if state.limitErr != nil {
 				return nil
 			}
@@ -134,13 +181,26 @@ func copyValue(path string, value interface{}, depth int, state *copyState) inte
 		}
 		out := make([]interface{}, len(v))
 		for i, item := range v {
-			out[i] = copyValue(fmt.Sprintf("%s[%d]", path, i), item, depth+1, state)
+			state.path = append(state.path, pathStep{index: i, isIndex: true})
+			out[i] = copyValue(item, depth+1, state)
+			state.path = state.path[:len(state.path)-1]
 			if state.limitErr != nil {
 				return nil
 			}
 		}
 		return out
 	case []string:
+		if len(v) > maxPlainCopyNodes-state.nodes {
+			state.limitErr = &limitError{msg: fmt.Sprintf("the template data exceeds the maximum node count of %d", maxPlainCopyNodes)}
+			return nil
+		}
+		state.nodes += len(v)
+		if state.pkgState != nil && len(v) > 0 {
+			if err := state.pkgState.chargeTicks(max(1, len(v)/64)); err != nil {
+				state.limitErr = err
+				return nil
+			}
+		}
 		return slices.Clone(v)
 	case []map[string]interface{}:
 		if v == nil {
@@ -157,14 +217,16 @@ func copyValue(path string, value interface{}, depth int, state *copyState) inte
 		}
 		out := make([]map[string]interface{}, len(v))
 		for i, item := range v {
-			out[i], _ = copyValue(fmt.Sprintf("%s[%d]", path, i), item, depth+1, state).(map[string]interface{})
+			state.path = append(state.path, pathStep{index: i, isIndex: true})
+			out[i], _ = copyValue(item, depth+1, state).(map[string]interface{})
+			state.path = state.path[:len(state.path)-1]
 			if state.limitErr != nil {
 				return nil
 			}
 		}
 		return out
 	default:
-		state.violations = append(state.violations, fmt.Sprintf("%s is a %T", path, value))
+		state.violations = append(state.violations, fmt.Sprintf("%s is a %T", state.formatPath(), value))
 		return nil
 	}
 }

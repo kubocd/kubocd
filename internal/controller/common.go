@@ -244,6 +244,12 @@ func Merge(base map[string]interface{}, addon *apiextensionsv1.JSON) (map[string
 	if addon == nil {
 		return base, nil
 	}
+	if len(addon.Raw) > MaxSpecPatchRawBytes {
+		return nil, fmt.Errorf("JSON payload exceeds maximum size of %d bytes", MaxSpecPatchRawBytes)
+	}
+	if err := misc.CheckJSONBounds(addon.Raw, MaxCRDJSONDepth, MaxCRDJSONNodes); err != nil {
+		return nil, err
+	}
 	inc := make(map[string]interface{})
 	err := yaml.Unmarshal(addon.Raw, &inc)
 	if err != nil {

@@ -22,13 +22,18 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
 	kv1alpha1 "kubocd/api/v1alpha1"
 	"kubocd/internal/configstore"
 	"kubocd/internal/kubopackage"
+	"kubocd/internal/kuboschema"
+	"kubocd/internal/rolestore"
 	"kubocd/internal/tmpl"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -37,6 +42,7 @@ import (
 	"unicode/utf8"
 
 	fluxv2 "github.com/fluxcd/helm-controller/api/v2"
+	fluxmeta "github.com/fluxcd/pkg/apis/meta"
 	sourcev1 "github.com/fluxcd/source-controller/api/v1"
 	"github.com/go-logr/logr"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
@@ -44,6 +50,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/tools/record"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -663,8 +670,9 @@ func TestCodexPublishedReclamationProtectsLiveHelmRepositoryOnMarkerFailure(t *t
 	staleHR := makeHR("0.1.0@sha256:"+digestA, "http://kubocd.kubocd.svc:8080/hr/apps/demo/"+digestA)
 	liveHR := makeHR("0.2.0@sha256:"+digestB, "http://kubocd.kubocd.svc:8080/hr/apps/demo/"+digestB)
 
-	// Stale cache (Client sees A) vs fresh APIReader (sees live B): B must be protected,
-	// and A, B, and C must all remain on disk while only unserved X is reclaimed.
+	// Stale cache (Client sees A) vs fresh APIReader (sees live B): B and incoming C stay protected,
+	// while stale A (from outdated served-revision.txt) and unserved X are both reclaimed so A -> B -> C
+	// transitions cannot deadlock on ChartStorageLimit.
 	staleClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(rel, staleHR).Build()
 	freshReader := fake.NewClientBuilder().WithScheme(scheme).WithObjects(rel, liveHR).Build()
 	rec := &ReleaseReconciler{Client: staleClient, APIReader: freshReader, ServerRoot: serverRoot}
@@ -674,24 +682,24 @@ func TestCodexPublishedReclamationProtectsLiveHelmRepositoryOnMarkerFailure(t *t
 	if !canReclaim || len(liveDigests) != 1 || liveDigests[0] != digestB {
 		t.Fatalf("liveHelmRepositoryDigests() = (%v, %v), want ([%s], true)", liveDigests, canReclaim, digestB)
 	}
-	reclaim := findReclaimableDirsForStage(relHR, relMeta, digestC, liveDigests...)
-	wantReclaim := filepath.Join(relHR, digestX)
-	if len(reclaim) != 1 || reclaim[0] != wantReclaim {
-		t.Fatalf("findReclaimableDirsForStage() = %v, want only unserved [%s] (preserving A, live B, incoming C)",
-			reclaim, wantReclaim)
+	reclaim := collectUnprotectedPublishedDirs(relHR, digestC, liveDigests...)
+	if len(reclaim) != 2 {
+		t.Fatalf("collectUnprotectedPublishedDirs() = %v, want 2 dirs (stale A and unserved X)", reclaim)
 	}
 	for _, staleDir := range reclaim {
 		if err := os.RemoveAll(staleDir); err != nil {
 			t.Fatal(err)
 		}
 	}
-	for _, kept := range []string{digestA, digestB, digestC} {
+	for _, kept := range []string{digestB, digestC} {
 		if _, err := os.Stat(filepath.Join(relHR, kept)); err != nil {
 			t.Fatalf("expected protected digest %s to remain on disk: %v", kept, err)
 		}
 	}
-	if _, err := os.Stat(wantReclaim); !os.IsNotExist(err) {
-		t.Fatalf("expected unserved digest %s to be reclaimed, stat err=%v", digestX, err)
+	for _, removed := range []string{digestA, digestX} {
+		if _, err := os.Stat(filepath.Join(relHR, removed)); !os.IsNotExist(err) {
+			t.Fatalf("expected superseded/unserved digest %s to be reclaimed, stat err=%v", removed, err)
+		}
 	}
 
 	// Partial parse failures (malformed URL or invalid annotation) must fail safe (canReclaim=false).
@@ -802,5 +810,626 @@ func TestPreFirstReadyDigestPruningPreventsQuotaExhaustion(t *testing.T) {
 		if base == d1 || base == d4 || base == ".transient" {
 			t.Fatalf("protected path %q was unexpectedly marked reclaimable", p)
 		}
+	}
+}
+
+func buildChartTgzWithYAML(t *testing.T, chartName, chartYAML string) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	gz := gzip.NewWriter(&buf)
+	tw := tar.NewWriter(gz)
+	data := []byte(chartYAML)
+	hdr := &tar.Header{
+		Name:     chartName + "/Chart.yaml",
+		Mode:     0o644,
+		Size:     int64(len(data)),
+		Typeflag: tar.TypeReg,
+	}
+	if err := tw.WriteHeader(hdr); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tw.Write(data); err != nil {
+		t.Fatal(err)
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := gz.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+func TestManifestAliasCacheWeightChartIndexBudgetAndRoleCaps(t *testing.T) {
+	// 1. decodeManifest bounds alias-expanded YAML and reports max(raw, decoded) for PackageCache.
+	aliasManifest := "apiVersion: v1alpha1\nname: demo\ntag: 1.0.0\nmodules:\n  - name: main\n    source:\n" +
+		"      oci: {repository: example.com/c, tag: '1.0.0'}\nextensions:\n  a: &x " + strings.Repeat("v", 2048) + "\n" +
+		"  list:\n" + strings.Repeat("    - *x\n", 40)
+	var pck kubopackage.Package
+	w, err := decodeManifest(strings.NewReader(aliasManifest), 1<<20, &pck)
+	if err != nil {
+		t.Fatalf("valid bounded aliased manifest failed: %v", err)
+	}
+	if w < 80<<10 {
+		t.Fatalf("expected decodeManifest weight to reflect alias-expanded bytes (>=80 KiB), got %d", w)
+	}
+	if _, err := decodeManifest(strings.NewReader(aliasManifest), 32<<10, &kubopackage.Package{}); !errors.Is(err, errPackageLimit) {
+		t.Fatalf("expected alias-expanded manifest > limit to fail with errPackageLimit, got %v", err)
+	}
+	// SetPackage drops Package.Extensions so unreferenced extension blobs are never cached.
+	var cont kubopackage.PckContainer
+	st := &kubopackage.Status{ChartByModule: map[string]kubopackage.ChartRef{"main": {Name: "demo", Version: "1.0.0"}}}
+	if err := cont.SetPackage(&pck, st, "1.0.0@sha256:"+strings.Repeat("a", 64), configstore.New(), tmpl.PackageFunctions(false)); err != nil {
+		t.Fatalf("SetPackage failed: %v", err)
+	}
+	if cont.Package.Extensions != nil {
+		t.Fatalf("expected SetPackage to clear Extensions, got %v", cont.Package.Extensions)
+	}
+	// collectExpectedCharts rejects extra unused entries in status.ChartByModule.
+	extraStatus := &kubopackage.Status{ChartByModule: map[string]kubopackage.ChartRef{
+		"main":  {Name: "demo", Version: "1.0.0"},
+		"extra": {Name: "ghost", Version: "1.0.0"},
+	}}
+	if _, rerr := collectExpectedCharts(cont.Package.Modules, extraStatus); rerr == nil {
+		t.Fatal("expected unexpected extra chartByModule key to be rejected")
+	}
+
+	// 2. buildVerifiedChartIndex enforces cumulative decoded Chart.yaml budget across charts.
+	stageDir := t.TempDir()
+	limits := DefaultPackageLimits
+	limits.ManifestSize = 32 << 10 // 4 * ManifestSize = 128 KiB cumulative chart metadata cap.
+	rec := &ReleaseReconciler{Fetcher: NewPackageFetcher(limits, 0, "")}
+	chartsByFile := make(map[string]kubopackage.ChartRef, 6)
+	sortedFiles := make([]string, 0, 6)
+	for i := range 6 {
+		name := fmt.Sprintf("c%d", i)
+		tgz := name + "-1.0.0.tgz"
+		chartYAML := fmt.Sprintf(
+			"apiVersion: v2\nname: %s\nversion: 1.0.0\nkeywords:\n  - &a %s\n%s",
+			name, strings.Repeat("k", 2048), strings.Repeat("  - *a\n", 14),
+		)
+		if err := os.WriteFile(filepath.Join(stageDir, tgz), buildChartTgzWithYAML(t, name, chartYAML), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		chartsByFile[tgz] = kubopackage.ChartRef{Name: name, Version: "1.0.0"}
+		sortedFiles = append(sortedFiles, tgz)
+	}
+	stageRoot, err := os.OpenRoot(stageDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = stageRoot.Close() }()
+	op := &releaseOperation{ctx: context.Background(), logger: logr.Discard()}
+	if _, rerr := rec.buildVerifiedChartIndex(op, stageRoot, sortedFiles, chartsByFile); rerr == nil {
+		t.Fatal("expected cumulative aliased Chart.yaml fanout across 6 charts to fail fatally")
+	}
+
+	// 3. ReleaseReconciler rejects oversized spec.roles / spec.dependencies up front.
+	tooManyRoles := make([]string, 257)
+	for i := range tooManyRoles {
+		tooManyRoles[i] = fmt.Sprintf("r%03d", i)
+	}
+	if rerr := rec.validateReleaseSpecInputs(&kv1alpha1.Release{
+		Spec: kv1alpha1.ReleaseSpec{Roles: tooManyRoles},
+	}); rerr == nil || !rerr.IsFatal() {
+		t.Fatalf("expected >256 spec.roles to fail fatally, got %v", rerr)
+	}
+	if rerr := rec.validateReleaseSpecInputs(&kv1alpha1.Release{
+		Spec: kv1alpha1.ReleaseSpec{Dependencies: tooManyRoles},
+	}); rerr == nil || !rerr.IsFatal() {
+		t.Fatalf("expected >256 spec.dependencies to fail fatally, got %v", rerr)
+	}
+	if rerr := rec.validateReleaseSpecInputs(&kv1alpha1.Release{
+		Spec: kv1alpha1.ReleaseSpec{Roles: []string{"app"}, Dependencies: []string{"db"}},
+	}); rerr != nil {
+		t.Fatalf("valid roles/dependencies unexpectedly rejected: %v", rerr)
+	}
+}
+
+func TestFloatingTagRevisionChangeDurablyClearsStaleProtectionBeforeHelmRepo(t *testing.T) {
+	sch := runtime.NewScheme()
+	if err := kv1alpha1.AddToScheme(sch); err != nil {
+		t.Fatal(err)
+	}
+	if err := sourcev1.AddToScheme(sch); err != nil {
+		t.Fatal(err)
+	}
+	if err := fluxv2.AddToScheme(sch); err != nil {
+		t.Fatal(err)
+	}
+
+	rev1 := "1.0.0@sha256:" + strings.Repeat("1", 64)
+	rev2 := "1.0.0@sha256:" + strings.Repeat("2", 64)
+	rel := &kv1alpha1.Release{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace:  "apps",
+			Name:       "demo",
+			UID:        types.UID("uid-float"),
+			Generation: 1,
+			Finalizers: []string{"kubocd.kubotal.io/finalizer"},
+		},
+		Spec: kv1alpha1.ReleaseSpec{
+			Package: kv1alpha1.PackageSourceSpec{
+				Repository: "example.com/org/pkg",
+				Tag:        "stable",
+			},
+		},
+		Status: kv1alpha1.ReleaseStatus{
+			Phase:               kv1alpha1.ReleasePhaseReady,
+			ObservedGeneration:  1,
+			Protected:           false,
+			PrintProtected:      "-",
+			ProtectedGeneration: 1,
+			ProtectedRevision:   rev1,
+		},
+	}
+	oci := &sourcev1.OCIRepository{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace:       "apps",
+			Name:            fmt.Sprintf(OciRepositoryNameFormat, "demo"),
+			OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(rel, kv1alpha1.GroupVersion.WithKind("Release"))},
+		},
+		Spec: sourcev1.OCIRepositorySpec{
+			URL:       "oci://example.com/org/pkg",
+			Reference: &sourcev1.OCIRepositoryRef{Tag: "stable"},
+			Interval:  metav1.Duration{Duration: time.Minute},
+		},
+		Status: sourcev1.OCIRepositoryStatus{
+			Conditions: []metav1.Condition{{
+				Type:   "Ready",
+				Status: metav1.ConditionTrue,
+				Reason: "Succeeded",
+			}},
+			Artifact: &fluxmeta.Artifact{
+				URL:      "http://127.0.0.1:1/unreachable.tar.gz",
+				Revision: rev2,
+			},
+		},
+	}
+
+	var clearedInEtcdBeforeFetch bool
+	c := fake.NewClientBuilder().
+		WithScheme(sch).
+		WithObjects(rel, oci).
+		WithStatusSubresource(rel, oci).
+		WithInterceptorFuncs(interceptor.Funcs{
+			SubResourceUpdate: func(
+				ctx context.Context, cl client.Client, subResourceName string, obj client.Object, opts ...client.SubResourceUpdateOption,
+			) error {
+				if rObj, ok := obj.(*kv1alpha1.Release); ok && subResourceName == "status" &&
+					rObj.Status.PrintProtected == "" && rObj.Status.ProtectedGeneration == 0 && rObj.Status.ProtectedRevision == "" {
+					clearedInEtcdBeforeFetch = true
+				}
+				return cl.Status().Update(ctx, obj, opts...)
+			},
+		}).
+		Build()
+
+	cs := configstore.New()
+	rec := &ReleaseReconciler{
+		Client:        c,
+		APIReader:     c,
+		ConfigStore:   cs,
+		RoleStore:     rolestore.New(cs, logr.Discard()),
+		EventRecorder: record.NewFakeRecorder(10),
+		ServerRoot:    t.TempDir(),
+		Fetcher:       NewPackageFetcher(DefaultPackageLimits, 0, ""),
+	}
+	// Reconcile observes rev2 != ProtectedRevision(rev1), must durably clear
+	// stale protection markers in etcd before attempting artifact fetch/staging.
+	_, _ = rec.Reconcile(context.Background(), ctrl.Request{
+		NamespacedName: types.NamespacedName{Namespace: "apps", Name: "demo"},
+	})
+	if !clearedInEtcdBeforeFetch {
+		t.Fatal("expected stale PrintProtected to be durably cleared in etcd on floating-tag revision change")
+	}
+	var persisted kv1alpha1.Release
+	if err := c.Get(context.Background(), types.NamespacedName{Namespace: "apps", Name: "demo"}, &persisted); err != nil {
+		t.Fatal(err)
+	}
+	if persisted.Status.PrintProtected != "" || persisted.Status.ProtectedGeneration != 0 || persisted.Status.ProtectedRevision != "" {
+		t.Fatalf("stale protection survived in etcd: print=%q gen=%d rev=%q",
+			persisted.Status.PrintProtected, persisted.Status.ProtectedGeneration, persisted.Status.ProtectedRevision)
+	}
+}
+
+func TestProvisionersInputsOutputsCapsAndCacheWeightWithoutTemplateHeader(t *testing.T) {
+	newSingleModPkg := func(extraYAML string) *kubopackage.Package {
+		t.Helper()
+		raw := "apiVersion: v1alpha1\nname: demo\ntag: 1.0.0\nmodules:\n  - name: main\n    source:\n" +
+			"      oci: {repository: example.com/c, tag: '1.0.0'}\n" + extraYAML
+		pck := &kubopackage.Package{}
+		if _, err := decodeManifest(strings.NewReader(raw), 1<<20, pck); err != nil {
+			t.Fatal(err)
+		}
+		return pck
+	}
+
+	// 1. PckContainer.CacheWeight includes parsedTemplateBytes*2 even when TemplateHeader == "".
+	bigVal := strings.Repeat("v", 16<<10)
+	pck := newSingleModPkg("")
+	pck.Modules[0].Values = map[string]interface{}{"blob": bigVal}
+	var cont kubopackage.PckContainer
+	st := &kubopackage.Status{ChartByModule: map[string]kubopackage.ChartRef{"main": {Name: "demo", Version: "1.0.0"}}}
+	if err := cont.SetPackage(pck, st, "1.0.0@sha256:"+strings.Repeat("b", 64), configstore.New(), tmpl.PackageFunctions(false)); err != nil {
+		t.Fatal(err)
+	}
+	if w := cont.CacheWeight(100); w < int64(len(bigVal)*2) {
+		t.Fatalf("expected CacheWeight without TemplateHeader to include 2x parsedTemplateBytes (>=%d), got %d", len(bigVal)*2, w)
+	}
+
+	// 2. Alias-expanded empty-map DAG in original.yaml hits structural node byte cap in decodeManifest.
+	emptyDAG := "apiVersion: v1alpha1\nname: demo\ntag: 1.0.0\nmodules:\n  - name: main\n    source:\n" +
+		"      oci: {repository: example.com/c, tag: '1.0.0'}\n    values:\n" +
+		"      e0: &e0 [{}, {}, {}, {}, {}, {}, {}, {}, {}, {}]\n" +
+		"      e1: &e1 [*e0, *e0, *e0, *e0, *e0, *e0, *e0, *e0, *e0, *e0]\n" +
+		"      e2: [*e1, *e1, *e1, *e1, *e1, *e1, *e1, *e1, *e1, *e1]\n"
+	if _, err := decodeManifest(strings.NewReader(emptyDAG), 32<<10, &kubopackage.Package{}); !errors.Is(err, errPackageLimit) {
+		t.Fatalf("expected alias-expanded empty-map DAG > limit to fail with errPackageLimit, got %v", err)
+	}
+
+	// 3. Provisioners total-byte cap (>64 KiB) and Outputs/Inputs cardinality caps (>64) fail closed.
+	newRel := func() *kv1alpha1.Release {
+		return &kv1alpha1.Release{ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "demo"}}
+	}
+	bigProvPkg := newSingleModPkg("")
+	bigProvPkg.Provisioners = fmt.Sprintf(
+		"- name: p\n  contract: c\n  namespaces: [apps]\n  values:\n    d: %q\n",
+		strings.Repeat("a", 70<<10),
+	)
+	if err := bigProvPkg.Groom(configstore.New(), tmpl.PackageFunctions(false)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := bigProvPkg.Render(map[string]interface{}{}, newRel()); err == nil {
+		t.Fatal("expected >64 KiB provisioners payload to be rejected")
+	}
+	manyInputsPkg := newSingleModPkg("")
+	manyInputsPkg.Inputs = strings.Repeat("- {contract: c}\n", kubopackage.MaxPackageInputs+1)
+	if err := manyInputsPkg.Groom(configstore.New(), tmpl.PackageFunctions(false)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := manyInputsPkg.RenderInputs(map[string]interface{}{}, "apps"); err == nil {
+		t.Fatal("expected >MaxPackageInputs inputs to be rejected")
+	}
+	manyOutputsPkg := newSingleModPkg("")
+	var outSB strings.Builder
+	for i := range kubopackage.MaxPackageOutputs + 1 {
+		fmt.Fprintf(&outSB, "- {name: o%d, contract: c}\n", i)
+	}
+	manyOutputsPkg.Outputs = outSB.String()
+	if err := manyOutputsPkg.Groom(configstore.New(), tmpl.PackageFunctions(false)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := manyOutputsPkg.Render(map[string]interface{}{}, newRel()); err == nil {
+		t.Fatal("expected >MaxPackageOutputs outputs to be rejected")
+	}
+
+	// 4. BuildInputModel deduplicates WatchedInputConnections across repeated inputs.
+	var res BuildInputModelResult
+	ref := kv1alpha1.InputConnectionReference{Kind: kv1alpha1.KindConnection, Namespace: "apps", Name: "db"}
+	for range 10 {
+		if rerr := res.addWatchedInputConnection(0, ref); rerr != nil {
+			t.Fatalf("addWatchedInputConnection failed: %v", rerr)
+		}
+	}
+	if len(res.WatchedInputConnections) != 1 {
+		t.Fatalf("expected deduplicated WatchedInputConnections len=1, got %d", len(res.WatchedInputConnections))
+	}
+}
+
+func TestHandleClaimsAndPreviewEnforceCombinedInputLimitBeforeCreatingClaims(t *testing.T) {
+	sch := runtime.NewScheme()
+	if err := kv1alpha1.AddToScheme(sch); err != nil {
+		t.Fatal(err)
+	}
+	rel := &kv1alpha1.Release{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "demo", UID: types.UID("uid-claims")},
+	}
+	c := fake.NewClientBuilder().WithScheme(sch).WithObjects(rel).Build()
+	rec := &ReleaseReconciler{
+		Client:        c,
+		APIReader:     c,
+		EventRecorder: record.NewFakeRecorder(100),
+	}
+
+	buildDeclsAndParams := func(n int) ([]kuboschema.ClaimDecl, map[string]interface{}) {
+		decls := make([]kuboschema.ClaimDecl, n)
+		params := make(map[string]interface{}, n)
+		for i := range n {
+			k := fmt.Sprintf("c%03d", i)
+			decls[i] = kuboschema.ClaimDecl{Path: []string{k}, Contract: "db"}
+			params[k] = map[string]interface{}{"provisioner": "pg"}
+		}
+		return decls, params
+	}
+
+	// Combinatorial overflow: 200 existing inputs + 100 claims (> 256) fails fatally before creating ANY Claim.
+	existingInputs := make([]*kubopackage.InputRendered, 200)
+	for i := range existingInputs {
+		existingInputs[i] = &kubopackage.InputRendered{Alias: fmt.Sprintf("in%03d", i), Contract: "db"}
+	}
+	decls100, params100 := buildDeclsAndParams(100)
+	op := &releaseOperation{
+		ctx:          context.Background(),
+		logger:       logr.Discard(),
+		release:      rel,
+		pckContainer: &kubopackage.PckContainer{ParamClaimDecls: decls100},
+	}
+	_, _, _, rerr := rec.handleClaims(op, params100, existingInputs)
+	if rerr == nil || !rerr.IsFatal() || rerr.GetEventReason() != "InputTooLarge" {
+		t.Fatalf("expected fatal InputTooLarge on 200 inputs + 100 claims, got %v", rerr)
+	}
+	var claims kv1alpha1.ClaimList
+	if err := c.List(context.Background(), &claims); err != nil {
+		t.Fatal(err)
+	}
+	if len(claims.Items) != 0 {
+		t.Fatalf("handleClaims created %d Claim CRs despite exceeding MaxWatchedInputConnections", len(claims.Items))
+	}
+
+	// PreviewClaims enforces the exact same combined cap.
+	if _, err := PreviewClaims(context.Background(), c, rel, decls100, params100, existingInputs); err == nil {
+		t.Fatal("expected PreviewClaims to reject 200 inputs + 100 claims > 256")
+	}
+
+	// Positive: exact 256 combined (200 inputs + 56 claims) passes the cap check cleanly.
+	decls56, params56 := buildDeclsAndParams(56)
+	op.pckContainer.ParamClaimDecls = decls56
+	if _, _, msgs, rerr := rec.handleClaims(op, params56, existingInputs); rerr != nil || len(msgs) != 56 {
+		t.Fatalf("expected 200 inputs + 56 claims (exact 256) to succeed, got msgs=%d rerr=%v", len(msgs), rerr)
+	}
+}
+
+func TestRenderParametersCumulativeSourceAndASTBudget(t *testing.T) {
+	// Negative: 6 leaves of 50 KiB templated source (> 256 KiB cumulative cap) fail with ErrLimit.
+	leaves := make(map[string]interface{}, 6)
+	leafBody := "{{.a}}" + strings.Repeat("x", 50*1024)
+	for i := range 6 {
+		leaves[fmt.Sprintf("k%d", i)] = leafBody
+	}
+	raw, err := json.Marshal(leaves)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := renderParametersObject(raw, map[string]interface{}{"a": "v"}); !errors.Is(err, tmpl.ErrLimit) {
+		t.Fatalf("expected cumulative parameter template source cap ErrLimit, got %v", err)
+	}
+
+	// Negative: cumulative AST nodes across many small leaves (> 8192) fail with ErrLimit.
+	astLeaves := make(map[string]interface{}, 120)
+	// Each leaf has 100 actions (~200+ AST nodes); 120 leaves exceed maxParamTemplateASTNodes (8192).
+	manyActions := strings.Repeat("{{.a}}", 100)
+	for i := range 120 {
+		astLeaves[fmt.Sprintf("a%03d", i)] = manyActions
+	}
+	rawAST, err := json.Marshal(astLeaves)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := renderParametersObject(rawAST, map[string]interface{}{"a": "x"}); !errors.Is(err, tmpl.ErrLimit) {
+		t.Fatalf("expected cumulative parameter template AST node cap ErrLimit, got %v", err)
+	}
+
+	// Positive: normal multi-leaf parameters render cleanly within budgets.
+	okRaw := []byte(`{"host":"{{.a}}.example.com","plain":"literal"}`)
+	out, err := renderParametersObject(okRaw, map[string]interface{}{"a": "app"})
+	if err != nil || out["host"] != "app.example.com" || out["plain"] != "literal" {
+		t.Fatalf("normal parameters render got %v (%v)", out, err)
+	}
+}
+
+func TestStageAndPublishReclaimsUnservedDirsBeforeFailure(t *testing.T) {
+	sch := runtime.NewScheme()
+	if err := kv1alpha1.AddToScheme(sch); err != nil {
+		t.Fatal(err)
+	}
+	if err := sourcev1.AddToScheme(sch); err != nil {
+		t.Fatal(err)
+	}
+
+	makeTarGz := func(files map[string][]byte) []byte {
+		t.Helper()
+		var buf bytes.Buffer
+		gz := gzip.NewWriter(&buf)
+		tw := tar.NewWriter(gz)
+		for name, content := range files {
+			if err := tw.WriteHeader(&tar.Header{
+				Name:     name,
+				Mode:     0o644,
+				Size:     int64(len(content)),
+				Typeflag: tar.TypeReg,
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := tw.Write(content); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := tw.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if err := gz.Close(); err != nil {
+			t.Fatal(err)
+		}
+		return buf.Bytes()
+	}
+
+	d1 := strings.Repeat("1", 64)
+	d2 := strings.Repeat("2", 64)
+	d3 := strings.Repeat("3", 64)
+	rev1 := "1.0.0@sha256:" + d1
+	rev3 := "3.0.0@sha256:" + d3
+
+	setupCase := func(t *testing.T, hrReady bool, maxBytes int64, payload []byte) (*ReleaseReconciler, *releaseOperation, *fluxmeta.Artifact, string, string, string, string, string) {
+		t.Helper()
+		rel := &kv1alpha1.Release{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:       "app",
+				Namespace:  "tenant-a",
+				UID:        types.UID("uid-rel-reclaim"),
+				Generation: 1,
+			},
+		}
+		isCtrl := true
+		hr := &sourcev1.HelmRepository{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      fmt.Sprintf(HelmRepositoryNameFormat, rel.Name),
+				Namespace: rel.Namespace,
+				Annotations: map[string]string{
+					packageRevisionAnnotation: rev1,
+				},
+				OwnerReferences: []metav1.OwnerReference{{
+					APIVersion: kv1alpha1.GroupVersion.String(),
+					Kind:       "Release",
+					Name:       rel.Name,
+					UID:        rel.UID,
+					Controller: &isCtrl,
+				}},
+			},
+			Spec: sourcev1.HelmRepositorySpec{
+				URL: "http://kubocd:9090/hr/tenant-a/app/" + d1,
+			},
+		}
+		if hrReady {
+			hr.Generation = 1
+			hr.Status.ObservedGeneration = 1
+			hr.Status.Artifact = &fluxmeta.Artifact{Revision: rev1}
+			hr.Status.Conditions = []metav1.Condition{{
+				Type:               "Ready",
+				Status:             metav1.ConditionTrue,
+				ObservedGeneration: 1,
+			}}
+		}
+		c := fake.NewClientBuilder().WithScheme(sch).WithObjects(rel, hr).Build()
+		serverRoot := t.TempDir()
+		releaseHRDir := filepath.Join(serverRoot, "hr", rel.Namespace, rel.Name)
+		releaseMetaDir := filepath.Join(serverRoot, "meta", rel.Namespace, rel.Name)
+		dir1 := filepath.Join(releaseHRDir, d1)
+		dir2 := filepath.Join(releaseHRDir, d2)
+		dir3 := filepath.Join(releaseHRDir, d3)
+		for _, dir := range []string{dir1, dir2} {
+			if err := os.MkdirAll(dir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := os.WriteFile(filepath.Join(dir1, "index.yaml"), []byte("live"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir2, "index.yaml"), bytes.Repeat([]byte("x"), 4096), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = w.Write(payload)
+		}))
+		t.Cleanup(srv.Close)
+
+		rec := &ReleaseReconciler{
+			Client:                  c,
+			APIReader:               c,
+			ConfigStore:             configstore.New(),
+			ServerRoot:              serverRoot,
+			MaxServerPublishedBytes: maxBytes,
+			Fetcher:                 NewPackageFetcher(DefaultPackageLimits, 0, ""),
+		}
+		op := &releaseOperation{
+			ctx:                context.Background(),
+			logger:             logr.Discard(),
+			release:            rel,
+			helmRepositoryName: hr.Name,
+		}
+		art := &fluxmeta.Artifact{
+			URL:      srv.URL + "/pkg.tar.gz",
+			Revision: rev3,
+			Digest:   fmt.Sprintf("sha256:%x", sha256.Sum256(payload)),
+		}
+		return rec, op, art, releaseHRDir, releaseMetaDir, dir1, dir2, dir3
+	}
+
+	t.Run("invalid manifest reclaims unserved dead digest", func(t *testing.T) {
+		badTar := makeTarGz(map[string][]byte{
+			"status.yaml": []byte("chartByModule: {}\n"),
+		})
+		rec, op, art, releaseHRDir, releaseMetaDir, dir1, dir2, dir3 := setupCase(t, false, 64<<10, badTar)
+		_, _, rerr := rec.stageAndPublishPackage(op, art, rev3, releaseHRDir, releaseMetaDir, dir3)
+		if rerr == nil || !rerr.IsFatal() || rerr.GetEventReason() != "OCIImage" {
+			t.Fatalf("expected fatal OCIImage error for rev3, got %v", rerr)
+		}
+		if _, err := os.Stat(dir2); !os.IsNotExist(err) {
+			t.Fatalf("expected unserved dead digest %s to be reclaimed before rev3 failed, stat err=%v", dir2, err)
+		}
+		if _, err := os.Stat(filepath.Join(dir1, "index.yaml")); err != nil {
+			t.Fatalf("expected live served digest %s to remain intact, err=%v", dir1, err)
+		}
+	})
+
+	t.Run("storage limit rejection still reclaims unserved dead digest", func(t *testing.T) {
+		// Deterministic incompressible payload so demo-1.0.0.tgz exceeds the 4 KiB budget.
+		blob := make([]byte, 8<<10)
+		var rng uint32 = 0x12345678
+		for i := range blob {
+			rng = rng*1664525 + 1013904223
+			blob[i] = byte(rng >> 24)
+		}
+		chartTgz := makeTarGz(map[string][]byte{
+			"demo/Chart.yaml": []byte("apiVersion: v2\nname: demo\nversion: 1.0.0\n"),
+			"demo/blob.bin":   blob,
+		})
+		validTar := makeTarGz(map[string][]byte{
+			"original.yaml":  []byte("apiVersion: v1alpha1\nname: demo\ntag: 3.0.0\nmodules:\n  - name: main\n    source:\n      oci: {repository: example.com/c, tag: '1.0.0'}\n"),
+			"status.yaml":    []byte("chartByModule:\n  main:\n    name: demo\n    version: 1.0.0\n"),
+			"demo-1.0.0.tgz": chartTgz,
+		})
+		// Tight limit smaller than rev3 incoming metadata + incompressible chart, forcing ChartStorageLimit
+		// while allowing Chart.yaml metadata verification (~448 B) to pass first.
+		rec, op, art, releaseHRDir, releaseMetaDir, dir1, dir2, dir3 := setupCase(t, false, 4096, validTar)
+		_, _, rerr := rec.stageAndPublishPackage(op, art, rev3, releaseHRDir, releaseMetaDir, dir3)
+		if rerr == nil || rerr.GetEventReason() != "ChartStorageLimit" {
+			t.Fatalf("expected ChartStorageLimit error for rev3, got %v", rerr)
+		}
+		if _, err := os.Stat(dir2); !os.IsNotExist(err) {
+			t.Fatalf("expected unserved dead digest %s to be reclaimed despite ChartStorageLimit, stat err=%v", dir2, err)
+		}
+		if _, err := os.Stat(filepath.Join(dir1, "index.yaml")); err != nil {
+			t.Fatalf("expected live served digest %s to remain intact, err=%v", dir1, err)
+		}
+	})
+
+	t.Run("suspended pruneSupersededWhenHelmRepoReady frees dead digest", func(t *testing.T) {
+		rec, op, _, releaseHRDir, releaseMetaDir, dir1, dir2, _ := setupCase(t, true, 64<<10, nil)
+		rec.pruneSupersededWhenHelmRepoReady(op, releaseHRDir, releaseMetaDir)
+		if _, err := os.Stat(dir2); !os.IsNotExist(err) {
+			t.Fatalf("expected superseded digest %s to be pruned when HelmRepository is Ready, stat err=%v", dir2, err)
+		}
+		if _, err := os.Stat(filepath.Join(dir1, "index.yaml")); err != nil {
+			t.Fatalf("expected live served digest %s to remain intact, err=%v", dir1, err)
+		}
+	})
+}
+
+func TestRenderTimeoutFatalityPolicy(t *testing.T) {
+	pureCPU := fmt.Errorf("wrap: %w", tmpl.ErrRenderTimeout)
+	dnsTimeout := fmt.Errorf("wrap: %w", tmpl.ErrDNSTimeout)
+	otherErr := errors.New("template evaluation failed")
+
+	recNoDNS := &ReleaseReconciler{AllowDNSLookups: false}
+	if !recNoDNS.isRenderInputsErrorFatal(pureCPU) || !recNoDNS.isRenderErrorFatal(pureCPU) {
+		t.Fatal("pure CPU ErrRenderTimeout must be fatal when AllowDNSLookups=false")
+	}
+	if !recNoDNS.isRenderInputsErrorFatal(dnsTimeout) || !recNoDNS.isRenderErrorFatal(dnsTimeout) {
+		t.Fatal("ErrDNSTimeout must be fatal when AllowDNSLookups=false")
+	}
+	if recNoDNS.isRenderErrorFatal(otherErr) {
+		t.Fatal("ordinary non-limit render error should remain non-fatal to preserve retry contract")
+	}
+
+	recWithDNS := &ReleaseReconciler{AllowDNSLookups: true}
+	if !recWithDNS.isRenderInputsErrorFatal(pureCPU) || !recWithDNS.isRenderErrorFatal(pureCPU) {
+		t.Fatal("pure CPU ErrRenderTimeout must be fatal even when AllowDNSLookups=true")
+	}
+	if recWithDNS.isRenderInputsErrorFatal(dnsTimeout) || recWithDNS.isRenderErrorFatal(dnsTimeout) {
+		t.Fatal("genuine ErrDNSTimeout must stay retryable when AllowDNSLookups=true")
+	}
+	if !recWithDNS.isRenderErrorFatal(fmt.Errorf("wrap: %w", tmpl.ErrLimit)) {
+		t.Fatal("ErrLimit must remain fatal when AllowDNSLookups=true")
 	}
 }

@@ -1,6 +1,9 @@
 
 {{- $img := .Values.image | default dict }}
-{{- $metrics := .Values.webhook.metrics | default dict }}
+{{- $metricsEnabled := eq (include "kubocd.webhook.metrics.enabled" .) "true" }}
+{{- $metricsSecured := eq (include "kubocd.webhook.metrics.secured" .) "true" }}
+{{- $deployInControlPlane := eq (include "kubocd.webhook.deployInControlPlane" .) "true" }}
+{{- $disableProbes := eq (include "kubocd.webhook.disableProbes" .) "true" }}
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -32,7 +35,7 @@ spec:
       imagePullSecrets:
         {{ toYaml . | nindent 8 }}
       {{- end }}
-      {{- if .Values.webhook.deployInControlPlane }}
+      {{- if $deployInControlPlane }}
       tolerations:
         - key: "node-role.kubernetes.io/control-plane"
           operator: "Exists"
@@ -60,9 +63,9 @@ spec:
             - --webhookCertPath=/tmp/k8s-webhook-server/serving-certs
             - {{ printf "--logMode=%v" .Values.webhook.logger.mode | quote }}
             - {{ printf "--logLevel=%v" .Values.webhook.logger.level | quote }}
-            {{- if $metrics.enabled }}
+            {{- if $metricsEnabled }}
             - --metricsBindAddress=:8443
-              {{- if $metrics.secured }}
+              {{- if $metricsSecured }}
             - --metricsSecure=true
             - --metricsCertPath=/tmp/k8s-metrics-server/metrics-certs
               {{- else }}
@@ -86,7 +89,7 @@ spec:
             valueFrom:
               fieldRef:
                 fieldPath: metadata.namespace
-          {{- if not .Values.webhook.disableProbes }}
+          {{- if not $disableProbes }}
           livenessProbe:
             httpGet:
               path: /healthz
@@ -114,7 +117,7 @@ spec:
             - mountPath: /tmp/k8s-webhook-server/serving-certs
               name: webhook-certs
               readOnly: true
-            {{- if and $metrics.enabled $metrics.secured }}
+            {{- if and $metricsEnabled $metricsSecured }}
             - mountPath: /tmp/k8s-metrics-server/metrics-certs
               name: metrics-certs
               readOnly: true
@@ -125,13 +128,13 @@ spec:
               mountPath: {{ .mountPath | quote }}
           {{- end }}
           {{- end }}
-      automountServiceAccountToken: {{ if and $metrics.enabled $metrics.secured }}true{{ else }}false{{ end }}
+      automountServiceAccountToken: {{ if and $metricsEnabled $metricsSecured }}true{{ else }}false{{ end }}
       securityContext:
         {{- toYaml .Values.webhook.podSecurityContext | nindent 8 }}
       serviceAccountName: {{ include "kubocd.webhook.serviceAccountName" . }}
       terminationGracePeriodSeconds: 10
       volumes:
-        {{- if and $metrics.enabled $metrics.secured }}
+        {{- if and $metricsEnabled $metricsSecured }}
         - name: metrics-certs
           secret:
             items:

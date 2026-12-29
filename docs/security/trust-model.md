@@ -73,7 +73,7 @@ This design rests on a strict separation of responsibilities:
 - `kubocd-ctrl` sets `automountServiceAccountToken: false` on its `ServiceAccount` and explicitly sets
   `automountServiceAccountToken: true` on the controller `Deployment` PodSpec.
 - `kubocd-wh` (`/kubocd-webhook`) runs as a standalone TLS 1.2+ server (`--webhookBindAddress`, default `:9443`) with
-  live `certwatcher` hot-reload, bounded request body (`4 MiB`) and HTTP read/write/idle timeouts (`5s/15s/15s/60s`),
+  live `certwatcher` hot-reload, bounded request body (`4 MiB`) and HTTP read/write/idle timeouts (`5s/15s/15s/15s`),
   and `automountServiceAccountToken: false` on its `ServiceAccount` (mounting a token on the `Deployment` PodSpec and
   calling `ctrl.GetConfig()` only when `webhook.metrics.enabled && webhook.metrics.secured`).
 - **Scope clarification**: Zero Secrets RBAC means KuboCD controllers hold no direct Kubernetes API access to `Secret`
@@ -110,11 +110,12 @@ This design rests on a strict separation of responsibilities:
 - A KuboCD package cannot authorize cross-namespace sharing of its output `Connection`s. Only the `Release` owner can
   grant cross-namespace access through `Release.spec.outputAllowedNamespaces` (default private). Unknown output keys in
   `outputAllowedNamespaces` fail fatally after package rendering.
-- Early grant synchronization (`syncOwnedOutputConnectionGrants`) runs before deletion handling, `Suspended`, duration
-  validation, and `WAIT_*` checks so shrinking or removing a grant patches owned `Connection`s even when a `Release` is
-  terminating (`DELETING`), suspended, or failing. Invalid grant entries (or maps exceeding 64 entries) fail closed by
-  resetting the owned `Connection`'s `allowedNamespaces` to `nil` (private). Manual edits to a managed `Connection`'s
-  `allowedNamespaces` trigger reconciliation and are reverted.
+- Early shrink-only grant synchronization (`syncOwnedOutputConnectionGrants`) runs before deletion handling, `Suspended`,
+  duration validation, and `WAIT_*` checks so revoking a namespace or reverting a manually widened `Connection` grant
+  takes effect immediately even when a `Release` is terminating (`DELETING`), suspended, or failing. New namespace grants
+  are never widened early on stale `spec.values` and take effect atomically alongside updated values in
+  `handleOutputConnection`. Invalid grant entries (or maps exceeding 64 entries) fail closed by resetting the owned
+  `Connection`'s `allowedNamespaces` to `nil` (private).
 - Strict ownership checks (`metav1.IsControlledBy`, UID-keyed indexing, and UID preconditions on patches and deletes)
   prevent a `Release` from adopting, overwriting, or deleting a foreign or unowned `Connection` or `Claim`.
 - **Untrusted package limit**: `Release.spec.outputAllowedNamespaces` prevents an untrusted OCI package from opening an
@@ -129,7 +130,9 @@ This design rests on a strict separation of responsibilities:
 - Authorization is enforced in both `Release` context merging (`ComputeContext`, which explicitly exempts
   platform-configured `Config.spec.defaultContexts`) and `Context` inheritance (`ContextReconciler` `spec.parents` and
   `parentCycle` traversal), returning uniform `not found or not accessible` errors on unauthorized cross-namespace
-  targets.
+  targets. After authorization succeeds, consumers require `Context.IsReady()` (`Phase == READY`, not terminating, and
+  `status.observedGeneration == metadata.generation`) so a `Context` edited to add `allowedNamespaces` while scrubbing
+  private values cannot serve stale prior-generation `status.context` data before `ContextReconciler` refreshes it.
 - **Transitive re-sharing**: A child `Context` writes the merged values of its authorized parents into its own
   `status.context`. Granting `allowedNamespaces` to a consumer namespace therefore lets that namespace copy or re-share
   the merged data through its own child `Context`s or `Release`s.
@@ -280,7 +283,7 @@ KuboCD supports two explicit operating modes controlled by `--executionIdentity`
     scanned bytes. Leaf keys are never templated, and rendered leaves are never parsed again as YAML or JSON.
   - **Package templates (packager input)**: Each package enforces `templateHeader <= 64 KiB`, `usage <= 64` entries,
     `modules <= 128` entries, and cumulative parsed template size `<= 4 MiB`. Each render is capped at `50,000` steps, counting every action and every `range` iteration (fatal). A `5s`
-    wall-clock deadline returns a retryable timeout, so CPU throttling cannot fail a Release permanently. When enabled
+    wall-clock deadline aborts CPU-bound renders fatally so they cannot spin the controller workqueue, while genuine `resolveDNS` lookup timeouts remain retryable when enabled. When enabled
     via `--allowDNSLookups=true`, `resolveDNS` validates RFC-1123 hostnames or IP literals (`<= 253` bytes), caps lookups to
     `16` per render pass within a `3s` lookup timeout and the `5s` render deadline, and carries a post-execution deadline
     check (note that enabling `--allowDNSLookups=true` permits packager templates to query CoreDNS, including
@@ -453,6 +456,9 @@ in both `kubocd-ctrl` and `kubocd-wh`):
   (`9090`, plus `8443` when metrics are enabled).
 - `helm/kubocd-wh` restricts inbound traffic strictly to TCP `9443` (plus `8443` when metrics are enabled) and blocks
   all outbound connections (`egress: []`, `policyTypes: [Ingress, Egress]`) whenever secured metrics are disabled.
+  In shared multi-tenant clusters, set `networkPolicies.webhookIngressFrom` (a standard list of Kubernetes
+  `NetworkPolicyPeer` objects, such as control-plane `ipBlock` CIDRs or `kube-apiserver` namespace/pod selectors) so
+  unprivileged tenant pods cannot reach TCP `9443` directly and exhaust webhook admission connections.
 
 Because post-DNAT `kube-apiserver` endpoint CIDRs and ports vary across Kubernetes distributions, `helm/kubocd-ctrl`
 does not impose a default egress rule. Operators who enforce strict egress isolation on the `kubocd` namespace can apply
@@ -582,3 +588,8 @@ controller:
     (`120 MiB` default) is shared across all namespaces to prevent controller pod eviction. On shared multi-tenant
     clusters, operators should pair `controller.security.restrictPackageSources: true` with per-namespace Kubernetes
     `ResourceQuota` limits on `count/releases.kubocd.kubotal.io`.
+11. **Unrestricted Webhook Port `9443` When `networkPolicies.webhookIngressFrom` Is Unset**: Because `kube-apiserver`
+    source CIDRs vary across Kubernetes distributions, `helm/kubocd-wh` leaves TCP `9443` open to cluster peers by
+    default. While `kubocd-wh` closes non-admission/error connections immediately and enforces a `15s` idle timeout,
+    multi-tenant clusters should configure `networkPolicies.webhookIngressFrom` (Section 3.5) to admit only
+    control-plane / `kube-apiserver` peers so tenant pods cannot saturate the webhook listener (`failurePolicy: Fail`).

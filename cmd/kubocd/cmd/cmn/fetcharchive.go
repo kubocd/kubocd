@@ -77,6 +77,9 @@ func FetchArchivesAt(printPrefix string, pck *kubopackage.Package, assembly, wor
 		ChartByModule: make(map[string]kubopackage.ChartRef),
 	}
 	for _, module := range pck.Modules {
+		if module == nil {
+			return nil, nil, fmt.Errorf("package contains a nil module")
+		}
 		fmt.Printf("%s--- Handling module '%s':\n", printPrefix, module.Name)
 		var archive string
 		var err error
@@ -244,13 +247,19 @@ func getHelmChartArchiveFromGit(printPrefix, url, branch, tag, chartPath, module
 	if err != nil {
 		return "", fmt.Errorf("failed to clone repo: %w", err)
 	}
+	// Remove cloned .git metadata immediately so credentials persisted in
+	// .git/config cannot be packaged via symlinks, dependencies, or legacy mode.
+	if err := os.RemoveAll(filepath.Join(repoLocation, ".git")); err != nil {
+		return "", fmt.Errorf("failed to remove cloned .git directory: %w", err)
+	}
 
 	if opts.AllowExternalLinks {
-		if err := checkLegacyChart(chartLocation, loc, map[string]bool{}); err != nil {
+		tracker := newCopyTreeTracker(opts.ArchiveLimits)
+		if err := checkLegacyChart(chartLocation, loc, map[string]bool{}, tracker); err != nil {
 			return "", err
 		}
 	} else {
-		chartLocation, err = stageChart(repoLocation, filepath.Clean(chartPath), stageLocation, true)
+		chartLocation, err = stageChart(repoLocation, filepath.Clean(chartPath), stageLocation, true, opts.ArchiveLimits)
 		if err != nil {
 			return "", err
 		}
@@ -262,7 +271,7 @@ func getHelmChartArchiveFromGit(printPrefix, url, branch, tag, chartPath, module
 		return "", err
 	}
 	if err := archiveChart(chartLocation, destination, archiveName, moduleName, extraFilePrefixes,
-		true, opts.AllowExternalLinks); err != nil {
+		true, opts.AllowExternalLinks, opts.ArchiveLimits); err != nil {
 		return "", err
 	}
 	return archive, nil
@@ -324,14 +333,14 @@ func getHelmCharArchiveFromLocal(printPrefix, chartLocation, moduleName, workDir
 			return "", err
 		}
 		defer func() { _ = root.Close() }()
-		if err := source.CopyTree(".", root, "chart", true); err != nil {
-			return "", err
+		if err := source.CopyTreeWithTracker(".", root, "chart", true, newCopyTreeTracker(opts.ArchiveLimits)); err != nil {
+			return "", wrapCopyTreeLimit(err)
 		}
-		if err := checkLegacyChart(chartCopy, loc1, map[string]bool{}); err != nil {
+		if err := checkLegacyChart(chartCopy, loc1, map[string]bool{}, newCopyTreeTracker(opts.ArchiveLimits)); err != nil {
 			return "", err
 		}
 	} else {
-		if _, err := stageChart(chartLocation, ".", chartCopy, true); err != nil {
+		if _, err := stageChart(chartLocation, ".", chartCopy, true, opts.ArchiveLimits); err != nil {
 			return "", err
 		}
 	}
@@ -352,7 +361,7 @@ func getHelmCharArchiveFromLocal(printPrefix, chartLocation, moduleName, workDir
 	}
 	archive := archiveFile.Path()
 	if err := archiveChart(chartCopy, destination, archiveName, moduleName, nil,
-		false, opts.AllowExternalLinks); err != nil {
+		false, opts.AllowExternalLinks, opts.ArchiveLimits); err != nil {
 		return "", err
 	}
 	return archive, nil

@@ -152,11 +152,17 @@ type ReleaseSpec struct {
 
 	// List of roles fulfilled by this release. (appended to the one of the underlying package)
 	// +kubebuilder:validation:Optional
+	// +kubebuilder:validation:MaxItems=256
+	// +kubebuilder:validation:items:MinLength=1
+	// +kubebuilder:validation:items:MaxLength=253
 	// Default: []
 	Roles []string `json:"roles,omitempty"`
 
 	// The roles we depend on. (appended to the one of the underlying package)
 	// +kubebuilder:validation:Optional
+	// +kubebuilder:validation:MaxItems=256
+	// +kubebuilder:validation:items:MinLength=1
+	// +kubebuilder:validation:items:MaxLength=253
 	// Default: []
 	Dependencies []string `json:"dependencies,omitempty"`
 

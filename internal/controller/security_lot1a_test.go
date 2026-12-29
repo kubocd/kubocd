@@ -47,6 +47,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 )
 
 // TestFluxHelmReleaseSpecChartAndSourceFieldsAreClassified walks the Flux HelmReleaseSpec
@@ -1017,6 +1018,82 @@ func TestSyncOwnedOutputConnectionGrantsRunsBeforeSuspendDurationFailureAndOrpha
 		after := getConnectionDb(t, bed)
 		if len(after.Spec.AllowedNamespaces) != 0 {
 			t.Fatalf("owned Connection grants were not revoked before WAIT_DEPS: %v", after.Spec.AllowedNamespaces)
+		}
+	})
+}
+
+func TestSyncOwnedOutputConnectionGrantsIsStrictlyShrinkOnly(t *testing.T) {
+	ctrlTrue := true
+	demoOwner := metav1.OwnerReference{
+		APIVersion: kv1alpha1.GroupVersion.String(),
+		Kind:       "Release",
+		Name:       "demo",
+		UID:        "demo",
+		Controller: &ctrlTrue,
+	}
+
+	t.Run("does not widen grants on stale values while suspended, and revokes drift without widening", func(t *testing.T) {
+		conn := &kv1alpha1.Connection{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: "apps", Name: "kcd-demo-db", UID: "conn-shrink-only",
+				OwnerReferences: []metav1.OwnerReference{demoOwner},
+			},
+			Spec: kv1alpha1.ConnectionSpec{
+				Contract:          databaseContract,
+				OutputName:        "db",
+				Values:            &apiextensionsv1.JSON{Raw: []byte(`{"host":"stale-gen1-private"}`)},
+				AllowedNamespaces: kv1alpha1.AllowedNamespaces{"tenant-a", "tenant-rogue"},
+			},
+		}
+		manifest := fmt.Sprintf(afterRenderPackage, fmt.Sprintf(outputPackage, databaseContract, kv1alpha1.KindConnection, ""), "")
+		bed := newReleaseTestbed(t, manifest, "", afterRenderContext, withConnectionsGate, withObjects(t, readyHelmRelease(), conn))
+
+		rel := getDemo(t, bed)
+		rel.Spec.Suspended = true
+		rel.Spec.OutputAllowedNamespaces = map[string]kv1alpha1.AllowedNamespaces{
+			"db": {"tenant-a", "tenant-new"},
+		}
+		if err := bed.client.Update(context.Background(), rel); err != nil {
+			t.Fatal(err)
+		}
+
+		got := bed.reconcile(t)
+		if got.err != nil {
+			t.Fatalf("suspended reconcile failed: %v", got.err)
+		}
+		after := getConnectionDb(t, bed)
+		if !slices.Equal(after.Spec.AllowedNamespaces, kv1alpha1.AllowedNamespaces{"tenant-a"}) {
+			t.Fatalf("allowedNamespaces = %v, want strictly [tenant-a] (revoke drift without granting tenant-new on stale values)", after.Spec.AllowedNamespaces)
+		}
+
+		// Also verify an already-private Connection stays private while suspended.
+		after.Spec.AllowedNamespaces = nil
+		if err := bed.client.Update(context.Background(), after); err != nil {
+			t.Fatal(err)
+		}
+		if got := bed.reconcile(t); got.err != nil {
+			t.Fatalf("second suspended reconcile failed: %v", got.err)
+		}
+		stillPrivate := getConnectionDb(t, bed)
+		if len(stillPrivate.Spec.AllowedNamespaces) != 0 {
+			t.Fatalf("private Connection was widened while suspended: %v", stillPrivate.Spec.AllowedNamespaces)
+		}
+
+		// Unsuspending performs full reconcile and atomically updates values + widened grants.
+		rel = getDemo(t, bed)
+		rel.Spec.Suspended = false
+		if err := bed.client.Update(context.Background(), rel); err != nil {
+			t.Fatal(err)
+		}
+		if got := bed.reconcile(t); got.err != nil {
+			t.Fatalf("active reconcile failed: %v", got.err)
+		}
+		updated := getConnectionDb(t, bed)
+		if !slices.Equal(updated.Spec.AllowedNamespaces, kv1alpha1.AllowedNamespaces{"tenant-a", "tenant-new"}) {
+			t.Fatalf("allowedNamespaces after active reconcile = %v, want [tenant-a tenant-new]", updated.Spec.AllowedNamespaces)
+		}
+		if updated.Spec.Values == nil || strings.Contains(string(updated.Spec.Values.Raw), "stale-gen1-private") {
+			t.Fatalf("expected Connection spec.values to be refreshed atomically with grant widening, got %v", updated.Spec.Values)
 		}
 	})
 }
@@ -2973,5 +3050,68 @@ func TestSeedRoleStoreOnceLoadsLiveReadyReleasesOnly(t *testing.T) {
 		if got := rs.MissingDependency(consumer, []string{excluded}); got != excluded {
 			t.Errorf("non-ready/deleting/suspended role %q must not be registered on seed (missing=%q)", excluded, got)
 		}
+	}
+}
+
+func TestSeedConfigStoreOnceResyncsDeletedConfigOnFailover(t *testing.T) {
+	scheme := newKubeConfigGuardTestScheme(t)
+	const ctrlNS = "kubocd-system"
+
+	// Simulate pre-start ConfigStore.Init loading a Config before leader election.
+	store := configstore.New()
+	initial := &kv1alpha1.ConfigList{
+		Items: []kv1alpha1.Config{{
+			ObjectMeta: metav1.ObjectMeta{Namespace: ctrlNS, Name: "platform"},
+			Spec: kv1alpha1.ConfigSpec{
+				AllowedPackageSources: []string{"ghcr.io/org/"},
+				TrustedRoleNamespaces: []string{"shared-infra"},
+			},
+		}},
+	}
+	if err := store.AddConfigs(initial, ctrlNS); err != nil {
+		t.Fatal(err)
+	}
+	prevVersion := store.Version()
+
+	// Config was deleted while standby: synced cache now holds zero Config objects.
+	var listCalls int
+	base := fake.NewClientBuilder().WithScheme(scheme).Build()
+	cl := interceptor.NewClient(base, interceptor.Funcs{
+		List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+			if _, ok := list.(*kv1alpha1.ConfigList); ok {
+				listCalls++
+			}
+			return c.List(ctx, list, opts...)
+		},
+	})
+	published := make(chan event.GenericEvent, 1)
+	rec := &ReleaseReconciler{
+		Client:          cl,
+		Logger:          logr.Discard(),
+		ConfigStore:     store,
+		SeedConfigStore: true,
+		MyPodNamespace:  ctrlNS,
+		ConfigPublished: published,
+	}
+	if err := rec.seedConfigStoreOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if err := rec.seedConfigStoreOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if listCalls != 1 {
+		t.Fatalf("seedConfigStoreOnce listed Configs %d times, want 1", listCalls)
+	}
+	if store.IsPackageSourceAllowed("ghcr.io/org/app") || len(store.GetTrustedRoleNamespaces()) != 0 {
+		t.Fatalf("stale Config remained active after failover sync: allowed=%v trusted=%v",
+			store.IsPackageSourceAllowed("ghcr.io/org/app"), store.GetTrustedRoleNamespaces())
+	}
+	if store.Version() == prevVersion {
+		t.Fatal("expected ConfigStore.Version to advance when deleted Config cleared")
+	}
+	select {
+	case <-published:
+	default:
+		t.Fatal("expected ConfigPublished resync event when ConfigStore changed")
 	}
 }

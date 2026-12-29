@@ -19,6 +19,7 @@ package misc
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	kv1alpha1 "kubocd/api/v1alpha1"
 	"reflect"
 	"regexp"
@@ -95,14 +96,58 @@ func Map2Json(data interface{}) []byte {
 	return b.Bytes()
 }
 
-// ObjectToMap returns obj as a map, through its YAML form.
+// hasJSONSurrogateEscape reports whether valid JSON bytes contain a UTF-16
+// surrogate \uD800..\uDFFF escape sequence, matching yaml.v2's rejection of
+// surrogate escapes in O(len(ba)) without YAML indentation expansion.
+func hasJSONSurrogateEscape(ba []byte) bool {
+	inString := false
+	for i := 0; i < len(ba); i++ {
+		c := ba[i]
+		if !inString {
+			if c == '"' {
+				inString = true
+			}
+			continue
+		}
+		if c == '"' {
+			inString = false
+			continue
+		}
+		if c != '\\' {
+			continue
+		}
+		if i+1 >= len(ba) {
+			break
+		}
+		next := ba[i+1]
+		if next == 'u' && i+5 < len(ba) {
+			d1, d2 := ba[i+2], ba[i+3]
+			isD := d1 == 'd' || d1 == 'D'
+			isSurrogateHi := d2 == '8' || d2 == '9' || (d2 >= 'a' && d2 <= 'f') || (d2 >= 'A' && d2 <= 'F')
+			if isD && isSurrogateHi && isHexDigit(ba[i+4]) && isHexDigit(ba[i+5]) {
+				return true
+			}
+		}
+		i++
+	}
+	return false
+}
+
+func isHexDigit(b byte) bool {
+	return (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+// ObjectToMap returns obj as a map via direct JSON marshaling, avoiding O(depth^2) YAML indentation blowup.
 func ObjectToMap(obj interface{}) (map[string]interface{}, error) {
-	ba, err := yaml.Marshal(obj)
+	ba, err := json.Marshal(obj)
 	if err != nil {
 		return nil, err
 	}
+	if hasJSONSurrogateEscape(ba) {
+		return nil, errors.New("object JSON contains an invalid UTF-16 surrogate escape")
+	}
 	result := make(map[string]interface{})
-	if err := yaml.Unmarshal(ba, &result); err != nil {
+	if err := json.Unmarshal(ba, &result); err != nil {
 		return nil, err
 	}
 	return result, nil

@@ -115,6 +115,11 @@ spec:
                   Context is the resulting context, after potential parent merging
                   if there is no parent, it is empty, so use the one from Spec.
                 x-kubernetes-preserve-unknown-fields: true
+              observedGeneration:
+                description: ObservedGeneration is the metadata.generation most recently
+                  reconciled into status.
+                format: int64
+                type: integer
               parents:
                 description: |-
                   Parents is a string to list our parents. Not technically used, but intended to be displayed

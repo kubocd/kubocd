@@ -20,11 +20,13 @@ import (
 	"kubocd/cmd/kubocd/cmd/oci"
 	"kubocd/internal/misc"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	helmclient "github.com/mittwald/go-helm-client"
 )
@@ -104,19 +106,34 @@ func TestHelmRepoURLCredentialRedactionAndTLSGate(t *testing.T) {
 	if clean != "https://Charts.Example.Test:8443/helm" || strings.Contains(clean, "s3cr3tPass") {
 		t.Fatalf("clean URL = %q, expected stripped userinfo", clean)
 	}
-	if creds == nil || creds.origin != "https://charts.example.test:8443" ||
+	want8443, _ := url.Parse("https://charts.example.test:8443")
+	if creds == nil || !oci.SameOrigin(creds.origin, want8443) ||
 		creds.username != "alice" || creds.password != "s3cr3tPass" {
 		t.Fatalf("unexpected credentials struct: %+v", creds)
 	}
 
-	// 4. Default ports (:443 for https, :80 for http) normalize to identical origins.
+	// 4. Default ports (:443 for https, :80 for http) normalize to identical origins,
+	// and Unicode case-folding lookalikes (U+0130 İ -> ASCII i) never match as same-origin.
+	want443, _ := url.Parse("https://charts.example.test")
 	_, creds443, err := sanitizeHelmRepoURL("https://alice:s3cr3tPass@charts.example.test:443/helm", false)
-	if err != nil || creds443 == nil || creds443.origin != "https://charts.example.test" {
+	if err != nil || creds443 == nil || !oci.SameOrigin(creds443.origin, want443) {
 		t.Fatalf("expected :443 to normalize to https://charts.example.test, got %+v (err=%v)", creds443, err)
 	}
+	want80, _ := url.Parse("http://charts.example.test")
 	_, creds80, err := sanitizeHelmRepoURL("http://alice:s3cr3tPass@charts.example.test:80/helm", true)
-	if err != nil || creds80 == nil || creds80.origin != "http://charts.example.test" {
+	if err != nil || creds80 == nil || !oci.SameOrigin(creds80.origin, want80) {
 		t.Fatalf("expected :80 to normalize to http://charts.example.test, got %+v (err=%v)", creds80, err)
+	}
+	_, credsASCII, err := sanitizeHelmRepoURL("https://ci:s3cr3t@gitlab.example.com/helm?private_token=TOK", false)
+	if err != nil || credsASCII == nil {
+		t.Fatalf("sanitizeHelmRepoURL(gitlab) failed: %v", err)
+	}
+	lookalike, err := url.Parse("https://g\u0130tlab.example.com/charts/demo-1.0.0.tgz")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if oci.SameOrigin(lookalike, credsASCII.origin) || oci.SameOrigin(credsASCII.origin, lookalike) {
+		t.Fatalf("Unicode U+0130 lookalike host wrongly matched ASCII origin %v", credsASCII.origin)
 	}
 }
 
@@ -156,6 +173,138 @@ func TestRedirectBounceStripsCredentialsAfterLeavingInitialOrigin(t *testing.T) 
 	for _, hdr := range []string{"Authorization", "Proxy-Authorization", "Cookie"} {
 		if got := reqBackA.Header.Get(hdr); got != "" {
 			t.Errorf("header %s survived A -> B -> A -> A bounce: %q", hdr, got)
+		}
+	}
+}
+
+func TestSanitizeHelmRepoURLQueryFragmentAndMalformedAt(t *testing.T) {
+	// 1. Malformed #-in-password userinfo fails closed without leaking credentials.
+	if _, _, err := sanitizeHelmRepoURL("https://user:sec#ret@charts.example.com/repo", false); err == nil ||
+		strings.Contains(err.Error(), "sec") || strings.Contains(err.Error(), "user") {
+		t.Fatalf("expected malformed #-userinfo rejection without secret leak, got %v", err)
+	}
+
+	// 2. Query token and fragment are stripped from cleanURL and query is bound strictly to origin.
+	clean, creds, err := sanitizeHelmRepoURL("https://charts.example.com/repo?token=SECRET_TOK#frag", false)
+	if err != nil {
+		t.Fatalf("sanitizeHelmRepoURL failed: %v", err)
+	}
+	if clean != "https://charts.example.com/repo" ||
+		strings.Contains(clean, "SECRET_TOK") || strings.Contains(clean, "frag") {
+		t.Fatalf("clean URL leaked query/fragment: %q", clean)
+	}
+	wantCharts, _ := url.Parse("https://charts.example.com")
+	if creds == nil || !oci.SameOrigin(creds.origin, wantCharts) ||
+		creds.rawQuery != "token=SECRET_TOK" || creds.hasBasicAuth {
+		t.Fatalf("unexpected creds: %+v", creds)
+	}
+
+	// 3. boundedHTTPGetter attaches query token ONLY on same-origin requests, never on cross-origin URLs.
+	var sameOriginQuery, crossOriginQuery string
+	sameSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		sameOriginQuery = r.URL.RawQuery
+		_, _ = w.Write([]byte("ok"))
+	}))
+	defer sameSrv.Close()
+	crossSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		crossOriginQuery = r.URL.RawQuery
+		_, _ = w.Write([]byte("ok"))
+	}))
+	defer crossSrv.Close()
+
+	cleanSrvURL, srvCreds, err := sanitizeHelmRepoURL(sameSrv.URL+"/repo?token=SECRET_TOK", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	g := &boundedHTTPGetter{timeout: 5 * time.Second, maxBytes: 1024, creds: srvCreds, allowInsecure: true}
+	if _, err := g.Get(cleanSrvURL + "/index.yaml"); err != nil {
+		t.Fatalf("same-origin fetch failed: %v", err)
+	}
+	if sameOriginQuery != "token=SECRET_TOK" {
+		t.Fatalf("same-origin request query = %q, want token=SECRET_TOK", sameOriginQuery)
+	}
+	if _, err := g.Get(crossSrv.URL + "/chart-1.0.0.tgz"); err != nil {
+		t.Fatalf("cross-origin fetch failed: %v", err)
+	}
+	if crossOriginQuery != "" {
+		t.Fatalf("cross-origin request leaked query token: %q", crossOriginQuery)
+	}
+
+	// 4. Cross-origin and multi-hop redirects never leak query tokens via Referer, and redactURL hides double-@ URLs.
+	if got := redactURL("https://user:p@ss/w0rd@charts.example.com/repo"); got != "<redacted-url>" {
+		t.Fatalf("redactURL leaked double-@ malformed userinfo: %q", got)
+	}
+	var directReferer, multiHopReferer string
+	foreignDirect := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		directReferer = r.Header.Get("Referer")
+		_, _ = w.Write([]byte("ok"))
+	}))
+	defer foreignDirect.Close()
+	foreignMulti := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		multiHopReferer = r.Header.Get("Referer")
+		_, _ = w.Write([]byte("ok"))
+	}))
+	defer foreignMulti.Close()
+	var redirSrv *httptest.Server
+	redirSrv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/repo/direct":
+			http.Redirect(w, r, foreignDirect.URL+"/chart.tgz", http.StatusFound)
+		case "/repo/hop1":
+			http.Redirect(w, r, redirSrv.URL+"/repo/hop2", http.StatusFound)
+		case "/repo/hop2":
+			http.Redirect(w, r, foreignMulti.URL+"/chart.tgz", http.StatusFound)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer redirSrv.Close()
+	cleanRedir, redirCreds, err := sanitizeHelmRepoURL(redirSrv.URL+"/repo?token=SECRET_REF", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gRedir := &boundedHTTPGetter{timeout: 5 * time.Second, maxBytes: 1024, creds: redirCreds, allowInsecure: true}
+	if _, err := gRedir.Get(cleanRedir + "/direct"); err != nil {
+		t.Fatalf("direct redirect fetch failed: %v", err)
+	}
+	if directReferer != "" {
+		t.Fatalf("direct cross-origin redirect leaked Referer: %q", directReferer)
+	}
+	if _, err := gRedir.Get(cleanRedir + "/hop1"); err != nil {
+		t.Fatalf("multi-hop redirect fetch failed: %v", err)
+	}
+	if multiHopReferer != "" {
+		t.Fatalf("multi-hop cross-origin redirect leaked Referer: %q", multiHopReferer)
+	}
+	ociReq := &http.Request{
+		URL:    &url.URL{Scheme: "https", Host: "cdn.example.com", Path: "/blob"},
+		Header: http.Header{"Referer": []string{"https://registry.example.com/v2/x?sig=SECRET"}},
+	}
+	ociVia := []*http.Request{{URL: &url.URL{Scheme: "https", Host: "registry.example.com", Path: "/v2/x"}}}
+	if err := newOCIRedirectPolicy()(ociReq, ociVia); err != nil {
+		t.Fatalf("newOCIRedirectPolicy failed: %v", err)
+	}
+	if got := ociReq.Header.Get("Referer"); got != "" {
+		t.Fatalf("newOCIRedirectPolicy did not strip Referer: %q", got)
+	}
+}
+
+func TestMultiAtMalformedHelmRepoURLs(t *testing.T) {
+	gMulti := &boundedHTTPGetter{timeout: 5 * time.Second, maxBytes: 1024}
+	for _, bad := range []string{
+		"https://ci:p@secret#99@charts.example.com/repo",
+		"https://ci:p@secret?99@charts.example.com/repo",
+		"https://ci:p@ss/w0rd@charts.example.com/repo",
+	} {
+		if got := redactURL(bad); got != "<redacted-url>" {
+			t.Errorf("redactURL(%q) = %q, want <redacted-url>", bad, got)
+		}
+		if clean, _, err := sanitizeHelmRepoURL(bad, true); err == nil {
+			t.Errorf("sanitizeHelmRepoURL(%q) succeeded with %q, want error", bad, clean)
+		}
+		_, err := gMulti.Get(bad)
+		if err == nil || strings.Contains(err.Error(), "secret") || strings.Contains(err.Error(), "w0rd") {
+			t.Errorf("boundedHTTPGetter.Get(%q) = %v, want sanitized rejection", bad, err)
 		}
 	}
 }

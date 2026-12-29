@@ -84,13 +84,37 @@ func sourceOptions(options []SourceOptions) SourceOptions {
 	return options[0]
 }
 
-type chartStager struct {
-	source *misc.ChartSource
-	root   *os.Root
-	staged map[string]bool
+func wrapCopyTreeLimit(err error) error {
+	if errors.Is(err, misc.ErrCopyTreeEntriesLimit) || errors.Is(err, misc.ErrCopyTreeBytesLimit) {
+		return fmt.Errorf("%w: %w", archiveio.ErrLimit, err)
+	}
+	return err
 }
 
-func stageChart(base, chartDir, stageDir string, skipGit bool) (string, error) {
+func newCopyTreeTracker(limits *archiveio.Limits) *misc.CopyTreeTracker {
+	eff := archiveio.Defaults()
+	if limits != nil {
+		eff = *limits
+	}
+	if eff.Disabled {
+		return nil
+	}
+	return &misc.CopyTreeTracker{
+		Limits: misc.CopyTreeLimits{
+			MaxEntries: eff.Entries,
+			MaxBytes:   eff.ContentSize,
+		},
+	}
+}
+
+type chartStager struct {
+	source  *misc.ChartSource
+	root    *os.Root
+	staged  map[string]bool
+	tracker *misc.CopyTreeTracker
+}
+
+func stageChart(base, chartDir, stageDir string, skipGit bool, limits *archiveio.Limits) (string, error) {
 	var err error
 	base, err = filepath.Abs(base)
 	if err != nil {
@@ -110,9 +134,14 @@ func stageChart(base, chartDir, stageDir string, skipGit bool) (string, error) {
 		return "", err
 	}
 	defer func() { _ = root.Close() }()
-	stager := &chartStager{source: source, root: root, staged: map[string]bool{}}
+	stager := &chartStager{
+		source:  source,
+		root:    root,
+		staged:  map[string]bool{},
+		tracker: newCopyTreeTracker(limits),
+	}
 	if err := stager.stage(chartDir); err != nil {
-		return "", err
+		return "", wrapCopyTreeLimit(err)
 	}
 	for dir := range stager.staged {
 		if err := validateLocalDependencies(root, dir); err != nil {
@@ -135,7 +164,7 @@ func (s *chartStager) stage(dir string) error {
 		}
 	}
 	if !copied {
-		if err := s.source.CopyTree(dir, s.root, dir, false); err != nil {
+		if err := s.source.CopyTreeWithTracker(dir, s.root, dir, false, s.tracker); err != nil {
 			return err
 		}
 	}
@@ -300,9 +329,20 @@ func updateChartDependencies(chartDir string) error {
 	if err := os.Chmod(helmHome, 0o700); err != nil {
 		return fmt.Errorf("restrict isolated helm home permissions: %w", err)
 	}
-	for _, sub := range []string{"config", "cache", "data", "plugins", "repo-cache"} {
+	for _, sub := range []string{"config", "cache", "data", "plugins", "repo-cache", ".docker"} {
 		if err := os.MkdirAll(filepath.Join(helmHome, sub), 0o700); err != nil {
 			return fmt.Errorf("create isolated helm subdir %s: %w", sub, err)
+		}
+	}
+	// Seed explicit non-empty auths maps so ORAS IsAuthConfigured() is true and
+	// DetectDefaultNativeStore never falls back to host OS keychains.
+	const isolatedRegistryAuthConfig = `{"auths":{"invalid.invalid":{}}}`
+	for _, cfgPath := range []string{
+		filepath.Join(helmHome, "config", "registry.json"),
+		filepath.Join(helmHome, ".docker", "config.json"),
+	} {
+		if err := os.WriteFile(cfgPath, []byte(isolatedRegistryAuthConfig), 0o600); err != nil {
+			return fmt.Errorf("write isolated registry config %s: %w", filepath.Base(cfgPath), err)
 		}
 	}
 
@@ -311,6 +351,7 @@ func updateChartDependencies(chartDir string) error {
 	cmd := exec.CommandContext(ctx, "helm", "dependency", "update", "--", chartDir)
 	env := []string{
 		"HOME=" + helmHome,
+		"DOCKER_CONFIG=" + filepath.Join(helmHome, ".docker"),
 		"HELM_CONFIG_HOME=" + filepath.Join(helmHome, "config"),
 		"HELM_CACHE_HOME=" + filepath.Join(helmHome, "cache"),
 		"HELM_DATA_HOME=" + filepath.Join(helmHome, "data"),
@@ -446,7 +487,7 @@ func checkDependencyChartsSize(chartsDir string, maxBytes int64) error {
 	return err
 }
 
-func checkLegacyChart(chartDir, scratch string, visited map[string]bool) error {
+func checkLegacyChart(chartDir, scratch string, visited map[string]bool, tracker *misc.CopyTreeTracker) error {
 	abs, err := filepath.Abs(chartDir)
 	if err != nil {
 		return err
@@ -460,6 +501,7 @@ func checkLegacyChart(chartDir, scratch string, visited map[string]bool) error {
 		return err
 	}
 	defer func() { _ = source.Close() }()
+	source.SkipGit = true
 	checkDir, err := os.MkdirTemp(scratch, "check-")
 	if err != nil {
 		return err
@@ -470,8 +512,8 @@ func checkLegacyChart(chartDir, scratch string, visited map[string]bool) error {
 		return err
 	}
 	defer func() { _ = root.Close() }()
-	if err := source.CopyTree(".", root, ".", false); err != nil {
-		return err
+	if err := source.CopyTreeWithTracker(".", root, ".", false, tracker); err != nil {
+		return wrapCopyTreeLimit(err)
 	}
 	return walkDependencyFiles(root, ".", func(name string, data dependencyManifest) error {
 		return eachDependency(data, func(repository, depName string) error {
@@ -479,18 +521,19 @@ func checkLegacyChart(chartDir, scratch string, visited map[string]bool) error {
 			if !ok {
 				return nil
 			}
-			return checkLegacyChart(local, scratch, visited)
+			return checkLegacyChart(local, scratch, visited, tracker)
 		})
 	})
 }
 
 func archiveChart(chartDir string, destination misc.RootedDir, archive, module string,
-	prefixes []string, gitChart, allowExternal bool) (err error) {
+	prefixes []string, gitChart, allowExternal bool, limits *archiveio.Limits) (err error) {
 	source, err := misc.OpenChartSource(chartDir, allowExternal)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = source.Close() }()
+	source.SkipGit = true
 	if !allowExternal {
 		if err := validateGeneratedTree(source.Root, "."); err != nil {
 			return err
@@ -523,6 +566,7 @@ func archiveChart(chartDir string, destination misc.RootedDir, archive, module s
 		return fmt.Errorf("stat %s: %w", ignore.HelmIgnore, statErr)
 	}
 	rules.AddDefaults()
+	tracker := newCopyTreeTracker(limits)
 	return fs.WalkDir(source.Root.FS(), filepath.ToSlash(start),
 		func(name string, entry fs.DirEntry, walkErr error) error {
 			if walkErr != nil {
@@ -536,7 +580,7 @@ func archiveChart(chartDir string, destination misc.RootedDir, archive, module s
 			if relSlash == "." {
 				return nil
 			}
-			if relSlash == ".git" || strings.HasPrefix(relSlash, ".git/") {
+			if hasGitPathSegment(relSlash) {
 				if entry.IsDir() {
 					return filepath.SkipDir
 				}
@@ -558,11 +602,28 @@ func archiveChart(chartDir string, destination misc.RootedDir, archive, module s
 			if gitChart && !isChartItem("/"+relSlash, prefixes) {
 				return nil
 			}
-			return addChartFile(tw, source, rel, path.Join(module, relSlash))
+			if tracker != nil {
+				tracker.Entries++
+				if tracker.Limits.MaxEntries > 0 && tracker.Entries > tracker.Limits.MaxEntries {
+					return fmt.Errorf("%w: chart archive entries exceed %d", archiveio.ErrLimit, tracker.Limits.MaxEntries)
+				}
+			}
+			return addChartFile(tw, source, rel, path.Join(module, relSlash), tracker)
 		})
 }
 
-func addChartFile(tw *tar.Writer, source *misc.ChartSource, name, archiveName string) (err error) {
+func hasGitPathSegment(relSlash string) bool {
+	for _, seg := range strings.Split(relSlash, "/") {
+		if strings.EqualFold(seg, ".git") {
+			return true
+		}
+	}
+	return false
+}
+
+func addChartFile(
+	tw *tar.Writer, source *misc.ChartSource, name, archiveName string, tracker *misc.CopyTreeTracker,
+) (err error) {
 	f, err := source.OpenRegular(name)
 	if err != nil {
 		return err
@@ -571,6 +632,12 @@ func addChartFile(tw *tar.Writer, source *misc.ChartSource, name, archiveName st
 	info, err := f.Stat()
 	if err != nil {
 		return err
+	}
+	if tracker != nil && tracker.Limits.MaxBytes > 0 {
+		if info.Size() > tracker.Limits.MaxBytes-tracker.Bytes {
+			return fmt.Errorf("%w: chart archive content exceeds %d bytes", archiveio.ErrLimit, tracker.Limits.MaxBytes)
+		}
+		tracker.Bytes += info.Size()
 	}
 	header, err := tar.FileInfoHeader(info, "")
 	if err != nil {
@@ -587,6 +654,6 @@ func addChartFile(tw *tar.Writer, source *misc.ChartSource, name, archiveName st
 	if err := tw.WriteHeader(header); err != nil {
 		return err
 	}
-	_, err = io.Copy(tw, f)
+	_, err = io.Copy(tw, io.LimitReader(f, info.Size()))
 	return err
 }

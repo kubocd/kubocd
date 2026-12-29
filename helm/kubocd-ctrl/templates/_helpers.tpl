@@ -185,6 +185,82 @@ Resolve controller.security.restrictPackageSources (omitted means "false").
 {{- end -}}
 
 {{/*
+Resolve controller.enabled (omitted means "false").
+*/}}
+{{- define "kubocd.controller.enabled" -}}
+{{- $ctrl := .Values.controller | default dict -}}
+{{- include "kubocd.strictBool" (dict "value" (index $ctrl "enabled") "name" "controller.enabled") -}}
+{{- end -}}
+
+{{/*
+Resolve controller.allowDNSLookups (omitted means "false").
+*/}}
+{{- define "kubocd.controller.allowDNSLookups" -}}
+{{- $ctrl := .Values.controller | default dict -}}
+{{- include "kubocd.strictBool" (dict "value" (index $ctrl "allowDNSLookups") "name" "controller.allowDNSLookups") -}}
+{{- end -}}
+
+{{/*
+Resolve controller.metrics.enabled (omitted means "false").
+*/}}
+{{- define "kubocd.controller.metrics.enabled" -}}
+{{- $ctrl := .Values.controller | default dict -}}
+{{- $metrics := $ctrl.metrics | default dict -}}
+{{- include "kubocd.strictBool" (dict "value" (index $metrics "enabled") "name" "controller.metrics.enabled") -}}
+{{- end -}}
+
+{{/*
+Resolve controller.metrics.secured (omitted under --reuse-values means "false").
+*/}}
+{{- define "kubocd.controller.metrics.secured" -}}
+{{- $ctrl := .Values.controller | default dict -}}
+{{- $metrics := $ctrl.metrics | default dict -}}
+{{- include "kubocd.strictBool" (dict "value" (index $metrics "secured") "name" "controller.metrics.secured") -}}
+{{- end -}}
+
+{{/*
+Resolve controller.metrics.serviceMonitor.enabled (omitted means "false").
+*/}}
+{{- define "kubocd.controller.metrics.serviceMonitor.enabled" -}}
+{{- $ctrl := .Values.controller | default dict -}}
+{{- $metrics := $ctrl.metrics | default dict -}}
+{{- $monitor := $metrics.serviceMonitor | default dict -}}
+{{- include "kubocd.strictBool" (dict "value" (index $monitor "enabled") "name" "controller.metrics.serviceMonitor.enabled") -}}
+{{- end -}}
+
+{{/*
+Resolve networkPolicies.enabled (omitted under --reuse-values means "false").
+*/}}
+{{- define "kubocd.controller.networkPolicies.enabled" -}}
+{{- $np := .Values.networkPolicies | default dict -}}
+{{- include "kubocd.strictBool" (dict "value" (index $np "enabled") "name" "networkPolicies.enabled") -}}
+{{- end -}}
+
+{{/*
+Resolve controller.deployInControlPlane (omitted means "false").
+*/}}
+{{- define "kubocd.controller.deployInControlPlane" -}}
+{{- $ctrl := .Values.controller | default dict -}}
+{{- include "kubocd.strictBool" (dict "value" (index $ctrl "deployInControlPlane") "name" "controller.deployInControlPlane") -}}
+{{- end -}}
+
+{{/*
+Resolve controller.disableProbes (omitted means "false").
+*/}}
+{{- define "kubocd.controller.disableProbes" -}}
+{{- $ctrl := .Values.controller | default dict -}}
+{{- include "kubocd.strictBool" (dict "value" (index $ctrl "disableProbes") "name" "controller.disableProbes") -}}
+{{- end -}}
+
+{{/*
+Resolve config.enabled (omitted means "false").
+*/}}
+{{- define "kubocd.config.enabled" -}}
+{{- $cfg := .Values.config | default dict -}}
+{{- include "kubocd.strictBool" (dict "value" (index $cfg "enabled") "name" "config.enabled") -}}
+{{- end -}}
+
+{{/*
 Resolve controller.security.executionIdentity (omitted or empty means disabled).
 Validates that non-empty values are valid DNS-1123 subdomain ServiceAccount names (<= 253 chars).
 */}}

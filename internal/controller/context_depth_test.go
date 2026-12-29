@@ -18,11 +18,14 @@ package controller
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	kv1alpha1 "kubocd/api/v1alpha1"
+	"kubocd/internal/configstore"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/go-logr/logr"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
@@ -92,27 +95,50 @@ func TestContextParentDepthExactBoundaryNodeCapAndTransientGetError(t *testing.T
 		}
 	})
 
-	t.Run("node cap over 256 fails recoverably", func(t *testing.T) {
-		objs := make([]client.Object, 0, 260)
-		parents := make([]kv1alpha1.NamespacedName, 0, 256)
-		for i := range 256 {
-			name := fmt.Sprintf("p-%03d", i)
-			objs = append(objs, &kv1alpha1.Context{
-				ObjectMeta: metav1.ObjectMeta{Namespace: sourceOwnerNamespace, Name: name},
-				Spec:       kv1alpha1.ContextSpec{Context: &apiextensionsv1.JSON{Raw: []byte(`{"a":1}`)}},
-				Status:     kv1alpha1.ContextStatus{Phase: kv1alpha1.ContextPhaseReady},
-			})
-			parents = append(parents, kv1alpha1.NamespacedName{Name: name})
-		}
+	t.Run("exact 256 direct parents succeeds and 258 visited nodes fails recoverably", func(t *testing.T) {
 		const ctxRootName = "root"
-		objs = append(objs, &kv1alpha1.Context{
-			ObjectMeta: metav1.ObjectMeta{Namespace: sourceOwnerNamespace, Name: ctxRootName},
-			Spec:       kv1alpha1.ContextSpec{Parents: parents},
-		})
-		cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(objs...).WithStatusSubresource(&kv1alpha1.Context{}).Build()
-		rec := &ContextReconciler{Client: cl, EventRecorder: record.NewFakeRecorder(10), Logger: logr.Discard()}
-		if _, err := rec.Reconcile(context.Background(), ctrl.Request{NamespacedName: types.NamespacedName{Namespace: sourceOwnerNamespace, Name: ctxRootName}}); err == nil {
-			t.Fatal("expected recoverable error when parent graph exceeds 256 visited nodes")
+		buildStar := func(withGrandparent bool) client.Client {
+			objs := make([]client.Object, 0, 260)
+			parents := make([]kv1alpha1.NamespacedName, 0, 256)
+			if withGrandparent {
+				objs = append(objs, &kv1alpha1.Context{
+					ObjectMeta: metav1.ObjectMeta{Namespace: sourceOwnerNamespace, Name: "gp-000"},
+					Spec:       kv1alpha1.ContextSpec{Context: &apiextensionsv1.JSON{Raw: []byte(`{"a":1}`)}},
+					Status:     kv1alpha1.ContextStatus{Phase: kv1alpha1.ContextPhaseReady},
+				})
+			}
+			for i := range 256 {
+				name := fmt.Sprintf("p-%03d", i)
+				spec := kv1alpha1.ContextSpec{Context: &apiextensionsv1.JSON{Raw: []byte(`{"a":1}`)}}
+				if withGrandparent && i == 0 {
+					spec.Parents = []kv1alpha1.NamespacedName{{Name: "gp-000"}}
+				}
+				objs = append(objs, &kv1alpha1.Context{
+					ObjectMeta: metav1.ObjectMeta{Namespace: sourceOwnerNamespace, Name: name},
+					Spec:       spec,
+					Status:     kv1alpha1.ContextStatus{Phase: kv1alpha1.ContextPhaseReady},
+				})
+				parents = append(parents, kv1alpha1.NamespacedName{Name: name})
+			}
+			objs = append(objs, &kv1alpha1.Context{
+				ObjectMeta: metav1.ObjectMeta{Namespace: sourceOwnerNamespace, Name: ctxRootName},
+				Spec:       kv1alpha1.ContextSpec{Parents: parents},
+			})
+			return fake.NewClientBuilder().WithScheme(scheme).WithObjects(objs...).WithStatusSubresource(&kv1alpha1.Context{}).Build()
+		}
+
+		// Positive: root + 256 direct parents = 257 visited nodes (MaxContextParents + 1) succeeds.
+		clOK := buildStar(false)
+		recOK := &ContextReconciler{Client: clOK, EventRecorder: record.NewFakeRecorder(10), Logger: logr.Discard()}
+		if _, err := recOK.Reconcile(context.Background(), ctrl.Request{NamespacedName: types.NamespacedName{Namespace: sourceOwnerNamespace, Name: ctxRootName}}); err != nil {
+			t.Fatalf("expected 256 direct parents (257 visited nodes) to succeed, got %v", err)
+		}
+
+		// Negative: root + 256 parents + 1 grandparent = 258 visited nodes (> maxContextVisitedNodes) fails recoverably.
+		clFail := buildStar(true)
+		recFail := &ContextReconciler{Client: clFail, EventRecorder: record.NewFakeRecorder(10), Logger: logr.Discard()}
+		if _, err := recFail.Reconcile(context.Background(), ctrl.Request{NamespacedName: types.NamespacedName{Namespace: sourceOwnerNamespace, Name: ctxRootName}}); err == nil {
+			t.Fatal("expected recoverable error when parent graph exceeds 257 visited nodes")
 		}
 	})
 
@@ -332,4 +358,362 @@ func TestReleaseContextsCapAndContextNotFoundEventDeduplication(t *testing.T) {
 			t.Fatalf("second reconcile emitted %d duplicate ContextNotFound events, want 0 (%v)", n, rec2.events)
 		}
 	})
+}
+
+func TestMergedContextSizeBudgets(t *testing.T) {
+	scheme := runtime.NewScheme()
+	if err := kv1alpha1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	makePayload := func(key string, valBytes int) *apiextensionsv1.JSON {
+		return &apiextensionsv1.JSON{
+			Raw: []byte(fmt.Sprintf(`{%q:%q}`, key, strings.Repeat("x", valBytes))),
+		}
+	}
+
+	t.Run("single oversized Context is rejected fatally by ContextReconciler and ComputeContext", func(t *testing.T) {
+		huge := &kv1alpha1.Context{
+			ObjectMeta: metav1.ObjectMeta{Namespace: sourceOwnerNamespace, Name: "huge"},
+			Spec:       kv1alpha1.ContextSpec{Context: makePayload("k", MaxContextRawBytes+64)},
+		}
+		cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(huge).WithStatusSubresource(&kv1alpha1.Context{}).Build()
+		recorder := record.NewFakeRecorder(10)
+		rec := &ContextReconciler{Client: cl, EventRecorder: recorder, Logger: logr.Discard()}
+		req := ctrl.Request{NamespacedName: types.NamespacedName{Namespace: sourceOwnerNamespace, Name: "huge"}}
+		if _, err := rec.Reconcile(context.Background(), req); err != nil {
+			t.Fatalf("expected fatal non-retrying ContextTooLarge error, got %v", err)
+		}
+		got := &kv1alpha1.Context{}
+		if err := cl.Get(context.Background(), req.NamespacedName, got); err != nil {
+			t.Fatal(err)
+		}
+		if got.Status.Phase != kv1alpha1.ContextPhaseError {
+			t.Fatalf("unexpected oversized Context phase: %q, want ERROR", got.Status.Phase)
+		}
+		select {
+		case ev := <-recorder.Events:
+			if !strings.Contains(ev, "ContextTooLarge") {
+				t.Fatalf("unexpected oversized Context event: %q", ev)
+			}
+		default:
+			t.Fatal("expected ContextTooLarge Warning event")
+		}
+	})
+
+	t.Run("multiple valid parent Contexts whose merged status exceeds 1 MiB or cumulative raw exceeds 4 MiB fail fatally", func(t *testing.T) {
+		objs := make([]client.Object, 0, 8)
+		parents := make([]kv1alpha1.NamespacedName, 0, 6)
+		for i := range 6 {
+			name := fmt.Sprintf("p-%d", i)
+			p := &kv1alpha1.Context{
+				ObjectMeta: metav1.ObjectMeta{Namespace: sourceOwnerNamespace, Name: name},
+				Spec:       kv1alpha1.ContextSpec{Context: makePayload(fmt.Sprintf("k%d", i), 800*1024)},
+				Status:     kv1alpha1.ContextStatus{Phase: kv1alpha1.ContextPhaseReady},
+			}
+			objs = append(objs, p)
+			parents = append(parents, kv1alpha1.NamespacedName{Namespace: sourceOwnerNamespace, Name: name})
+		}
+		// 2 parents (1.6 MiB total) exceed MaxContextStatusBytes (1 MiB) on ContextReconciler.
+		statusOverflow := &kv1alpha1.Context{
+			ObjectMeta: metav1.ObjectMeta{Namespace: sourceOwnerNamespace, Name: "status-overflow"},
+			Spec:       kv1alpha1.ContextSpec{Parents: parents[:2]},
+		}
+		// 6 parents (4.8 MiB total) exceed MaxMergedContextBytes (4 MiB) before decoding all parents.
+		rawOverflow := &kv1alpha1.Context{
+			ObjectMeta: metav1.ObjectMeta{Namespace: sourceOwnerNamespace, Name: "raw-overflow"},
+			Spec:       kv1alpha1.ContextSpec{Parents: parents},
+		}
+		objs = append(objs, statusOverflow, rawOverflow)
+		cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(objs...).WithStatusSubresource(&kv1alpha1.Context{}).Build()
+		recorder := record.NewFakeRecorder(10)
+		rec := &ContextReconciler{Client: cl, EventRecorder: recorder, Logger: logr.Discard()}
+		for _, name := range []string{"status-overflow", "raw-overflow"} {
+			req := ctrl.Request{NamespacedName: types.NamespacedName{Namespace: sourceOwnerNamespace, Name: name}}
+			if _, err := rec.Reconcile(context.Background(), req); err != nil {
+				t.Fatalf("%s: expected fatal ContextTooLarge, got %v", name, err)
+			}
+			got := &kv1alpha1.Context{}
+			if err := cl.Get(context.Background(), req.NamespacedName, got); err != nil {
+				t.Fatal(err)
+			}
+			if got.Status.Phase != kv1alpha1.ContextPhaseError {
+				t.Fatalf("%s: unexpected status phase=%q, want ERROR", name, got.Status.Phase)
+			}
+			select {
+			case ev := <-recorder.Events:
+				if !strings.Contains(ev, "ContextTooLarge") {
+					t.Fatalf("%s: unexpected event %q", name, ev)
+				}
+			default:
+				t.Fatalf("%s: expected ContextTooLarge Warning event", name)
+			}
+		}
+
+		// ComputeContext rejects 6 valid contexts whose cumulative size exceeds 4 MiB, while accepting 1 valid/empty context.
+		rel := &kv1alpha1.Release{
+			ObjectMeta: metav1.ObjectMeta{Namespace: sourceOwnerNamespace, Name: "rel"},
+			Spec:       kv1alpha1.ReleaseSpec{Contexts: parents},
+		}
+		store := configstore.New()
+		if _, _, rerr := ComputeContext(context.Background(), cl, rel, store, nil); rerr == nil || !rerr.IsFatal() || !strings.Contains(rerr.Error(), "exceeds maximum size limit") {
+			t.Fatalf("expected fatal ContextTooLarge in ComputeContext, got %v", rerr)
+		}
+		emptyCtx := &kv1alpha1.Context{
+			ObjectMeta: metav1.ObjectMeta{Namespace: sourceOwnerNamespace, Name: "empty-ctx"},
+			Status:     kv1alpha1.ContextStatus{Phase: kv1alpha1.ContextPhaseReady},
+		}
+		clOK := fake.NewClientBuilder().WithScheme(scheme).WithObjects(emptyCtx).WithStatusSubresource(&kv1alpha1.Context{}).Build()
+		relOK := &kv1alpha1.Release{
+			ObjectMeta: metav1.ObjectMeta{Namespace: sourceOwnerNamespace, Name: "rel-ok"},
+			Spec:       kv1alpha1.ReleaseSpec{Contexts: []kv1alpha1.NamespacedName{{Namespace: sourceOwnerNamespace, Name: "empty-ctx"}}},
+		}
+		if _, _, rerr := ComputeContext(context.Background(), clOK, relOK, store, map[string]interface{}{"d": 1}); rerr != nil {
+			t.Fatalf("valid empty Context failed ComputeContext: %v", rerr)
+		}
+	})
+
+	t.Run("rejects over-deep and high-node Context JSON and huge json.Number exponents in sameValue", func(t *testing.T) {
+		deepJSON := []byte(strings.Repeat(`{"a":`, 80) + `1` + strings.Repeat(`}`, 80))
+		manyNodesJSON := []byte(`{"a":[` + strings.Repeat(`0,`, 50005) + `0]}`)
+		for name, raw := range map[string][]byte{
+			"too_deep": deepJSON,
+			"too_many": manyNodesJSON,
+		} {
+			ctxObj := &kv1alpha1.Context{
+				ObjectMeta: metav1.ObjectMeta{Namespace: sourceOwnerNamespace, Name: name},
+				Spec:       kv1alpha1.ContextSpec{Context: &apiextensionsv1.JSON{Raw: raw}},
+			}
+			cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(ctxObj).WithStatusSubresource(&kv1alpha1.Context{}).Build()
+			recorder := record.NewFakeRecorder(10)
+			reconciler := &ContextReconciler{Client: cl, EventRecorder: recorder, Logger: logr.Discard()}
+			req := ctrl.Request{NamespacedName: types.NamespacedName{Namespace: sourceOwnerNamespace, Name: name}}
+			if _, err := reconciler.Reconcile(context.Background(), req); err != nil {
+				t.Fatalf("%s: expected fatal ContextTooLarge (nil error), got %v", name, err)
+			}
+			got := &kv1alpha1.Context{}
+			if err := cl.Get(context.Background(), req.NamespacedName, got); err != nil {
+				t.Fatal(err)
+			}
+			if got.Status.Phase != kv1alpha1.ContextPhaseError {
+				t.Fatalf("%s: got phase %q, want ERROR", name, got.Status.Phase)
+			}
+		}
+
+		// Huge scientific-notation exponents fall back to string equality instead of big.Rat blowup.
+		if sameValue(json.Number("1e99999999"), json.Number("1e99999998")) {
+			t.Fatal("distinct huge exponents must not compare equal")
+		}
+		if !sameValue(json.Number("1e99999999"), json.Number("1e99999999")) {
+			t.Fatal("identical huge exponents should compare equal")
+		}
+		if !sameValue(json.Number("1e-500000"), json.Number("1e-500000")) {
+			t.Fatal("identical huge negative exponents should compare equal")
+		}
+		if !sameValue(json.Number("1.0"), json.Number("1e0")) {
+			t.Fatal("normal equivalent numbers must still compare equal")
+		}
+	})
+}
+
+func TestContextLinearMergeAndNodeBudget(t *testing.T) {
+	scheme := runtime.NewScheme()
+	if err := kv1alpha1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	t.Run("context merge stays linear across 256 refs, bounds cumulative nodes, and preserves defaultContext", func(t *testing.T) {
+		buildFlatContext := func(prefix string, count int) []byte {
+			var b strings.Builder
+			b.WriteByte('{')
+			for i := range count {
+				if i > 0 {
+					b.WriteByte(',')
+				}
+				fmt.Fprintf(&b, `"%s%05d":0`, prefix, i)
+			}
+			b.WriteByte('}')
+			return []byte(b.String())
+		}
+		c0 := &kv1alpha1.Context{
+			ObjectMeta: metav1.ObjectMeta{Namespace: sourceOwnerNamespace, Name: "c0"},
+			Status:     kv1alpha1.ContextStatus{Phase: kv1alpha1.ContextPhaseReady, Context: &apiextensionsv1.JSON{Raw: buildFlatContext("a", 40000)}},
+		}
+		c1 := &kv1alpha1.Context{
+			ObjectMeta: metav1.ObjectMeta{Namespace: sourceOwnerNamespace, Name: "c1"},
+			Status:     kv1alpha1.ContextStatus{Phase: kv1alpha1.ContextPhaseReady, Context: &apiextensionsv1.JSON{Raw: buildFlatContext("b", 40000)}},
+		}
+		c2 := &kv1alpha1.Context{
+			ObjectMeta: metav1.ObjectMeta{Namespace: sourceOwnerNamespace, Name: "c2"},
+			Status:     kv1alpha1.ContextStatus{Phase: kv1alpha1.ContextPhaseReady, Context: &apiextensionsv1.JSON{Raw: buildFlatContext("c", 40000)}},
+		}
+		cEmpty := &kv1alpha1.Context{
+			ObjectMeta: metav1.ObjectMeta{Namespace: sourceOwnerNamespace, Name: "c-empty"},
+			Status:     kv1alpha1.ContextStatus{Phase: kv1alpha1.ContextPhaseReady, Context: &apiextensionsv1.JSON{Raw: []byte(`{}`)}},
+		}
+		cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(c0, c1, c2, cEmpty).WithStatusSubresource(&kv1alpha1.Context{}).Build()
+		store := configstore.New()
+
+		// 3 x 40k nodes = 120k > MaxMergedContextNodes (100k) -> rejected promptly with fatal ContextTooLarge.
+		relOver := &kv1alpha1.Release{
+			ObjectMeta: metav1.ObjectMeta{Namespace: sourceOwnerNamespace, Name: "rel-over"},
+			Spec: kv1alpha1.ReleaseSpec{Contexts: []kv1alpha1.NamespacedName{
+				{Namespace: sourceOwnerNamespace, Name: "c0"},
+				{Namespace: sourceOwnerNamespace, Name: "c1"},
+				{Namespace: sourceOwnerNamespace, Name: "c2"},
+			}},
+		}
+		if _, _, rerr := ComputeContext(context.Background(), cl, relOver, store, nil); rerr == nil || !rerr.IsFatal() || !strings.Contains(rerr.Error(), "exceed") {
+			t.Fatalf("expected fatal cumulative node limit error, got %v", rerr)
+		}
+
+		// 2 x 40k nodes + 254 empty contexts = 256 entries -> strictly linear (no quadratic cloning) and defaultContext untouched.
+		refs := make([]kv1alpha1.NamespacedName, 0, MaxReleaseContexts)
+		refs = append(refs,
+			kv1alpha1.NamespacedName{Namespace: sourceOwnerNamespace, Name: "c0"},
+			kv1alpha1.NamespacedName{Namespace: sourceOwnerNamespace, Name: "c1"},
+		)
+		for len(refs) < MaxReleaseContexts {
+			refs = append(refs, kv1alpha1.NamespacedName{Namespace: sourceOwnerNamespace, Name: "c-empty"})
+		}
+		relLin := &kv1alpha1.Release{
+			ObjectMeta: metav1.ObjectMeta{Namespace: sourceOwnerNamespace, Name: "rel-lin"},
+			Spec:       kv1alpha1.ReleaseSpec{Contexts: refs},
+		}
+		defaultCtx := map[string]interface{}{"nested": map[string]interface{}{"orig": "keep"}}
+		start := time.Now()
+		merged, _, rerr := ComputeContext(context.Background(), cl, relLin, store, defaultCtx)
+		if rerr != nil {
+			t.Fatalf("linear 256-entry merge failed: %v", rerr)
+		}
+		if elapsed := time.Since(start); elapsed > 2*time.Second {
+			t.Fatalf("256-entry Context merge took too long (possible quadratic clone): %s", elapsed)
+		}
+		if len(merged) != 80001 {
+			t.Fatalf("expected 80001 merged keys, got %d", len(merged))
+		}
+		if _, leaked := defaultCtx["a00000"]; leaked {
+			t.Fatal("in-place merge mutated caller defaultContext")
+		}
+	})
+}
+
+func TestContextObservedGenerationBlocksStaleCrossNamespaceReads(t *testing.T) {
+	scheme := runtime.NewScheme()
+	if err := kv1alpha1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	const (
+		ownerNS      = "platform-obs"
+		consumerNS   = "tenant-obs"
+		sharedName   = "shared-obs"
+		legacyName   = "legacy-obs"
+		deletingName = "deleting-obs"
+		childName    = "child-obs"
+	)
+
+	parent := &kv1alpha1.Context{
+		ObjectMeta: metav1.ObjectMeta{Namespace: ownerNS, Name: sharedName, Generation: 2},
+		Spec: kv1alpha1.ContextSpec{
+			AllowedNamespaces: kv1alpha1.AllowedNamespaces{consumerNS},
+			Context:           &apiextensionsv1.JSON{Raw: []byte(`{"public":"fresh-gen2"}`)},
+		},
+		Status: kv1alpha1.ContextStatus{
+			Phase:              kv1alpha1.ContextPhaseReady,
+			ObservedGeneration: 1,
+			Context:            &apiextensionsv1.JSON{Raw: []byte(`{"secret":"stale-gen1-private"}`)},
+		},
+	}
+	legacy := &kv1alpha1.Context{
+		ObjectMeta: metav1.ObjectMeta{Namespace: ownerNS, Name: legacyName, Generation: 1},
+		Spec: kv1alpha1.ContextSpec{
+			AllowedNamespaces: kv1alpha1.AllowedNamespaces{consumerNS},
+			Context:           &apiextensionsv1.JSON{Raw: []byte(`{"public":"ok"}`)},
+		},
+		Status: kv1alpha1.ContextStatus{
+			Phase:              kv1alpha1.ContextPhaseReady,
+			ObservedGeneration: 0,
+		},
+	}
+	now := metav1.Now()
+	deleting := &kv1alpha1.Context{
+		ObjectMeta: metav1.ObjectMeta{Namespace: ownerNS, Name: deletingName, Generation: 1, DeletionTimestamp: &now, Finalizers: []string{"test/finalizer"}},
+		Spec: kv1alpha1.ContextSpec{
+			AllowedNamespaces: kv1alpha1.AllowedNamespaces{consumerNS},
+			Context:           &apiextensionsv1.JSON{Raw: []byte(`{"public":"ok"}`)},
+		},
+		Status: kv1alpha1.ContextStatus{
+			Phase:              kv1alpha1.ContextPhaseReady,
+			ObservedGeneration: 1,
+		},
+	}
+	child := &kv1alpha1.Context{
+		ObjectMeta: metav1.ObjectMeta{Namespace: consumerNS, Name: childName, Generation: 1},
+		Spec: kv1alpha1.ContextSpec{
+			Parents: []kv1alpha1.NamespacedName{{Namespace: ownerNS, Name: sharedName}},
+		},
+	}
+	cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(parent, legacy, deleting, child).WithStatusSubresource(&kv1alpha1.Context{}).Build()
+	rec := &ContextReconciler{Client: cl, EventRecorder: record.NewFakeRecorder(16), Logger: logr.Discard()}
+	store := configstore.New()
+
+	// Stale gen-1, legacy ObservedGeneration=0, and deleting Contexts must all be rejected by ComputeContext.
+	for _, name := range []string{sharedName, legacyName, deletingName} {
+		rel := &kv1alpha1.Release{
+			ObjectMeta: metav1.ObjectMeta{Namespace: consumerNS, Name: "rel-" + name},
+			Spec: kv1alpha1.ReleaseSpec{
+				Contexts: []kv1alpha1.NamespacedName{{Namespace: ownerNS, Name: name}},
+			},
+		}
+		if merged, _, rerr := ComputeContext(context.Background(), cl, rel, store, nil); rerr == nil || merged != nil {
+			t.Fatalf("ComputeContext(%s) should reject stale/unready Context, got merged=%v err=%v", name, merged, rerr)
+		}
+	}
+
+	// Child ContextReconciler must refuse to copy stale gen-1 Status.Context from parent.
+	childKey := types.NamespacedName{Namespace: consumerNS, Name: childName}
+	if _, err := rec.Reconcile(context.Background(), ctrl.Request{NamespacedName: childKey}); err == nil {
+		t.Fatal("expected child Context reconcile to fail while parent ObservedGeneration < Generation")
+	}
+	gotChild := &kv1alpha1.Context{}
+	if err := cl.Get(context.Background(), childKey, gotChild); err != nil {
+		t.Fatal(err)
+	}
+	if gotChild.Status.Phase != kv1alpha1.ContextPhaseError || gotChild.Status.Context != nil {
+		t.Fatalf("child Context must stay ERROR with nil status.context, got phase=%q ctx=%v", gotChild.Status.Phase, gotChild.Status.Context)
+	}
+
+	// Reconciling parent clears stale status.context and stamps ObservedGeneration = 2.
+	parentKey := types.NamespacedName{Namespace: ownerNS, Name: sharedName}
+	if _, err := rec.Reconcile(context.Background(), ctrl.Request{NamespacedName: parentKey}); err != nil {
+		t.Fatalf("parent reconcile failed: %v", err)
+	}
+	gotParent := &kv1alpha1.Context{}
+	if err := cl.Get(context.Background(), parentKey, gotParent); err != nil {
+		t.Fatal(err)
+	}
+	if !gotParent.IsReady() || gotParent.Status.ObservedGeneration != 2 || gotParent.Status.Context != nil {
+		t.Fatalf("expected reconciled parent READY gen 2 with nil status.context, got %+v", gotParent.Status)
+	}
+
+	// Now both ComputeContext and child ContextReconciler succeed and observe only fresh gen-2 values.
+	rel := &kv1alpha1.Release{
+		ObjectMeta: metav1.ObjectMeta{Namespace: consumerNS, Name: "rel-" + sharedName},
+		Spec: kv1alpha1.ReleaseSpec{
+			Contexts: []kv1alpha1.NamespacedName{{Namespace: ownerNS, Name: sharedName}},
+		},
+	}
+	merged, _, rerr := ComputeContext(context.Background(), cl, rel, store, nil)
+	if rerr != nil || merged["public"] != "fresh-gen2" || merged["secret"] != nil {
+		t.Fatalf("ComputeContext after parent reconcile got %v (%v), want fresh-gen2 without secret", merged, rerr)
+	}
+	if _, err := rec.Reconcile(context.Background(), ctrl.Request{NamespacedName: childKey}); err != nil {
+		t.Fatalf("child reconcile after parent ready failed: %v", err)
+	}
+	if err := cl.Get(context.Background(), childKey, gotChild); err != nil {
+		t.Fatal(err)
+	}
+	if !gotChild.IsReady() || gotChild.Status.ObservedGeneration != 1 || gotChild.Status.Context == nil ||
+		!strings.Contains(string(gotChild.Status.Context.Raw), "fresh-gen2") ||
+		strings.Contains(string(gotChild.Status.Context.Raw), "stale-gen1-private") {
+		t.Fatalf("child Context status mismatch after parent reconcile: %+v", gotChild.Status)
+	}
 }

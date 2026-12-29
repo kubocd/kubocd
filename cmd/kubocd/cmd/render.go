@@ -243,8 +243,10 @@ var renderCmd = &cobra.Command{
 				errorOnContainer = pkgContainer.SetPackage(pkgOriginal, nil, "0.0.0@sha256:0000000000000000000000000",
 					configStore, renderPackageFunctions())
 				// Compute status to give the map module->helmChart (Need to fetch helm charts)
-				if err := fetchRenderCharts(work, target, pkgContainer, packageFolder); err != nil {
-					return err
+				if errorOnContainer == nil {
+					if err := fetchRenderCharts(work, target, pkgContainer, packageFolder); err != nil {
+						return err
+					}
 				}
 
 			} else {
@@ -276,10 +278,11 @@ var renderCmd = &cobra.Command{
 
 				errorOnContainer = pkgContainer.SetPackage(pkgOriginal, status, "0.0.0@sha256:0000000000000000000000000",
 					configStore, renderPackageFunctions())
-				renderLog.V(1).Info("Setting package in pkgContainer OK")
-
-				if err := extractRenderPackage(work, archiveName, target, status); err != nil {
-					return err
+				if errorOnContainer == nil {
+					renderLog.V(1).Info("Setting package in pkgContainer OK")
+					if err := extractRenderPackage(work, archiveName, target, pkgContainer.Package, status); err != nil {
+						return err
+					}
 				}
 
 			}
@@ -350,7 +353,7 @@ var renderCmd = &cobra.Command{
 			}
 			inputs = append(inputs, generatedInputs...)
 			claims, err := controller.PreviewClaims(context.Background(), k8sClient, release, pkgContainer.ParamClaimDecls,
-				parameters, inputs)
+				parameters, inputs, configStore.GetTrustedRoleNamespaces()...)
 			if err != nil {
 				return err
 			}
@@ -834,7 +837,7 @@ func readRenderPackageMetadata(work misc.RootedDir, archiveName string,
 }
 
 func extractRenderPackage(work misc.RootedDir, archiveName string,
-	target misc.RootedDir, status *kubopackage.Status) error {
+	target misc.RootedDir, pkg *kubopackage.Package, status *kubopackage.Status) error {
 	manifest, err := misc.PrepareDir(work, "manifest.tar")
 	if err != nil {
 		return err
@@ -842,5 +845,14 @@ func extractRenderPackage(work misc.RootedDir, archiveName string,
 	if err := tgz.ExtractAllAt(work, archiveName, manifest, renderParams.sourceOptions.ArchiveLimits); err != nil {
 		return err
 	}
-	return cmn.ExtractPackageCharts(manifest, target, status, renderParams.sourceOptions.ArchiveLimits)
+	var allowed map[string]bool
+	if pkg != nil {
+		allowed = make(map[string]bool, len(pkg.Modules))
+		for _, m := range pkg.Modules {
+			if m != nil && m.Name != "" {
+				allowed[m.Name] = true
+			}
+		}
+	}
+	return cmn.ExtractPackageChartsForModules(manifest, target, status, allowed, renderParams.sourceOptions.ArchiveLimits)
 }

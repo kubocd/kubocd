@@ -45,7 +45,9 @@ spec:
 
 
 {{- $metrics := .Values.webhook.metrics | default dict }}
-{{ if and $metrics.enabled $metrics.secured }}
+{{- $metricsEnabled := eq (include "kubocd.webhook.metrics.enabled" .) "true" }}
+{{- $metricsSecured := eq (include "kubocd.webhook.metrics.secured" .) "true" }}
+{{ if and $metricsEnabled $metricsSecured }}
 
 {{ if not $metrics.certificateClusterIssuer }}
 ---

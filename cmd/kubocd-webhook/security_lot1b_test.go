@@ -34,6 +34,7 @@ import (
 	"math/big"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -312,4 +313,55 @@ func assertWebhookCertHotReload(t *testing.T, certDir, whAddr string) {
 		defer func() { _ = conn.Close() }()
 		return conn.ConnectionState().PeerCertificates[0].SerialNumber.Int64() == 2002
 	})
+}
+
+func TestWebhookMuxClosesRejectedConnections(t *testing.T) {
+	handler := newWebhookMux(64, logr.Discard())
+
+	cases := []struct {
+		name       string
+		method     string
+		path       string
+		body       []byte
+		wantStatus int
+		wantClose  bool
+	}{
+		{
+			name:       "404 unknown path closes connection",
+			method:     http.MethodGet,
+			path:       "/unknown",
+			wantStatus: http.StatusNotFound,
+			wantClose:  true,
+		},
+		{
+			name:       "405 non-POST closes connection",
+			method:     http.MethodGet,
+			path:       releaseWebhookValidatePath,
+			wantStatus: http.StatusMethodNotAllowed,
+			wantClose:  true,
+		},
+		{
+			name:       "413 oversized content length closes connection",
+			method:     http.MethodPost,
+			path:       releaseWebhookValidatePath,
+			body:       bytes.Repeat([]byte("a"), 65),
+			wantStatus: http.StatusRequestEntityTooLarge,
+			wantClose:  true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(tc.method, tc.path, bytes.NewReader(tc.body))
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, req)
+			if rec.Code != tc.wantStatus {
+				t.Fatalf("status = %d, want %d", rec.Code, tc.wantStatus)
+			}
+			gotClose := strings.EqualFold(rec.Header().Get("Connection"), "close")
+			if gotClose != tc.wantClose {
+				t.Fatalf("Connection header = %q, want close=%v", rec.Header().Get("Connection"), tc.wantClose)
+			}
+		})
+	}
 }

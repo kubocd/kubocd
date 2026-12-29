@@ -434,11 +434,9 @@ func TestSuspendedReleasePreservesHelmRepositoryAfterPodRestartWipesEmptyDir(t *
 		release:            demoRelease(t, testbed),
 		helmRepositoryName: hrKey.Name,
 	}
-	if !testbed.reconciler.hasActiveDifferentServedRevision(op, metaFolder, newRev) {
-		t.Fatal("expected hasActiveDifferentServedRevision to fall back to durable HelmRepository annotation after Pod restart")
-	}
-	if testbed.reconciler.hasActiveDifferentServedRevision(op, metaFolder, origRev) {
-		t.Fatal("expected hasActiveDifferentServedRevision to return false when incoming revision matches active HelmRepository annotation")
+	servedRev, err := testbed.reconciler.activeServedRevision(op, metaFolder)
+	if err != nil || servedRev != origRev || servedRev == newRev {
+		t.Fatalf("activeServedRevision after Pod restart = (%q, %v), want %q (different from %q)", servedRev, err, origRev, newRev)
 	}
 	afterHR := &sourcev1.HelmRepository{}
 	if err := testbed.client.Get(context.Background(), hrKey, afterHR); err != nil {
@@ -733,5 +731,233 @@ func TestSuspendedReleaseDoesNotMutateOwnedClaimsOrExitSuspended(t *testing.T) {
 	}
 	if after.Spec.Target.Provisioner != "postgresql" {
 		t.Fatalf("existing Claim target changed while suspended: got %q, want postgresql", after.Spec.Target.Provisioner)
+	}
+}
+
+func TestSuspendedReleasePreservesProtectionAndWorksOnFloatingTagMove(t *testing.T) {
+	protectedPkg := strings.Replace(fmt.Sprintf(reconciledPackage, "replicaCount: 1"), "tag: 0.1.0\n", "tag: 0.1.0\nprotected: true\n", 1)
+	testbed := newReleaseTestbed(t, protectedPkg, "", "")
+	changeRelease(t, testbed, func(r *kv1alpha1.Release) { r.Generation = 1 })
+	settle(t, testbed)
+
+	settled := demoRelease(t, testbed)
+	origRev := settled.Status.ProtectedRevision
+	if !settled.Status.Protected || settled.Status.PrintProtected != "X" || origRev == "" {
+		t.Fatalf("unexpected settled protected status: %+v", settled.Status)
+	}
+
+	// Suspend the Release and settle in SUSPENDED phase.
+	changeRelease(t, testbed, func(r *kv1alpha1.Release) {
+		r.Spec.Suspended = true
+		r.Generation++
+	})
+	testbed.reconcile(t)
+	suspendedGen := demoRelease(t, testbed).Generation
+	if rel := demoRelease(t, testbed); rel.Status.Phase != kv1alpha1.ReleasePhaseSuspended ||
+		rel.Status.PrintProtected != "X" || rel.Status.ProtectedGeneration != suspendedGen || rel.Status.ProtectedRevision != origRev {
+		t.Fatalf("unexpected suspended status before tag move: phase=%q print=%q protGen=%d (want %d) protRev=%q",
+			rel.Status.Phase, rel.Status.PrintProtected, rel.Status.ProtectedGeneration, suspendedGen, rel.Status.ProtectedRevision)
+	}
+
+	// Advance the floating OCI tag to a new digest (with unreachable URL so any fetch/stage attempt would error).
+	newDigest := strings.Repeat("d", 64)
+	newRev := "0.1.0@sha256:" + newDigest
+	ociKey := types.NamespacedName{Namespace: "apps", Name: fmt.Sprintf(OciRepositoryNameFormat, "demo")}
+	oci := &sourcev1.OCIRepository{}
+	if err := testbed.client.Get(context.Background(), ociKey, oci); err != nil {
+		t.Fatal(err)
+	}
+	oci.Status.Artifact.Revision = newRev
+	oci.Status.Artifact.URL = "http://127.0.0.1:1/unserved-unprotected.tgz"
+	if err := testbed.client.Update(context.Background(), oci); err != nil {
+		t.Fatal(err)
+	}
+
+	metaFolder := filepath.Join(testbed.reconciler.ServerRoot, "meta", "apps", "demo")
+	origManifestBefore, err := os.ReadFile(filepath.Join(metaFolder, "original.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Reconcile both with served-revision.txt present and after wiping served-revision.txt (Pod restart).
+	for _, step := range []string{"with_served_file", "after_emptydir_wipe"} {
+		if step == "after_emptydir_wipe" {
+			if err := os.Remove(filepath.Join(metaFolder, servedRevisionFileName)); err != nil && !os.IsNotExist(err) {
+				t.Fatal(err)
+			}
+		}
+		got := testbed.reconcile(t)
+		if got.err != nil {
+			t.Fatalf("%s: reconcile returned unexpected error: %v", step, got.err)
+		}
+		rel := demoRelease(t, testbed)
+		if rel.Status.Phase != kv1alpha1.ReleasePhaseSuspended ||
+			!rel.Status.Protected || rel.Status.PrintProtected != "X" ||
+			rel.Status.ProtectedGeneration != suspendedGen || rel.Status.ProtectedRevision != origRev {
+			t.Fatalf("%s: floating tag move while suspended altered frozen status: phase=%q prot=%t print=%q protGen=%d protRev=%q",
+				step, rel.Status.Phase, rel.Status.Protected, rel.Status.PrintProtected, rel.Status.ProtectedGeneration, rel.Status.ProtectedRevision)
+		}
+		if _, err := os.Stat(filepath.Join(testbed.reconciler.ServerRoot, "hr", "apps", "demo", newDigest)); !os.IsNotExist(err) {
+			t.Fatalf("%s: unserved floating-tag digest directory must not be published in /works", step)
+		}
+		origManifestAfter, err := os.ReadFile(filepath.Join(metaFolder, "original.yaml"))
+		if err != nil || string(origManifestAfter) != string(origManifestBefore) {
+			t.Fatalf("%s: metaFolder/original.yaml changed while suspended", step)
+		}
+	}
+
+	// Explicit spec.protected: false override while suspended updates status for the new generation.
+	changeRelease(t, testbed, func(r *kv1alpha1.Release) {
+		f := false
+		r.Spec.Protected = &f
+		r.Generation++
+	})
+	overrideGen := demoRelease(t, testbed).Generation
+	if got := testbed.reconcile(t); got.err != nil {
+		t.Fatalf("reconcile after explicit spec.protected=false failed: %v", got.err)
+	}
+	rel := demoRelease(t, testbed)
+	if rel.Status.Phase != kv1alpha1.ReleasePhaseSuspended ||
+		rel.Status.Protected || rel.Status.PrintProtected != "-" ||
+		rel.Status.ProtectedGeneration != overrideGen || rel.Status.ProtectedRevision != origRev {
+		t.Fatalf("explicit spec.protected=false while suspended did not update cleanly: phase=%q prot=%t print=%q protGen=%d (want %d) protRev=%q",
+			rel.Status.Phase, rel.Status.Protected, rel.Status.PrintProtected, rel.Status.ProtectedGeneration, overrideGen, rel.Status.ProtectedRevision)
+	}
+}
+
+func TestSuspendedProtectedReleaseOverrideRemovalAndRestartAfterTagMove(t *testing.T) {
+	protectedPkg := strings.Replace(fmt.Sprintf(reconciledPackage, "replicaCount: 1"), "tag: 0.1.0\n", "tag: 0.1.0\nprotected: true\n", 1)
+	testbed := newReleaseTestbed(t, protectedPkg, "", "")
+	changeRelease(t, testbed, func(r *kv1alpha1.Release) { r.Generation = 1 })
+	settle(t, testbed)
+	origRev := demoRelease(t, testbed).Status.ProtectedRevision
+
+	// Suspend with explicit spec.protected=false after moving the floating OCI tag.
+	ociKey := types.NamespacedName{Namespace: "apps", Name: fmt.Sprintf(OciRepositoryNameFormat, "demo")}
+	oci := &sourcev1.OCIRepository{}
+	if err := testbed.client.Get(context.Background(), ociKey, oci); err != nil {
+		t.Fatal(err)
+	}
+	oci.Status.Artifact.Revision = "0.1.0@sha256:" + strings.Repeat("d", 64)
+	oci.Status.Artifact.URL = "http://127.0.0.1:1/unserved-unprotected.tgz"
+	if err := testbed.client.Update(context.Background(), oci); err != nil {
+		t.Fatal(err)
+	}
+	changeRelease(t, testbed, func(r *kv1alpha1.Release) {
+		f := false
+		r.Spec.Suspended = true
+		r.Spec.Protected = &f
+		r.Generation++
+	})
+	if got := testbed.reconcile(t); got.err != nil {
+		t.Fatalf("reconcile setting suspended + spec.protected=false failed: %v", got.err)
+	}
+
+	// Removing spec.protected (false -> nil) while suspended after floating-tag move must
+	// re-read original.yaml for the served revision and restore protected ("X"), never leaving "-".
+	changeRelease(t, testbed, func(r *kv1alpha1.Release) {
+		r.Spec.Protected = nil
+		r.Generation++
+	})
+	restoredGen := demoRelease(t, testbed).Generation
+	if got := testbed.reconcile(t); got.err != nil {
+		t.Fatalf("reconcile after removing spec.protected override failed: %v", got.err)
+	}
+	rel := demoRelease(t, testbed)
+	if rel.Status.Phase != kv1alpha1.ReleasePhaseSuspended ||
+		!rel.Status.Protected || rel.Status.PrintProtected != "X" ||
+		rel.Status.ProtectedGeneration != restoredGen || rel.Status.ProtectedRevision != origRev {
+		t.Fatalf("removing spec.protected override while suspended must restore served package protection X: phase=%q prot=%t print=%q protGen=%d (want %d) protRev=%q",
+			rel.Status.Phase, rel.Status.Protected, rel.Status.PrintProtected, rel.Status.ProtectedGeneration, restoredGen, rel.Status.ProtectedRevision)
+	}
+
+	// After an emptyDir wipe (Pod restart) and a spec edit while suspended on protected ("X"),
+	// fail-safe protection ("X") remains preserved for the new generation.
+	metaFolder := filepath.Join(testbed.reconciler.ServerRoot, "meta", "apps", "demo")
+	if err := os.RemoveAll(metaFolder); err != nil {
+		t.Fatal(err)
+	}
+	changeRelease(t, testbed, func(r *kv1alpha1.Release) {
+		r.Spec.Description = "edited after restart"
+		r.Generation++
+	})
+	postRestartGen := demoRelease(t, testbed).Generation
+	if got := testbed.reconcile(t); got.err != nil {
+		t.Fatalf("reconcile after restart + spec edit failed: %v", got.err)
+	}
+	rel = demoRelease(t, testbed)
+	if rel.Status.Phase != kv1alpha1.ReleasePhaseSuspended ||
+		!rel.Status.Protected || rel.Status.PrintProtected != "X" ||
+		rel.Status.ProtectedGeneration != postRestartGen || rel.Status.ProtectedRevision != origRev {
+		t.Fatalf("protected suspended Release after emptyDir wipe + spec edit lost X: phase=%q prot=%t print=%q protGen=%d (want %d) protRev=%q",
+			rel.Status.Phase, rel.Status.Protected, rel.Status.PrintProtected, rel.Status.ProtectedGeneration, postRestartGen, rel.Status.ProtectedRevision)
+	}
+
+	// Conversely, if spec.protected=false was set and then removed (false -> nil) AFTER emptyDir wipe,
+	// fail closed (PrintProtected == "") so package protection=true can never be bypassed.
+	changeRelease(t, testbed, func(r *kv1alpha1.Release) {
+		f := false
+		r.Spec.Protected = &f
+		r.Generation++
+	})
+	if got := testbed.reconcile(t); got.err != nil {
+		t.Fatalf("reconcile setting spec.protected=false after wipe failed: %v", got.err)
+	}
+	changeRelease(t, testbed, func(r *kv1alpha1.Release) {
+		r.Spec.Protected = nil
+		r.Generation++
+	})
+	if got := testbed.reconcile(t); got.err != nil {
+		t.Fatalf("reconcile clearing spec.protected after wipe failed: %v", got.err)
+	}
+	rel = demoRelease(t, testbed)
+	if rel.Status.PrintProtected != "" || rel.Status.ProtectedGeneration != 0 {
+		t.Fatalf("clearing spec.protected=false after emptyDir wipe must fail closed (empty PrintProtected), got print=%q protGen=%d",
+			rel.Status.PrintProtected, rel.Status.ProtectedGeneration)
+	}
+}
+
+func TestSuspendedUnprotectedReleaseKeepsPrintProtectedAcrossSpecEditAfterTagMove(t *testing.T) {
+	unprotectedPkg := fmt.Sprintf(reconciledPackage, "replicaCount: 1")
+	testbed := newReleaseTestbed(t, unprotectedPkg, "", "")
+	changeRelease(t, testbed, func(r *kv1alpha1.Release) { r.Generation = 1 })
+	settle(t, testbed)
+
+	settled := demoRelease(t, testbed)
+	origRev := settled.Status.ProtectedRevision
+	if settled.Status.Protected || settled.Status.PrintProtected != "-" || origRev == "" {
+		t.Fatalf("unexpected settled unprotected status: %+v", settled.Status)
+	}
+
+	// Advance floating OCI tag BEFORE suspending, then suspend (generation 2) and edit description (generation 3).
+	newRev := "0.1.0@sha256:" + strings.Repeat("e", 64)
+	ociKey := types.NamespacedName{Namespace: "apps", Name: fmt.Sprintf(OciRepositoryNameFormat, "demo")}
+	oci := &sourcev1.OCIRepository{}
+	if err := testbed.client.Get(context.Background(), ociKey, oci); err != nil {
+		t.Fatal(err)
+	}
+	oci.Status.Artifact.Revision = newRev
+	oci.Status.Artifact.URL = "http://127.0.0.1:1/unserved.tgz"
+	if err := testbed.client.Update(context.Background(), oci); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, desc := range []string{"suspended after tag move", "edited while suspended"} {
+		changeRelease(t, testbed, func(r *kv1alpha1.Release) {
+			r.Spec.Suspended = true
+			r.Spec.Description = desc
+			r.Generation++
+		})
+		gen := demoRelease(t, testbed).Generation
+		if got := testbed.reconcile(t); got.err != nil {
+			t.Fatalf("%s: reconcile failed: %v", desc, got.err)
+		}
+		rel := demoRelease(t, testbed)
+		if rel.Status.Phase != kv1alpha1.ReleasePhaseSuspended ||
+			rel.Status.Protected || rel.Status.PrintProtected != "-" ||
+			rel.Status.ProtectedGeneration != gen || rel.Status.ProtectedRevision != origRev {
+			t.Fatalf("%s: unprotected suspended Release lost '-': phase=%q prot=%t print=%q protGen=%d (want %d) protRev=%q",
+				desc, rel.Status.Phase, rel.Status.Protected, rel.Status.PrintProtected, rel.Status.ProtectedGeneration, gen, rel.Status.ProtectedRevision)
+		}
 	}
 }

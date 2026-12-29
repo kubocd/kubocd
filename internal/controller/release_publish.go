@@ -22,6 +22,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -270,7 +271,7 @@ func validateChartFileSegment(field, value string) error {
 	if value == "" || len(value) > maxChartSegmentLen {
 		return fmt.Errorf("invalid chart %s length", field)
 	}
-	if value == "." || value == ".." || strings.HasPrefix(value, "-") {
+	if value == "." || value == ".." || strings.HasPrefix(value, ".") || strings.HasPrefix(value, "-") {
 		return fmt.Errorf("invalid chart %s", field)
 	}
 	for i := 0; i < len(value); i++ {
@@ -307,6 +308,21 @@ func (r *ReleaseReconciler) stageAndPublishPackage(
 
 	r.publishMu.Lock()
 	defer r.publishMu.Unlock()
+
+	if canReclaim {
+		// liveDigests comes from an authoritative live APIReader check on the
+		// Release's HelmRepository (NotFound => none; live owned object =>
+		// {annDigest, urlDigest}). Reclaim dead unserved directories immediately
+		// under publishMu before staging or validating the incoming revision so
+		// a subsequent fatal OCIImage error or ChartStorageLimit rejection
+		// cannot leave superseded directories pinned on /works.
+		for _, staleDir := range collectUnprotectedPublishedDirs(releaseHRDir, incomingDigest, liveDigests...) {
+			if err := os.RemoveAll(staleDir); err != nil && !os.IsNotExist(err) {
+				return nil, 0, NewReconcileError(
+					fmt.Errorf("unable to reclaim unserved chart directory: %w", err), false, "LocalFS")
+			}
+		}
+	}
 
 	stagingRoot := filepath.Join(r.ServerRoot, "staging")
 	if err := os.MkdirAll(stagingRoot, 0o700); err != nil {
@@ -356,25 +372,14 @@ func (r *ReleaseReconciler) stageAndPublishPackage(
 		return nil, 0, rerr
 	}
 
-	var reclaimableDirs []string
-	if canReclaim {
-		reclaimableDirs = findReclaimableDirsForStage(releaseHRDir, releaseMetaDir, incomingDigest, liveDigests...)
-	}
 	chartsAlreadyPublished := publishedChartsMatch(publishedDir, sortedFiles, indexBytes)
 
 	// Count both revision.txt and future served-revision.txt along with existing peak replacement bytes.
 	incomingMetaBytes := originalSize + statusSize + int64(len(revision))*2
 	if rerr := r.checkPublishedStorageBudget(
-		stageRoot, publishedDir, sortedFiles, indexBytes, incomingMetaBytes, reclaimableDirs...,
+		stageRoot, publishedDir, sortedFiles, indexBytes, incomingMetaBytes,
 	); rerr != nil {
 		return nil, 0, rerr
-	}
-
-	for _, staleDir := range reclaimableDirs {
-		if err := os.RemoveAll(staleDir); err != nil && !os.IsNotExist(err) {
-			return nil, 0, NewReconcileError(
-				fmt.Errorf("unable to reclaim unserved chart directory: %w", err), false, "LocalFS")
-		}
 	}
 
 	if !chartsAlreadyPublished {
@@ -412,6 +417,9 @@ func collectExpectedCharts(
 		}
 		chartsByFile[tgzName] = chartRef
 	}
+	if len(status.ChartByModule) != len(modules) {
+		return nil, NewReconcileError(errors.New("unexpected chart entry in status.yaml"), true, "OCIImage")
+	}
 	return chartsByFile, nil
 }
 
@@ -423,10 +431,15 @@ func (r *ReleaseReconciler) buildVerifiedChartIndex(
 ) ([]byte, ReconcileError) {
 	index := newChartIndexFile()
 	remaining := r.Fetcher.archiveLimits()
+	maxMetaBytes := min(4*r.Fetcher.limits.ManifestSize, r.maxServerPublishedBytes())
+	if maxMetaBytes <= 0 {
+		maxMetaBytes = 4 << 20
+	}
+	remainingMetaBytes := maxMetaBytes
 	var totalArchiveBytes int64
 	for _, tgzName := range sortedFiles {
 		md, digestHex, archiveBytes, stats, rerr := r.verifyStagedChartArchive(
-			op, stageRoot, tgzName, chartsByFile[tgzName], &remaining, totalArchiveBytes,
+			op, stageRoot, tgzName, chartsByFile[tgzName], &remaining, &remainingMetaBytes, totalArchiveBytes,
 		)
 		if rerr != nil {
 			return nil, rerr
@@ -442,11 +455,49 @@ func (r *ReleaseReconciler) buildVerifiedChartIndex(
 		}
 	}
 	index.sortEntries()
-	indexBytes, err := yaml.Marshal(index)
+	maxIndexBytes := min(maxMetaBytes+256<<10, r.maxServerPublishedBytes())
+	indexBytes, err := marshalBoundedChartIndex(index, maxIndexBytes)
 	if err != nil {
+		if errors.Is(err, errChartIndexTooLarge) {
+			return nil, NewReconcileError(err, true, "OCIImage")
+		}
 		return nil, NewReconcileError(fmt.Errorf("unable to encode chart index: %w", err), false, "LocalFS")
 	}
 	return indexBytes, nil
+}
+
+var errChartIndexTooLarge = errors.New("generated chart index exceeds maximum allowed size")
+
+type boundedIndexWriter struct {
+	buf   bytes.Buffer
+	limit int64
+}
+
+func (w *boundedIndexWriter) Write(p []byte) (int, error) {
+	if int64(len(p)) > w.limit-int64(w.buf.Len()) {
+		return 0, errChartIndexTooLarge
+	}
+	return w.buf.Write(p)
+}
+
+func marshalBoundedChartIndex(index *chartIndexFile, maxBytes int64) ([]byte, error) {
+	if maxBytes <= 0 {
+		maxBytes = 4 << 20
+	}
+	w := &boundedIndexWriter{limit: maxBytes}
+	enc := json.NewEncoder(w)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(index); err != nil {
+		return nil, err
+	}
+	out, err := yaml.JSONToYAML(w.buf.Bytes())
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(out)) > maxBytes {
+		return nil, errChartIndexTooLarge
+	}
+	return out, nil
 }
 
 func (r *ReleaseReconciler) verifyStagedChartArchive(
@@ -455,6 +506,7 @@ func (r *ReleaseReconciler) verifyStagedChartArchive(
 	tgzName string,
 	expected kubopackage.ChartRef,
 	chartLimits *archiveio.Limits,
+	remainingMetaBytes *int64,
 	usedArchiveBytes int64,
 ) (*chartMetadata, string, int64, archiveio.Stats, ReconcileError) {
 	info, err := stageRoot.Lstat(tgzName)
@@ -470,6 +522,9 @@ func (r *ReleaseReconciler) verifyStagedChartArchive(
 		}
 		if chartLimits.StreamSize <= 0 || chartLimits.ContentSize <= 0 || chartLimits.Entries <= 0 {
 			return nil, "", 0, archiveio.Stats{}, NewReconcileError(errors.New("package chart archives exceed cumulative extraction limits"), true, "OCIImage")
+		}
+		if remainingMetaBytes != nil && *remainingMetaBytes <= 0 {
+			return nil, "", 0, archiveio.Stats{}, NewReconcileError(errors.New("package chart metadata exceeds cumulative size limit"), true, "OCIImage")
 		}
 	}
 	f, err := stageRoot.Open(tgzName)
@@ -488,8 +543,26 @@ func (r *ReleaseReconciler) verifyStagedChartArchive(
 	if metaErr != nil {
 		return nil, "", 0, stats, NewReconcileError(fmt.Errorf("invalid chart archive '%s': %w", tgzName, metaErr), true, "OCIImage")
 	}
+	metaLimit := 0
+	if !chartLimits.Disabled {
+		capBytes := r.Fetcher.limits.ManifestSize
+		if remainingMetaBytes != nil && *remainingMetaBytes < capBytes {
+			capBytes = *remainingMetaBytes
+		}
+		if capBytes <= 0 {
+			return nil, "", 0, stats, NewReconcileError(errors.New("package chart metadata exceeds cumulative size limit"), true, "OCIImage")
+		}
+		metaLimit = int(capBytes)
+	}
+	yamlStats, yamlErr := misc.CheckYAMLKeysWithLimit(chartYAML, metaLimit)
+	if yamlErr != nil {
+		return nil, "", 0, stats, NewReconcileError(fmt.Errorf("invalid Chart.yaml in '%s'", tgzName), true, "OCIImage")
+	}
+	if !chartLimits.Disabled && remainingMetaBytes != nil {
+		*remainingMetaBytes -= max(int64(len(chartYAML)), int64(yamlStats.DecodedBytes))
+	}
 	var md chartMetadata
-	if err := misc.CheckYAMLKeys(chartYAML); err != nil || yaml.Unmarshal(chartYAML, &md) != nil {
+	if yaml.Unmarshal(chartYAML, &md) != nil {
 		return nil, "", 0, stats, NewReconcileError(fmt.Errorf("invalid Chart.yaml in '%s'", tgzName), true, "OCIImage")
 	}
 	if md.Name != expected.Name || md.Version != expected.Version {
@@ -541,6 +614,47 @@ func (r *ReleaseReconciler) liveHelmRepositoryDigests(op *releaseOperation) ([]s
 		return []string{annDigest}, true
 	}
 	return []string{annDigest, urlDigest}, true
+}
+
+// pruneSupersededWhenHelmRepoReady prunes dead older digest directories when the
+// companion HelmRepository is already Ready on its current revision, preventing
+// a broken or suspended subsequent OCI tag from pinning 2x /works storage.
+func (r *ReleaseReconciler) pruneSupersededWhenHelmRepoReady(op *releaseOperation, releaseHRDir, releaseMetaDir string) {
+	if r.ServerRoot == "" || op == nil || op.release == nil || op.helmRepositoryName == "" {
+		return
+	}
+	reader := r.reader()
+	if reader == nil {
+		return
+	}
+	hr := &sourcev1.HelmRepository{}
+	if err := reader.Get(op.ctx, types.NamespacedName{Name: op.helmRepositoryName, Namespace: op.release.Namespace}, hr); err != nil {
+		return
+	}
+	if !metav1.IsControlledBy(hr, op.release) || !hr.DeletionTimestamp.IsZero() || hr.Status.Artifact == nil {
+		return
+	}
+	if staleReady(hr.Status.Conditions, hr.Status.ObservedGeneration, hr.Generation) {
+		return
+	}
+	ready := false
+	for _, c := range hr.Status.Conditions {
+		if c.Type == "Ready" && c.Status == metav1.ConditionTrue {
+			ready = true
+			break
+		}
+	}
+	if !ready {
+		return
+	}
+	rev := strings.TrimSpace(hr.GetAnnotations()[packageRevisionAnnotation])
+	_, annDigest, err := kubopackage.ExtractRevisionDigest(rev)
+	if err != nil || annDigest == "" || extractHelmRepositoryURLDigest(hr.Spec.URL) != annDigest {
+		return
+	}
+	if hasOtherPublishedDirs(releaseHRDir, annDigest) {
+		_ = r.markServedRevisionAndPrune(releaseHRDir, releaseMetaDir, rev, annDigest)
+	}
 }
 
 func extractHelmRepositoryURLDigest(rawURL string) string {
@@ -743,30 +857,35 @@ func (r *ReleaseReconciler) cleanupReleaseServerDirs(logger logr.Logger, helmRep
 	}
 }
 
-func (r *ReleaseReconciler) hasActiveDifferentServedRevision(op *releaseOperation, metaFolder, revision string) bool {
+func (r *ReleaseReconciler) activeServedRevision(op *releaseOperation, metaFolder string) (string, error) {
+	// Prefer the UID-controlled HelmRepository annotation when an API reader is available so
+	// a finalizer-stripped Delete+Recreate cannot inherit a stale served-revision.txt file.
+	reader := r.reader()
+	if op != nil && reader != nil && op.helmRepositoryName != "" {
+		hr := &sourcev1.HelmRepository{}
+		err := reader.Get(op.ctx, types.NamespacedName{Namespace: op.release.Namespace, Name: op.helmRepositoryName}, hr)
+		if err != nil {
+			if apierrors.IsNotFound(err) || absentKind(err) {
+				return "", nil
+			}
+			return "", err
+		}
+		if !metav1.IsControlledBy(hr, op.release) {
+			return "", nil
+		}
+		if served := strings.TrimSpace(hr.GetAnnotations()[packageRevisionAnnotation]); served != "" {
+			return served, nil
+		}
+	}
+	// Fall back to served-revision.txt for legacy HelmRepositories lacking the revision annotation.
 	if metaFolder != "" {
 		if data, err := os.ReadFile(filepath.Join(metaFolder, servedRevisionFileName)); err == nil {
 			if served := strings.TrimSpace(string(data)); served != "" {
-				return served != revision
+				return served, nil
 			}
 		}
 	}
-	// Fall back to the durable HelmRepository annotation when served-revision.txt is absent
-	// (e.g. after a controller Pod restart wipes the /works emptyDir or after upgrade from v0.5.0).
-	reader := r.reader()
-	if op == nil || reader == nil || op.helmRepositoryName == "" {
-		return false
-	}
-	hr := &sourcev1.HelmRepository{}
-	err := reader.Get(op.ctx, types.NamespacedName{Namespace: op.release.Namespace, Name: op.helmRepositoryName}, hr)
-	if err != nil {
-		return !apierrors.IsNotFound(err) && !absentKind(err)
-	}
-	if !metav1.IsControlledBy(hr, op.release) {
-		return false
-	}
-	served := strings.TrimSpace(hr.GetAnnotations()[packageRevisionAnnotation])
-	return served != "" && served != revision
+	return "", nil
 }
 
 // pruneOrphanedPublishedDirs sweeps hr/<ns>/<rel> and meta/<ns>/<rel> directories whose Release

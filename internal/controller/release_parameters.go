@@ -29,19 +29,23 @@ import (
 )
 
 const (
-	maxParamRenderedBytes     = 4 << 20
-	maxParamLeafTemplateBytes = 64 << 10
-	maxParamTemplateEvals     = 1024
-	maxParamNodes             = 10000
-	maxParamDepth             = 64
+	maxParamRenderedBytes       = 4 << 20
+	maxParamLeafTemplateBytes   = 64 << 10
+	maxParamTemplateSourceBytes = 256 << 10
+	maxParamTemplateASTNodes    = 8192
+	maxParamTemplateEvals       = 1024
+	maxParamNodes               = 10000
+	maxParamDepth               = 64
 )
 
 type paramRenderState struct {
-	bytes    int
-	evals    int
-	nodes    int
-	prepared *tmpl.PreparedModel
-	release  *tmpl.ReleaseState
+	bytes               int
+	evals               int
+	nodes               int
+	templateSourceBytes int
+	templateASTNodes    int
+	prepared            *tmpl.PreparedModel
+	release             *tmpl.ReleaseState
 }
 
 func newParamRenderState(withholdUserMessages bool) *paramRenderState {
@@ -146,6 +150,10 @@ func renderParamLeaf(v string, model map[string]interface{}, state *paramRenderS
 	if len(v) > maxParamLeafTemplateBytes {
 		return "", fmt.Errorf("parameter template exceeds maximum length of %d bytes: %w", maxParamLeafTemplateBytes, tmpl.ErrLimit)
 	}
+	if len(v) > maxParamTemplateSourceBytes-state.templateSourceBytes {
+		return "", fmt.Errorf("parameter templates exceed maximum cumulative length of %d bytes: %w", maxParamTemplateSourceBytes, tmpl.ErrLimit)
+	}
+	state.templateSourceBytes += len(v)
 	state.evals++
 	if state.evals > maxParamTemplateEvals {
 		return "", fmt.Errorf("parameters exceed maximum of %d template evaluations: %w", maxParamTemplateEvals, tmpl.ErrLimit)
@@ -161,6 +169,11 @@ func renderParamLeaf(v string, model map[string]interface{}, state *paramRenderS
 	if err != nil {
 		return "", fmt.Errorf("could not create template from parameters: %w", err)
 	}
+	astNodes := tmpl.ParsedASTNodes(leafTmpl)
+	if astNodes > maxParamTemplateASTNodes-state.templateASTNodes {
+		return "", fmt.Errorf("parameter templates exceed maximum cumulative AST nodes of %d: %w", maxParamTemplateASTNodes, tmpl.ErrLimit)
+	}
+	state.templateASTNodes += astNodes
 	rendered, err := leafTmpl.RenderPrepared(state.prepared, state.release)
 	if err != nil {
 		return "", fmt.Errorf("could not render parameters template: %w", err)

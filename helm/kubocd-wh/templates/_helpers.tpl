@@ -77,14 +77,77 @@ Render the webhook container image reference (<repo>:<tag> or <repo>:<tag>@<dige
 {{- end }}
 
 {{/*
+Strictly resolve a boolean value to normalized "true" or "false".
+Input: dict "value" <value> "name" <values path used in error messages>.
+Accepts nil (defaults to "false"), booleans, or Go strconv.ParseBool literals ("true", "false", "t", "f", "1", "0").
+Fails chart rendering on any other value so RBAC, NetworkPolicy, and webhook flags cannot diverge.
+*/}}
+{{- define "kubocd.strictBool" -}}
+{{- $val := .value -}}
+{{- if kindIs "invalid" $val -}}
+false
+{{- else -}}
+  {{- $norm := lower (toString $val) -}}
+  {{- if or (eq $norm "true") (eq $norm "t") (eq $norm "1") -}}
+true
+  {{- else if or (eq $norm "false") (eq $norm "f") (eq $norm "0") -}}
+false
+  {{- else -}}
+    {{- fail (printf "invalid value %q for %s: expected true or false" (toString $val) .name) -}}
+  {{- end -}}
+{{- end -}}
+{{- end -}}
+
+{{/*
 Resolve networkPolicies.enabled (omitted under --reuse-values from <= v0.5.0 means "false").
 */}}
 {{- define "kubocd.webhook.networkPolicies.enabled" -}}
-{{- $v := index (.Values.networkPolicies | default dict) "enabled" -}}
-{{- if or (kindIs "invalid" $v) (eq (toString $v) "false") -}}false
-{{- else if eq (toString $v) "true" -}}true
-{{- else -}}{{- fail (printf "invalid value %q for networkPolicies.enabled: expected true or false" (toString $v)) -}}
+{{- $np := .Values.networkPolicies | default dict -}}
+{{- include "kubocd.strictBool" (dict "value" (index $np "enabled") "name" "networkPolicies.enabled") -}}
 {{- end -}}
+
+{{/*
+Resolve webhook.metrics.enabled (omitted means "false").
+*/}}
+{{- define "kubocd.webhook.metrics.enabled" -}}
+{{- $wh := .Values.webhook | default dict -}}
+{{- $metrics := $wh.metrics | default dict -}}
+{{- include "kubocd.strictBool" (dict "value" (index $metrics "enabled") "name" "webhook.metrics.enabled") -}}
+{{- end -}}
+
+{{/*
+Resolve webhook.metrics.secured (omitted under --reuse-values means "false").
+*/}}
+{{- define "kubocd.webhook.metrics.secured" -}}
+{{- $wh := .Values.webhook | default dict -}}
+{{- $metrics := $wh.metrics | default dict -}}
+{{- include "kubocd.strictBool" (dict "value" (index $metrics "secured") "name" "webhook.metrics.secured") -}}
+{{- end -}}
+
+{{/*
+Resolve webhook.metrics.serviceMonitor.enabled (omitted means "false").
+*/}}
+{{- define "kubocd.webhook.metrics.serviceMonitor.enabled" -}}
+{{- $wh := .Values.webhook | default dict -}}
+{{- $metrics := $wh.metrics | default dict -}}
+{{- $monitor := $metrics.serviceMonitor | default dict -}}
+{{- include "kubocd.strictBool" (dict "value" (index $monitor "enabled") "name" "webhook.metrics.serviceMonitor.enabled") -}}
+{{- end -}}
+
+{{/*
+Resolve webhook.deployInControlPlane (omitted means "false").
+*/}}
+{{- define "kubocd.webhook.deployInControlPlane" -}}
+{{- $wh := .Values.webhook | default dict -}}
+{{- include "kubocd.strictBool" (dict "value" (index $wh "deployInControlPlane") "name" "webhook.deployInControlPlane") -}}
+{{- end -}}
+
+{{/*
+Resolve webhook.disableProbes (omitted means "false").
+*/}}
+{{- define "kubocd.webhook.disableProbes" -}}
+{{- $wh := .Values.webhook | default dict -}}
+{{- include "kubocd.strictBool" (dict "value" (index $wh "disableProbes") "name" "webhook.disableProbes") -}}
 {{- end -}}
 
 {{/* --------------------------------------------------------------------- rbac */}}

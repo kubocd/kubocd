@@ -121,6 +121,7 @@ func (l *limitedOCIReadCloser) Close() error {
 	return l.body.Close()
 }
 func (t credentialTransport) checkRedirect(req *http.Request, via []*http.Request) error {
+	req.Header.Del("Referer")
 	if len(via) >= 10 {
 		return errors.New("OCI redirect limit exceeded")
 	}

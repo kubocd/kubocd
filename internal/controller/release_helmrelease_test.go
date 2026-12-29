@@ -23,6 +23,7 @@ import (
 	"fmt"
 	kv1alpha1 "kubocd/api/v1alpha1"
 	"kubocd/internal/configstore"
+	"kubocd/internal/misc"
 	"reflect"
 	"strings"
 	"testing"
@@ -411,4 +412,77 @@ func TestSuspendSetOnTheHelmReleaseStaysUnlessTheSpecSetsIt(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestRetainedSpecLinearOnCaseCollisionsAndDeepJSONGuards(t *testing.T) {
+	t.Run("retainedSpec stays linear on thousands of case-colliding keys and short-circuits zero existing", func(t *testing.T) {
+		const numKeys = 4096
+		base := "commonMetadata"
+		spec := computedSpec()
+		for i := range numKeys {
+			var b strings.Builder
+			for bit := range len(base) {
+				ch := base[bit]
+				if (i>>uint(bit))&1 == 1 && ch >= 'a' && ch <= 'z' {
+					ch -= 'a' - 'A'
+				} else if (i>>uint(bit))&1 == 1 && ch >= 'A' && ch <= 'Z' {
+					ch += 'a' - 'A'
+				}
+				b.WriteByte(ch)
+			}
+			spec[b.String()] = map[string]interface{}{
+				"labels": map[string]interface{}{fmt.Sprintf("k%d", i): "v"},
+			}
+		}
+		// Zero existing short-circuits immediately.
+		if got := retainedSpec(&fluxv2.HelmReleaseSpec{}, spec); !reflect.ValueOf(*got).IsZero() {
+			t.Fatalf("expected zero HelmReleaseSpec on zero existing")
+		}
+		existing := &fluxv2.HelmReleaseSpec{
+			CommonMetadata: &fluxv2.CommonMetadata{
+				Labels: map[string]string{"k0": "old", "drop": "gone"},
+			},
+		}
+		start := time.Now()
+		kept := retainedSpec(existing, spec)
+		if elapsed := time.Since(start); elapsed > 2*time.Second {
+			t.Fatalf("retainedSpec on %d case-colliding keys took too long: %s", numKeys, elapsed)
+		}
+		if kept.CommonMetadata == nil || kept.CommonMetadata.Labels["k0"] != "old" {
+			t.Fatalf("expected k0 retained, got %#v", kept.CommonMetadata)
+		}
+		if _, exists := kept.CommonMetadata.Labels["drop"]; exists {
+			t.Fatalf("expected unset label 'drop' cleared, got %#v", kept.CommonMetadata.Labels)
+		}
+	})
+
+	t.Run("deeply nested spec.parameters and specPatch fail fast before BuildModel and ObjectToMap is linear", func(t *testing.T) {
+		deepJSON := []byte(strings.Repeat(`{"a":`, 200) + `1` + strings.Repeat(`}`, 200))
+		relDeepParam := &kv1alpha1.Release{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "deep-param"},
+			Spec:       kv1alpha1.ReleaseSpec{Parameters: &apiextensionsv1.JSON{Raw: deepJSON}},
+		}
+		if _, err := HandleParametersWithOptions(relDeepParam, map[string]interface{}{}, configstore.New(), nil, true); err == nil || !strings.Contains(err.Error(), "depth") {
+			t.Fatalf("expected depth rejection before BuildModel on deep spec.parameters, got %v", err)
+		}
+		// ObjectToMap uses direct JSON marshaling without O(depth^2) YAML blowup.
+		start := time.Now()
+		if _, err := misc.ObjectToMap(relDeepParam); err != nil {
+			t.Fatalf("ObjectToMap failed on deep Release: %v", err)
+		}
+		if elapsed := time.Since(start); elapsed > time.Second {
+			t.Fatalf("ObjectToMap took too long: %s", elapsed)
+		}
+
+		// Deep specPatch on moduleOverrides is rejected fatally in Release reconcile.
+		testbed := newReleaseTestbed(t, fmt.Sprintf(afterRenderPackage, "", ""), "", afterRenderContext,
+			withModuleOverride(t, "main", string(deepJSON)))
+		got := testbed.reconcile(t)
+		if got.err != nil {
+			t.Fatalf("expected fatal rejection (nil reconcile error) on deep specPatch, got %v", got.err)
+		}
+		if !strings.Contains(got.status, "depth") {
+			t.Fatalf("expected depth diagnostic in Release status, got %q", got.status)
+		}
+	})
 }

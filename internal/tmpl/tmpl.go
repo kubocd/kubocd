@@ -36,6 +36,12 @@ const (
 	// maxRenderedText is the most bytes of text that one execution of a template
 	// renders.
 	maxRenderedText = 4 << 20
+	// maxTemplateSourceBytes caps a single template source (header + body) parsed
+	// by New so unbounded YAML/text inputs abort before fmt.Sprintf and template.Parse.
+	maxTemplateSourceBytes = maxRenderedText + 64<<10
+	// maxDecodedYAMLBytes gives exact-limit rendered YAML maps headroom for
+	// structural per-node byte accounting without relaxing alias expansion bounds.
+	maxDecodedYAMLBytes = maxRenderedText + 64<<10
 	// maxReleaseAllocBytes caps cumulative allocations across all Tier 1 parameter
 	// leaves of a single Release.
 	maxReleaseAllocBytes = 16 << 20
@@ -51,13 +57,16 @@ const (
 	// maxPackageRetainedBytes caps cumulative bytes retained by container builders
 	// and allocating functions across one Package render pass.
 	maxPackageRetainedBytes = 32 << 20
+	// maxPackageRenderedBytes caps cumulative rendered template output emitted
+	// across all templates of one Package render pass.
+	maxPackageRenderedBytes = 16 << 20
 	// maxPackageDNSLookups caps total resolveDNS calls across one Package render pass.
 	maxPackageDNSLookups = 16
 	// maxShownMessageBytes caps user-authored fail and required messages even when shown.
 	maxShownMessageBytes = 512
 )
 
-// defaultPackageTimeout is the retryable wall-clock deadline for one Package render pass.
+// defaultPackageTimeout is the wall-clock deadline for one Package render pass.
 var defaultPackageTimeout = 5 * time.Second
 
 // Tmpl is a parsed template. The errors of its Render methods give the place
@@ -82,6 +91,7 @@ type tmpl struct {
 	allowDNS     bool
 	header       string
 	sourceBytes  int
+	astNodes     int
 	hasMutator   bool
 	operandCount int
 }
@@ -91,6 +101,15 @@ type tmpl struct {
 func ParsedSourceBytes(t Tmpl) int {
 	if tt, ok := t.(*tmpl); ok && tt != nil {
 		return tt.sourceBytes
+	}
+	return 0
+}
+
+// ParsedASTNodes returns the total AST node count parsed into t's Go template
+// tree, or 0 for a zero no-op template.
+func ParsedASTNodes(t Tmpl) int {
+	if tt, ok := t.(*tmpl); ok && tt != nil {
+		return tt.astNodes
 	}
 	return 0
 }
@@ -151,6 +170,7 @@ func (s *ReleaseState) chargeOperands(n int) error {
 type PackageState struct {
 	ticks         int
 	retainedBytes int
+	renderedBytes int
 	dnsLookups    int
 	deadline      time.Time
 }
@@ -204,6 +224,20 @@ func (s *PackageState) chargeRetained(name string, n int) error {
 	return nil
 }
 
+func (s *PackageState) chargeRendered(n int) error {
+	if s == nil || n <= 0 {
+		return nil
+	}
+	if err := s.checkDeadline(); err != nil {
+		return err
+	}
+	if n > maxPackageRenderedBytes-s.renderedBytes {
+		return errPackageRenderedTextTooLarge
+	}
+	s.renderedBytes += n
+	return nil
+}
+
 func (s *PackageState) chargeDNSLookup() error {
 	if s == nil {
 		return nil
@@ -221,7 +255,8 @@ func (s *PackageState) chargeDNSLookup() error {
 // PackageRenderer executes Tier 2 package templates under one shared
 // PackageState without mutating cached templates.
 type PackageRenderer struct {
-	state *PackageState
+	state    *PackageState
+	prepared *PreparedModel
 }
 
 // NewPackageRenderer returns a renderer backed by a fresh PackageState.
@@ -229,11 +264,38 @@ func NewPackageRenderer() *PackageRenderer {
 	return &PackageRenderer{state: NewPackageState()}
 }
 
+// NewPackageRendererWithModel validates and copies model once so non-mutating
+// templates in the same Package render pass reuse the prepared copy directly.
+func NewPackageRendererWithModel(model map[string]interface{}) (*PackageRenderer, error) {
+	state := NewPackageState()
+	data, err := plainCopyWithState(model, state)
+	if err != nil {
+		return nil, err
+	}
+	return &PackageRenderer{
+		state:    state,
+		prepared: &PreparedModel{data: data},
+	}, nil
+}
+
 func (r *PackageRenderer) renderToText(t Tmpl, model map[string]interface{}) (string, error) {
 	if tt, ok := t.(*tmpl); ok {
-		data, err := plainCopy(model)
-		if err != nil {
-			return "", err
+		var data map[string]interface{}
+		var err error
+		if r.prepared != nil {
+			if tt.hasMutator {
+				data, err = plainCopyWithState(r.prepared.data, r.state)
+				if err != nil {
+					return "", err
+				}
+			} else {
+				data = r.prepared.data
+			}
+		} else {
+			data, err = plainCopyWithState(model, r.state)
+			if err != nil {
+				return "", err
+			}
 		}
 		return tt.executePackage(data, r.state)
 	}
@@ -257,7 +319,7 @@ func (r *PackageRenderer) RenderToMap(t Tmpl, model map[string]interface{}) (map
 	if err != nil {
 		return nil, err
 	}
-	return decodeYAMLToMap(txt)
+	return decodeYAMLToMapWithState(r.state, txt)
 }
 
 func (r *PackageRenderer) RenderToStringList(t Tmpl, model map[string]interface{}) ([]string, error) {
@@ -265,7 +327,7 @@ func (r *PackageRenderer) RenderToStringList(t Tmpl, model map[string]interface{
 	if err != nil {
 		return nil, err
 	}
-	return decodeYAMLToStringList(txt)
+	return decodeYAMLToStringListWithState(r.state, txt)
 }
 
 func (r *PackageRenderer) RenderInto(t Tmpl, model map[string]interface{}, target interface{}) error {
@@ -273,7 +335,7 @@ func (r *PackageRenderer) RenderInto(t Tmpl, model map[string]interface{}, targe
 	if err != nil {
 		return err
 	}
-	return decodeYAML(txt, target, yaml.UnmarshalStrict, "does not have the expected structure")
+	return decodeYAMLWithState(r.state, txt, target, yaml.UnmarshalStrict, "does not have the expected structure")
 }
 
 func (r *PackageRenderer) RenderToBool(t Tmpl, model map[string]interface{}, def bool) (bool, error) {
@@ -312,10 +374,16 @@ func New(templateName string, tempText string, header string, functions Function
 	if functions.funcs == nil || functions.tier == tierInvalid {
 		return nil, errNoFunctions
 	}
+	if len(header) > maxTemplateSourceBytes || len(tempText) > maxTemplateSourceBytes-len(header) {
+		return nil, &limitError{msg: fmt.Sprintf("the template source is larger than %d bytes", maxTemplateSourceBytes)}
+	}
 	var err error
 	tt := &tmpl{header: header, baseFuncs: functions.funcs, tier: functions.tier, allowDNS: functions.allowDNS}
 	tt.template = template.New(templateName).Option("missingkey=zero").Funcs(functions.funcs)
 	tempText = fmt.Sprintf("%s%s", header, tempText)
+	if err := precheckTemplateSyntax(tempText, functions.tier); err != nil {
+		return nil, err
+	}
 	tt.sourceBytes = len(tempText)
 	tt.template, err = tt.template.Parse(tempText)
 	if err != nil {
@@ -324,7 +392,7 @@ func New(templateName string, tempText string, header string, functions Function
 		}
 		return nil, err
 	}
-	tt.operandCount, tt.hasMutator, err = validateAndInstrument(tt.template, functions)
+	tt.operandCount, tt.astNodes, tt.hasMutator, err = validateAndInstrument(tt.template, functions)
 	if err != nil {
 		return nil, err
 	}
@@ -367,23 +435,18 @@ func NewFromAny(templateName string, src interface{}, header string, functions F
 	if src == nil {
 		return New(templateName, "", "", functions)
 	}
-	str, ok := src.(string)
-	if ok {
-		return New(templateName, str, header, functions)
+	switch v := src.(type) {
+	case string:
+		return New(templateName, v, header, functions)
+	case map[string]interface{}, []interface{}, []string:
+		encoded, err := toYAMLWithLimit(v, maxRenderedText, nil, nil)
+		if err != nil {
+			return nil, err
+		}
+		return New(templateName, encoded, header, functions)
+	default:
+		return nil, fmt.Errorf("invalid template object type %T", src)
 	}
-	m, ok := src.(map[string]interface{})
-	if ok {
-		return New(templateName, string(misc.Any2Yaml(m)), header, functions)
-	}
-	ia, ok := src.([]interface{})
-	if ok {
-		return New(templateName, string(misc.Any2Yaml(ia)), header, functions)
-	}
-	sa, ok := src.([]string)
-	if ok {
-		return New(templateName, string(misc.Any2Yaml(sa)), header, functions)
-	}
-	return nil, fmt.Errorf("invalid template object type %T", src)
 }
 
 // ErrLimit is matched, with errors.Is, by the error of a render that goes past
@@ -392,9 +455,12 @@ func NewFromAny(templateName string, src interface{}, header string, functions F
 var ErrLimit = errors.New("template limit")
 
 // ErrRenderTimeout is matched, with errors.Is, by the error of a Tier 2 package
-// render that exceeds its wall-clock deadline. Unlike ErrLimit, timeouts may
-// stem from transient CPU throttling and are retryable.
+// render that exceeds its wall-clock deadline.
 var ErrRenderTimeout = errors.New("template render timeout")
+
+// ErrDNSTimeout is matched, with errors.Is, when resolveDNS times out or is
+// cancelled by the render deadline. It also matches ErrRenderTimeout.
+var ErrDNSTimeout = errors.New("template DNS timeout")
 
 // limitError is the error of a render that goes past a deterministic limit. Its
 // message holds no template data.
@@ -410,10 +476,11 @@ func (e *limitError) Is(target error) bool {
 	return target == ErrLimit
 }
 
-// timeoutError is the retryable error of a render that exceeds its wall-clock
-// deadline. Its message holds no template data.
+// timeoutError is the error of a render that exceeds its wall-clock deadline.
+// Its message holds no template data.
 type timeoutError struct {
 	msg string
+	dns bool
 }
 
 func (e *timeoutError) Error() string {
@@ -421,22 +488,29 @@ func (e *timeoutError) Error() string {
 }
 
 func (e *timeoutError) Is(target error) bool {
-	return target == ErrRenderTimeout
+	return target == ErrRenderTimeout || (e.dns && target == ErrDNSTimeout)
 }
 
-var errRenderedTextTooLarge = &limitError{msg: fmt.Sprintf("the rendered text is larger than %d bytes", maxRenderedText)}
+var (
+	errRenderedTextTooLarge        = &limitError{msg: fmt.Sprintf("the rendered text is larger than %d bytes", maxRenderedText)}
+	errPackageRenderedTextTooLarge = &limitError{msg: fmt.Sprintf("the cumulative rendered text is larger than %d bytes", maxPackageRenderedBytes)}
+)
 
 // renderedText collects the rendered text, and refuses a write that would make
-// it longer than limit. It has no other write method, so that no write skips
-// the check.
+// it longer than limit or exceed the shared package rendered-output budget. It
+// has no other write method, so that no write skips the check.
 type renderedText struct {
-	text  bytes.Buffer
-	limit int
+	text     bytes.Buffer
+	limit    int
+	pkgState *PackageState
 }
 
 func (r *renderedText) Write(p []byte) (int, error) {
 	if len(p) > r.limit-r.text.Len() {
 		return 0, errRenderedTextTooLarge
+	}
+	if err := r.pkgState.chargeRendered(len(p)); err != nil {
+		return 0, err
 	}
 	return r.text.Write(p)
 }
@@ -485,7 +559,7 @@ func (tt *tmpl) executeRelease(data map[string]interface{}, state *ReleaseState)
 	if err := state.chargeOperands(tt.operandCount); err != nil {
 		return "", err
 	}
-	return tt.executeWithFuncs(data, releaseFuncs(tt.baseFuncs, state), state.withholdUserMessages)
+	return tt.executeWithFuncs(data, releaseFuncs(tt.baseFuncs, state), state.withholdUserMessages, nil)
 }
 
 func (tt *tmpl) executePackage(data map[string]interface{}, state *PackageState) (string, error) {
@@ -495,7 +569,7 @@ func (tt *tmpl) executePackage(data map[string]interface{}, state *PackageState)
 	if err := state.checkDeadline(); err != nil {
 		return "", err
 	}
-	out, err := tt.executeWithFuncs(data, packageFuncs(tt.baseFuncs, state, tt.allowDNS), false)
+	out, err := tt.executeWithFuncs(data, packageFuncs(tt.baseFuncs, state, tt.allowDNS), false, state)
 	if err != nil {
 		return "", err
 	}
@@ -505,17 +579,28 @@ func (tt *tmpl) executePackage(data map[string]interface{}, state *PackageState)
 	return out, nil
 }
 
-func (tt *tmpl) executeWithFuncs(data map[string]interface{}, funcs template.FuncMap, withholdUserMessages bool) (string, error) {
+func (tt *tmpl) executeWithFuncs(
+	data map[string]interface{}, funcs template.FuncMap, withholdUserMessages bool, pkgState *PackageState,
+) (result string, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			result = ""
+			err = &shownError{msg: "template evaluation panicked"}
+		}
+	}()
 	cloned, err := tt.template.Clone()
 	if err != nil {
 		return "", fmt.Errorf("clone template: %w", err)
 	}
 	cloned.Funcs(funcs)
-	out := &renderedText{limit: maxRenderedText}
+	out := &renderedText{limit: maxRenderedText, pkgState: pkgState}
 	err = cloned.Execute(out, data)
 	if errors.Is(err, errRenderedTextTooLarge) {
 		// Return the exact unwrapped sentinel error without leaking template data.
 		return "", errRenderedTextTooLarge
+	}
+	if errors.Is(err, errPackageRenderedTextTooLarge) {
+		return "", errPackageRenderedTextTooLarge
 	}
 	if err != nil {
 		return "", tt.executionError(err, withholdUserMessages)
@@ -605,7 +690,7 @@ func (tt *tmpl) executionError(err error, withholdUserMessages bool) error {
 		message = fmt.Sprintf("%s: %s", place, reason)
 	}
 	if timeout != nil {
-		return &timeoutError{msg: message}
+		return &timeoutError{msg: message, dns: timeout.dns}
 	}
 	if limit != nil {
 		return &limitError{msg: message}
@@ -686,8 +771,12 @@ func (tt *tmpl) RenderToStringList(model map[string]interface{}) ([]string, erro
 }
 
 func decodeYAMLToMap(txt string) (map[string]interface{}, error) {
+	return decodeYAMLToMapWithState(nil, txt)
+}
+
+func decodeYAMLToMapWithState(state *PackageState, txt string) (map[string]interface{}, error) {
 	m := make(map[string]interface{})
-	if err := decodeYAML(txt, &m, yaml.Unmarshal, "is not a YAML map"); err != nil {
+	if err := decodeYAMLWithState(state, txt, &m, yaml.Unmarshal, "is not a YAML map"); err != nil {
 		return nil, err
 	}
 	if m == nil {
@@ -697,8 +786,12 @@ func decodeYAMLToMap(txt string) (map[string]interface{}, error) {
 }
 
 func decodeYAMLToStringList(txt string) ([]string, error) {
+	return decodeYAMLToStringListWithState(nil, txt)
+}
+
+func decodeYAMLToStringListWithState(state *PackageState, txt string) ([]string, error) {
 	a := make([]string, 0)
-	if err := decodeYAML(txt, &a, yaml.Unmarshal, "is not a YAML list of strings"); err != nil {
+	if err := decodeYAMLWithState(state, txt, &a, yaml.Unmarshal, "is not a YAML list of strings"); err != nil {
 		return nil, err
 	}
 	if a == nil {
@@ -748,10 +841,27 @@ func (tt *tmpl) RenderToDuration(model map[string]interface{}) (metav1.Duration,
 var yamlDirectSyntaxError = regexp.MustCompile(`^yaml: line (\d+): `)
 
 // decodeYAML decodes the rendered text txt into target with unmarshal, once
-// its YAML AST and map keys are checked. It fails closed when CheckYAMLKeys
+// its YAML AST and map keys are checked. It fails closed when CheckYAMLKeysWithLimit
 // returns any error so invalid or differential YAML never reaches yaml.v2.
 func decodeYAML(txt string, target interface{}, unmarshal func([]byte, interface{}, ...yaml.JSONOpt) error, problem string) error {
-	if err := misc.CheckYAMLKeys([]byte(txt)); err != nil {
+	return decodeYAMLWithState(nil, txt, target, unmarshal, problem)
+}
+
+func decodeYAMLWithState(
+	state *PackageState,
+	txt string,
+	target interface{},
+	unmarshal func([]byte, interface{}, ...yaml.JSONOpt) error,
+	problem string,
+) error {
+	stats, err := misc.CheckYAMLKeysWithLimit([]byte(txt), maxDecodedYAMLBytes)
+	if tickErr := state.chargeTicks(max(1, stats.Nodes/2, stats.DecodedBytes/512)); tickErr != nil {
+		return tickErr
+	}
+	if retErr := state.chargeRetained("decodeYAML", max(stats.DecodedBytes, stats.Nodes*64)); retErr != nil {
+		return retErr
+	}
+	if err != nil {
 		if errors.Is(err, misc.ErrYAMLTooDeep) || errors.Is(err, misc.ErrYAMLTooManyNodes) {
 			return &limitError{msg: fmt.Sprintf("the rendered text %v", err)}
 		}
@@ -764,27 +874,9 @@ func decodeYAML(txt string, target interface{}, unmarshal func([]byte, interface
 		return errors.New("the rendered text is not valid YAML")
 	}
 	if err := unmarshal([]byte(txt), target); err != nil {
-		return yamlError(txt, problem)
-	}
-	return nil
-}
-
-// yamlSyntaxError matches the start of a syntax error of the YAML parser, as
-// sigs.k8s.io/yaml reports it, with its line. The other errors of the parser
-// can quote the rendered text, a line number included.
-var yamlSyntaxError = regexp.MustCompile(`^error converting YAML to JSON: yaml: line (\d+): `)
-
-// yamlError reports rendered text that does not decode to the expected value,
-// described by problem. The message of the parser is left out, as it can
-// quote the rendered text: only the line of a syntax error is kept.
-func yamlError(txt string, problem string) error {
-	var anything interface{}
-	err := yaml.Unmarshal([]byte(txt), &anything)
-	if err == nil {
+		// CheckYAMLKeysWithLimit already proved txt is syntactically valid YAML,
+		// so any decode failure is a type/schema mismatch; do not re-parse txt.
 		return fmt.Errorf("the rendered text %s", problem)
 	}
-	if m := yamlSyntaxError.FindStringSubmatch(err.Error()); m != nil {
-		return fmt.Errorf("the rendered text is not valid YAML (line %s)", m[1])
-	}
-	return errors.New("the rendered text is not valid YAML")
+	return nil
 }

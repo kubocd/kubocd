@@ -40,10 +40,22 @@ var ErrYAMLTooDeep = errors.New("exceeds the maximum YAML nesting depth")
 var ErrYAMLTooManyNodes = errors.New("exceeds the maximum YAML node limit")
 
 const (
-	maxYAMLDepth        = 64
-	maxYAMLNodes        = 50000
-	maxYAMLDecodedBytes = 8 << 20
+	maxYAMLDepth         = 64
+	maxYAMLNodes         = 50000
+	maxYAMLDecodedBytes  = 8 << 20
+	maxRawYAMLIndicators = maxYAMLNodes * 2
+	yamlNodeByteOverhead = 64
 )
+
+// YAMLStats reports structural work and decoded scalar bytes observed while
+// checking a YAML document.
+type YAMLStats struct {
+	Nodes          int
+	DecodedBytes   int
+	RootIsMapping  bool
+	RootIsSequence bool
+	RootIsEmpty    bool
+}
 
 // CheckYAMLKeys checks the map keys of the YAML document doc before
 // sigs.k8s.io/yaml converts them to strings. It first checks the unexpanded
@@ -56,39 +68,149 @@ const (
 // When doc does not decode, it returns the error of go.yaml.in/yaml/v2, which
 // can quote the document.
 func CheckYAMLKeys(doc []byte) error {
-	if err := checkYAMLNodeLimits(doc); err != nil {
-		return err
+	_, err := CheckYAMLKeysWithLimit(doc, maxYAMLDecodedBytes)
+	return err
+}
+
+// CheckYAMLKeysWithStats runs CheckYAMLKeys and returns the structural node
+// work performed before returning, including on invalid or non-object YAML.
+func CheckYAMLKeysWithStats(doc []byte) (int, error) {
+	stats, err := CheckYAMLKeysWithLimit(doc, maxYAMLDecodedBytes)
+	return stats.Nodes, err
+}
+
+// CheckYAMLKeysWithLimit runs CheckYAMLKeys enforcing maxDecodedBytes on both
+// raw input length and alias-expanded JSON-escaped scalar bytes.
+func CheckYAMLKeysWithLimit(doc []byte, maxDecodedBytes int) (YAMLStats, error) {
+	if maxDecodedBytes <= 0 || maxDecodedBytes > maxYAMLDecodedBytes {
+		maxDecodedBytes = maxYAMLDecodedBytes
+	}
+	stats, err := checkYAMLNodeLimitsWithStats(doc, maxDecodedBytes)
+	if err != nil {
+		return stats, err
 	}
 	var typed interface{}
 	if err := yamlv2.Unmarshal(doc, &typed); err != nil {
-		return err
+		return stats, err
 	}
 	var check keyCheck
 	if err := check.collide(typed, 0); err != nil {
-		return err
+		stats.Nodes = max(stats.Nodes, check.nodes)
+		return stats, err
 	}
+	stats.Nodes = max(stats.Nodes, check.nodes)
 	if check.unsupported {
-		return ErrYAMLKeyUnsupported
+		return stats, ErrYAMLKeyUnsupported
 	}
-	return nil
+	return stats, nil
 }
 
 type nodeLimitCheck struct {
-	nodes int
-	bytes int
+	nodes    int
+	bytes    int
+	maxBytes int
 }
 
-// checkYAMLNodeLimits parses doc into an unexpanded yaml.v3 AST and walks aliases
-// virtually so alias bombs abort before yaml.v2 allocates expanded structures.
+// checkYAMLNodeLimitsWithStats runs a zero-allocation structural pre-check before
+// parsing doc into an unexpanded yaml.v3 AST and walking aliases virtually so
+// huge flow/block collections and alias bombs abort before large allocations.
 // It fails closed when yaml.v3 cannot parse doc so parser differentials cannot
 // bypass alias and depth limits by falling through to yaml.v2.
-func checkYAMLNodeLimits(doc []byte) error {
+func checkYAMLNodeLimitsWithStats(doc []byte, maxDecodedBytes int) (YAMLStats, error) {
+	indicators, err := precheckYAMLNodeBound(doc, maxDecodedBytes)
+	if err != nil {
+		return YAMLStats{Nodes: indicators}, err
+	}
 	var root yamlv3.Node
 	if err := yamlv3.Unmarshal(doc, &root); err != nil {
-		return err
+		return YAMLStats{Nodes: indicators}, err
 	}
-	var check nodeLimitCheck
-	return check.walk(&root, 0)
+	rootIsEmpty, rootIsMapping, rootIsSequence := classifyYAMLRoot(&root)
+	check := nodeLimitCheck{maxBytes: maxDecodedBytes}
+	err = check.walk(&root, 0)
+	return YAMLStats{
+		Nodes:          max(indicators, check.nodes),
+		DecodedBytes:   check.bytes,
+		RootIsMapping:  rootIsMapping,
+		RootIsSequence: rootIsSequence,
+		RootIsEmpty:    rootIsEmpty,
+	}, err
+}
+
+func classifyYAMLRoot(root *yamlv3.Node) (isEmpty, isMapping, isSequence bool) {
+	if root == nil || root.Kind == 0 {
+		return true, false, false
+	}
+	cur := root
+	if cur.Kind == yamlv3.DocumentNode {
+		if len(cur.Content) == 0 {
+			return true, false, false
+		}
+		cur = cur.Content[0]
+	}
+	for depth := 0; cur != nil && cur.Kind == yamlv3.AliasNode && depth <= maxYAMLDepth; depth++ {
+		cur = cur.Alias
+	}
+	if cur == nil || cur.Kind == 0 {
+		return true, false, false
+	}
+	if cur.Kind == yamlv3.MappingNode {
+		return false, true, false
+	}
+	if cur.Kind == yamlv3.SequenceNode {
+		return false, false, true
+	}
+	if cur.Kind == yamlv3.ScalarNode && cur.Tag == "!!null" {
+		return true, false, false
+	}
+	return false, false, false
+}
+
+// jsonEncodedScalarBytes returns an upper bound on the byte length encoding/json
+// allocates for scalar s (including default HTML escaping of '<', '>', '&',
+// control bytes, quotes, backslashes, and U+2028/U+2029 line separators).
+func jsonEncodedScalarBytes(s string) int {
+	extra := 0
+	for i := 0; i < len(s); i++ {
+		b := s[i]
+		switch {
+		case b < 0x20 || b == '<' || b == '>' || b == '&':
+			extra += 5
+		case b == '"' || b == '\\':
+			extra++
+		case b == 0xe2 && i+2 < len(s) && s[i+1] == 0x80 && (s[i+2] == 0xa8 || s[i+2] == 0xa9):
+			extra += 3
+			i += 2
+		}
+	}
+	return len(s) + extra
+}
+
+// precheckYAMLNodeBound enforces a zero-allocation, zero-skip upper bound on
+// raw structural indicator bytes before yaml.v3 builds a yaml.Node tree.
+// Because comments, quotes, and block scalars are never skipped, no YAML
+// scanner differential (CR/NEL/LS/PS line breaks, BOMs, multiline plain
+// scalars, or block indentation) can hide nodes from this guard.
+func precheckYAMLNodeBound(doc []byte, maxDecodedBytes int) (int, error) {
+	if len(doc) > maxDecodedBytes {
+		return 0, ErrYAMLTooManyNodes
+	}
+	if len(doc) >= 2 && ((doc[0] == 0xff && doc[1] == 0xfe) || (doc[0] == 0xfe && doc[1] == 0xff)) {
+		return 0, errors.New("UTF-16 YAML documents are not supported")
+	}
+	indicators := 0
+	for i := 0; i < len(doc); i++ {
+		switch doc[i] {
+		case 0:
+			return indicators, errors.New("YAML document contains NUL byte")
+		case '{', '[', ',', ':', '-', '?':
+			indicators++
+			if indicators > maxRawYAMLIndicators {
+				return indicators, ErrYAMLTooManyNodes
+			}
+		}
+	}
+	return indicators, nil
 }
 
 func (c *nodeLimitCheck) walk(node *yamlv3.Node, depth int) error {
@@ -110,6 +232,10 @@ func (c *nodeLimitCheck) walk(node *yamlv3.Node, depth int) error {
 	if c.nodes > maxYAMLNodes {
 		return ErrYAMLTooManyNodes
 	}
+	if yamlNodeByteOverhead > c.maxBytes-c.bytes {
+		return ErrYAMLTooManyNodes
+	}
+	c.bytes += yamlNodeByteOverhead
 	switch node.Kind {
 	case yamlv3.AliasNode:
 		if node.Alias == nil {
@@ -134,10 +260,19 @@ func (c *nodeLimitCheck) walk(node *yamlv3.Node, depth int) error {
 			}
 		}
 	case yamlv3.ScalarNode:
-		if len(node.Value) > maxYAMLDecodedBytes-c.bytes {
+		cost := jsonEncodedScalarBytes(node.Value)
+		if node.ShortTag() == "!!binary" && len(node.Value) > 0 {
+			if len(node.Value) > (c.maxBytes-c.bytes)/5 {
+				return ErrYAMLTooManyNodes
+			}
+			if binCost := len(node.Value) * 5; binCost > cost {
+				cost = binCost
+			}
+		}
+		if cost > c.maxBytes-c.bytes {
 			return ErrYAMLTooManyNodes
 		}
-		c.bytes += len(node.Value)
+		c.bytes += cost
 	}
 	return nil
 }

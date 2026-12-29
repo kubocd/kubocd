@@ -116,7 +116,10 @@ spec:
                   The roles we depend on. (appended to the one of the underlying package)
                   Default: []
                 items:
+                  maxLength: 253
+                  minLength: 1
                   type: string
+                maxItems: 256
                 type: array
               description:
                 description: Short description of this release. Single line only
@@ -379,7 +382,10 @@ spec:
                   List of roles fulfilled by this release. (appended to the one of the underlying package)
                   Default: []
                 items:
+                  maxLength: 253
+                  minLength: 1
                   type: string
+                maxItems: 256
                 type: array
               skipDefaultContext:
                 description: |-

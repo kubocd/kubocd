@@ -17,6 +17,7 @@ limitations under the License.
 package tmpl
 
 import (
+	"math/bits"
 	"reflect"
 	"unicode/utf8"
 )
@@ -55,13 +56,21 @@ func boundMultiply(a, b int) int {
 
 // sizeWalkState bounds recursive value sizing against cycles, excessive depth, and DAG node blowup.
 type sizeWalkState struct {
-	ancestors map[visitKey]bool
-	nodes     int
+	ancestors  map[visitKey]bool
+	nodes      int
+	mapEntries int
 }
 
 // plainSize bounds a plain operand, using general bounds for join and verb-aware bounds for printf.
 func plainSize(value reflect.Value, d formatDirective) valueSize {
-	return plainSizeWalk(value, d, 0, &sizeWalkState{ancestors: make(map[visitKey]bool)})
+	vs, _, _ := plainSizeWithStats(value, d)
+	return vs
+}
+
+func plainSizeWithStats(value reflect.Value, d formatDirective) (valueSize, int, int) {
+	ws := &sizeWalkState{ancestors: make(map[visitKey]bool)}
+	vs := plainSizeWalk(value, d, 0, ws)
+	return vs, ws.nodes, ws.mapEntries
 }
 
 func plainSizeWalk(value reflect.Value, d formatDirective, depth int, state *sizeWalkState) valueSize {
@@ -221,8 +230,12 @@ func containerSize(value reflect.Value, d formatDirective, depth int, state *siz
 		result.leaves = boundAdd(result.leaves, size.leaves)
 	}
 	if value.Kind() == reflect.Map {
+		var keyBytes uint64
+		visitedKeys := 0
 		iter := value.MapRange()
 		for iter.Next() {
+			visitedKeys++
+			keyBytes += reflectMapKeyBytes(iter.Key())
 			add(iter.Key())
 			if result.size > maxRenderedText {
 				break
@@ -232,6 +245,7 @@ func containerSize(value reflect.Value, d formatDirective, depth int, state *siz
 				break
 			}
 		}
+		state.mapEntries += mapSortUnits(max(visitedKeys, value.Len()), keyBytes)
 	} else {
 		for i := 0; i < value.Len(); i++ {
 			add(value.Index(i))
@@ -249,10 +263,15 @@ func containerSize(value reflect.Value, d formatDirective, depth int, state *siz
 
 // joinSize follows Sprig's item selection without constructing its string slice.
 func joinSize(separator string, value interface{}) int {
+	size, _, _ := joinSizeStats(separator, value)
+	return size
+}
+
+func joinSizeStats(separator string, value interface{}) (total int, nodes int, mapEntries int) {
 	if value == nil {
-		return 0
+		return 0, 0, 0
 	}
-	total, count := 0, 0
+	count := 0
 	add := func(item reflect.Value) {
 		for item.IsValid() && item.Kind() == reflect.Interface {
 			item = item.Elem()
@@ -264,10 +283,14 @@ func joinSize(separator string, value interface{}) int {
 			total = boundAdd(total, len(separator))
 		}
 		count++
+		nodes++
 		if item.Kind() == reflect.String && item.Type().NumMethod() == 0 {
 			total = boundAdd(total, item.Len())
 		} else {
-			total = boundAdd(total, plainSize(item, formatDirective{general: true}).size)
+			vs, n, m := plainSizeWithStats(item, formatDirective{general: true})
+			nodes += n
+			mapEntries += m
+			total = boundAdd(total, vs.size)
 		}
 	}
 	v := reflect.ValueOf(value)
@@ -281,7 +304,7 @@ func joinSize(separator string, value interface{}) int {
 	} else {
 		add(v)
 	}
-	return total
+	return total, nodes, mapEntries
 }
 
 const (
@@ -323,11 +346,13 @@ func isScalarValue(value interface{}) bool {
 // positional indexes ('['), dynamic width/precision ('*'), widths or precisions
 // over 3 digits, non-scalar arguments, and derived strings over maxReleaseDerivedString.
 func releasePrintfSize(format string, args []interface{}) (int, error) {
-	if hasPointerVerb(format) {
-		return 0, shownf("printf: the %%p verb is not allowed")
-	}
 	if len(format) > maxReleaseDerivedString {
 		return 0, textBoundLimitFor("printf", maxReleaseDerivedString)
+	}
+	if _, pointer, badIndex := printfSizeChecked(format, nil); pointer {
+		return 0, shownf("printf: the %%p verb is not allowed")
+	} else if badIndex {
+		return 0, &limitError{msg: "printf: unclosed or oversized positional argument index"}
 	}
 	for _, arg := range args {
 		if !isScalarValue(arg) {
@@ -417,6 +442,9 @@ func parseReleaseDirective(format string, i int, args []interface{}, nextArg int
 		return len("%!(NOVERB)"), i, false, nil
 	}
 	verb, rSize := utf8.DecodeRuneInString(format[i:])
+	if verb == 'p' {
+		return 0, i + rSize, false, shownf("printf: the %%p verb is not allowed")
+	}
 	d.verb = verb
 	if verb == '%' {
 		return 1, i + rSize, false, nil
@@ -445,4 +473,40 @@ func parseBoundedDigits(s string, start, maxDigits int) (val, digits, next int) 
 		next++
 	}
 	return val, digits, next
+}
+
+// reflectMapKeyBytes returns the byte weight of a map key for sort-work
+// accounting, unwrapping interface{} keys used by map[any]any maps.
+func reflectMapKeyBytes(k reflect.Value) uint64 {
+	for depth := 0; depth < maxTemplateDepth && k.IsValid() && k.Kind() == reflect.Interface; depth++ {
+		if k.IsNil() {
+			return 16
+		}
+		k = k.Elem()
+	}
+	if k.IsValid() && k.Kind() == reflect.String {
+		return uint64(k.Len()) + 16
+	}
+	return 16
+}
+
+// mapSortUnits returns a mapEntries-equivalent weight reflecting O(K log K * avgKeyLen)
+// key-comparison work performed by fmtsort.Sort, json.Marshal, and yaml.Marshal.
+// Because containerFormatTicks divides mapEntries by 4, dividing (keyBytes * logFactor)
+// by 1024 charges (keyBytes * logFactor) / 4096 ticks while preserving n/4 for small keys.
+func mapSortUnits(n int, keyBytes uint64) int {
+	if n <= 1 {
+		return n
+	}
+	logFactor := uint64(max(1, bits.Len(uint(n))))
+	const maxUnits = uint64(maxPackageTicks+1) * 4
+	if keyBytes > maxUnits*1024/logFactor {
+		return int(maxUnits)
+	}
+	extra := (keyBytes * logFactor) / 1024
+	units := uint64(n) + extra
+	if units > maxUnits {
+		return int(maxUnits)
+	}
+	return int(units)
 }

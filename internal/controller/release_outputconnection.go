@@ -32,9 +32,11 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
-// syncOwnedOutputConnectionGrants reconciles spec.allowedNamespaces on every Connection controlled by
-// op.release against op.release.Spec.OutputAllowedNamespaces. It runs early in reconciliation so
-// grant revocations and drift corrections take effect even when the Release is suspended or failing.
+// syncOwnedOutputConnectionGrants monotonically shrinks spec.allowedNamespaces on every Connection
+// controlled by op.release against op.release.Spec.OutputAllowedNamespaces. It runs early in
+// reconciliation so revocations and manually widened drift take effect immediately even when the
+// Release is suspended, terminating, or failing, while never widening grants on stale spec.values
+// before handleOutputConnection atomically refreshes values and grants together.
 // Invalid allowlist entries fail closed by revoking grants to nil on the owned Connection.
 func (r *ReleaseReconciler) syncOwnedOutputConnectionGrants(op *releaseOperation) ReconcileError {
 	if !r.ConnectionsGate {
@@ -59,6 +61,9 @@ func (r *ReleaseReconciler) syncOwnedOutputConnectionGrants(op *releaseOperation
 		if !metav1.IsControlledBy(connection, op.release) {
 			continue
 		}
+		if len(connection.Spec.AllowedNamespaces) == 0 {
+			continue
+		}
 		var desired kv1alpha1.AllowedNamespaces
 		if connection.Spec.OutputName != "" && len(op.release.Spec.OutputAllowedNamespaces) <= kv1alpha1.MaxOutputAllowedNamespaces {
 			if raw, ok := op.release.Spec.OutputAllowedNamespaces[connection.Spec.OutputName]; ok {
@@ -71,18 +76,30 @@ func (r *ReleaseReconciler) syncOwnedOutputConnectionGrants(op *releaseOperation
 				}
 			}
 		}
-		if slices.Equal(connection.Spec.AllowedNamespaces, desired) {
+		var shrunk kv1alpha1.AllowedNamespaces
+		if len(desired) > 0 {
+			existing := make(map[string]struct{}, len(connection.Spec.AllowedNamespaces))
+			for _, ns := range connection.Spec.AllowedNamespaces {
+				existing[ns] = struct{}{}
+			}
+			for _, ns := range desired {
+				if _, ok := existing[ns]; ok {
+					shrunk = append(shrunk, ns)
+				}
+			}
+		}
+		if slices.Equal(connection.Spec.AllowedNamespaces, shrunk) {
 			continue
 		}
 		patch := mergeFromWithUIDAndResourceVersion(connection)
-		connection.Spec.AllowedNamespaces = desired
+		connection.Spec.AllowedNamespaces = shrunk
 		if err := r.Patch(op.ctx, connection, patch); err != nil {
 			if apierrors.IsNotFound(err) {
 				continue
 			}
 			return NewReconcileError(fmt.Errorf("error while syncing Connection grants: %s", apiError(err)), false, "ConnectionPatch")
 		}
-		op.logger.V(0).Info("Synced output Connection allowedNamespaces", "name", connection.Name, "output", connection.Spec.OutputName)
+		op.logger.V(0).Info("Shrunk output Connection allowedNamespaces", "name", connection.Name, "output", connection.Spec.OutputName)
 	}
 	return nil
 }

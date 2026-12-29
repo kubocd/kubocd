@@ -1,4 +1,4 @@
-{{ if .Values.config.enabled }}
+{{ if eq (include "kubocd.config.enabled" .) "true" }}
 ---
 apiVersion: kubocd.kubotal.io/v1alpha1
 kind: Config

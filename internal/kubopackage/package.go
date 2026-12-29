@@ -42,6 +42,20 @@ const (
 	MaxPackageModules = 128
 	// MaxPackageParsedTemplateBytes caps cumulative parsed template bytes (including header expansion) per package.
 	MaxPackageParsedTemplateBytes = 4 << 20
+	// MaxPackageASTNodes caps cumulative parsed template AST nodes per package to prevent heap amplification.
+	MaxPackageASTNodes = 100000
+	// MaxPackageInputs caps rendered package input declarations per Release.
+	MaxPackageInputs = 64
+	// MaxPackageOutputs caps rendered package output Connection declarations per Release.
+	MaxPackageOutputs = 64
+	// MaxPackageProvisioners caps rendered package provisioner announcements per Release.
+	MaxPackageProvisioners = 64
+	// MaxProvisionerNamespaces caps namespaces listed per provisioner announcement.
+	MaxProvisionerNamespaces = 64
+	// MaxProvisionerNameLen caps provisioner name and contract byte length.
+	MaxProvisionerNameLen = 253
+	// MaxProvisionersTotalBytes caps cumulative serialized size of Release.Status.Provisioners.
+	MaxProvisionersTotalBytes = 64 << 10
 )
 
 // ErrNamespaceBoundary identifies a package or HelmRelease spec violating namespace or chart-source boundaries.
@@ -123,6 +137,7 @@ type Package struct {
 	paramSchema         *kuboschema.Schema
 	contextSchema       *kuboschema.Schema
 	parsedTemplateBytes int
+	parsedASTNodes      int
 }
 
 type ChartRef struct {
@@ -178,6 +193,7 @@ func (pck *Package) Groom(configSore configstore.ConfigStore, functions tmpl.Fun
 	pck.paramSchema = nil
 	pck.contextSchema = nil
 	pck.parsedTemplateBytes = 0
+	pck.parsedASTNodes = 0
 	if pck.Schema == nil {
 		pck.Schema = &PackageSchema{}
 	}
@@ -280,6 +296,10 @@ func (pck *Package) chargeParsedTemplate(t tmpl.Tmpl) error {
 	if pck.parsedTemplateBytes > MaxPackageParsedTemplateBytes {
 		return fmt.Errorf("package templates exceed maximum cumulative parsed size of %d bytes", MaxPackageParsedTemplateBytes)
 	}
+	pck.parsedASTNodes += tmpl.ParsedASTNodes(t)
+	if pck.parsedASTNodes > MaxPackageASTNodes {
+		return fmt.Errorf("package templates exceed maximum cumulative AST node limit of %d", MaxPackageASTNodes)
+	}
 	return nil
 }
 
@@ -369,8 +389,10 @@ func (pck *Package) Render(model map[string]interface{}, release *kv1alpha1.Rele
 	r := &Rendered{
 		ModuleRenderedByName: make(map[string]*ModuleRendered),
 	}
-	renderer := tmpl.NewPackageRenderer()
-	var err error
+	renderer, err := tmpl.NewPackageRendererWithModel(model)
+	if err != nil {
+		return nil, err
+	}
 	r.Usage = make(map[string]string)
 	for _, key := range slices.Sorted(maps.Keys(pck.templates.usage)) {
 		r.Usage[key], err = renderer.RenderToText(pck.templates.usage[key], model)
@@ -428,6 +450,9 @@ func (pck *Package) Render(model map[string]interface{}, release *kv1alpha1.Rele
 	if a == nil {
 		a = make([]*OutputRendered, 0)
 	}
+	if len(a) > MaxPackageOutputs {
+		return nil, fmt.Errorf("outputs exceed the maximum of %d entries", MaxPackageOutputs)
+	}
 	r.Outputs = a
 	// ------- Adjust each output
 	for idx, ro := range r.Outputs {
@@ -480,6 +505,9 @@ func (pck *Package) RenderInputs(model map[string]interface{}, defaultNamespace 
 	}
 	if result == nil {
 		result = make([]*InputRendered, 0)
+	}
+	if len(result) > MaxPackageInputs {
+		return nil, fmt.Errorf("inputs exceed the maximum of %d entries", MaxPackageInputs)
 	}
 
 	for idx, ir := range result {
@@ -587,18 +615,47 @@ func (pck *Package) renderProvisioners(model map[string]interface{}, renderer *t
 	if provisioners == nil {
 		provisioners = make([]kv1alpha1.ReleaseProvisioner, 0)
 	}
-	declared := make(map[string]struct{})
+	if len(provisioners) > MaxPackageProvisioners {
+		return nil, fmt.Errorf("provisioners exceed the maximum of %d entries", MaxPackageProvisioners)
+	}
+	type provisionerKey struct {
+		name     string
+		contract string
+	}
+	declared := make(map[provisionerKey]struct{}, len(provisioners))
+	totalBytes := 0
 	for idx, p := range provisioners {
 		if p.Name == "" || p.Contract == "" || len(p.Namespaces) == 0 {
 			return nil, fmt.Errorf("provisioners[%d]: 'name', 'contract' and 'namespaces' are required", idx)
 		}
-		if p.Values != nil && !isJSONObject(p.Values.Raw) {
-			return nil, fmt.Errorf("provisioners[%d]: 'values' must be an object", idx)
+		if len(p.Name) > MaxProvisionerNameLen || len(p.Contract) > MaxProvisionerNameLen {
+			return nil, fmt.Errorf("provisioners[%d]: 'name' and 'contract' must not exceed %d bytes", idx, MaxProvisionerNameLen)
 		}
-		if _, ok := declared[p.Name+"/"+p.Contract]; ok {
+		if len(p.Namespaces) > MaxProvisionerNamespaces {
+			return nil, fmt.Errorf("provisioners[%d]: 'namespaces' exceeds the maximum of %d entries", idx, MaxProvisionerNamespaces)
+		}
+		entryBytes := len(p.Name) + len(p.Contract) + 64
+		for _, ns := range p.Namespaces {
+			if len(validation.IsDNS1123Label(ns)) > 0 {
+				return nil, fmt.Errorf("provisioners[%d]: invalid namespace name in 'namespaces'", idx)
+			}
+			entryBytes += len(ns) + 4
+		}
+		if p.Values != nil {
+			if !isJSONObject(p.Values.Raw) {
+				return nil, fmt.Errorf("provisioners[%d]: 'values' must be an object", idx)
+			}
+			entryBytes += len(p.Values.Raw)
+		}
+		if entryBytes > MaxProvisionersTotalBytes-totalBytes {
+			return nil, fmt.Errorf("provisioners exceed the maximum total size of %d bytes", MaxProvisionersTotalBytes)
+		}
+		totalBytes += entryBytes
+		key := provisionerKey{name: p.Name, contract: p.Contract}
+		if _, ok := declared[key]; ok {
 			return nil, fmt.Errorf("provisioners[%d]: provisioner '%s' of contract '%s' is declared twice", idx, p.Name, p.Contract)
 		}
-		declared[p.Name+"/"+p.Contract] = struct{}{}
+		declared[key] = struct{}{}
 	}
 	return provisioners, nil
 }

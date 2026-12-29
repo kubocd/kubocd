@@ -52,14 +52,24 @@ type ClaimsPreviewResult struct {
 }
 
 // PreviewClaims resolves the claim parameters without creating any Claim. A claim naming a connection gets
-// its values. A claim naming a provisioner gets the values the provisioner announces, the default values of
-// the contract, its requirements of the same name as a property, and a placeholder for each other property.
-// The requirements are checked at deploy time only.
+// its values. A claim naming a provisioner gets the values the provisioner announces from a READY Release in
+// the same namespace or in trustedNamespaces, the default values of the contract, its requirements of the same
+// name as a property, and a placeholder for each other property. The requirements are checked at deploy time only.
 func PreviewClaims(ctx context.Context, reader client.Reader, release *kv1alpha1.Release, decls []kuboschema.ClaimDecl,
-	parameters map[string]interface{}, inputs []*kubopackage.InputRendered) (*ClaimsPreviewResult, error) {
+	parameters map[string]interface{}, inputs []*kubopackage.InputRendered,
+	trustedNamespaces ...string) (*ClaimsPreviewResult, error) {
 	params, err := claimParameters(release.Name, decls, parameters, inputs)
 	if err != nil {
 		return nil, err
+	}
+	if len(params) > MaxWatchedInputConnections-len(inputs) {
+		return nil, fmt.Errorf("package inputs and claims exceed the maximum of %d entries", MaxWatchedInputConnections)
+	}
+	trusted := make(map[string]bool, len(trustedNamespaces))
+	for _, ns := range trustedNamespaces {
+		if ns != "" {
+			trusted[ns] = true
+		}
 	}
 	result := &ClaimsPreviewResult{Values: make(map[string]interface{})}
 	for _, param := range params {
@@ -72,7 +82,7 @@ func PreviewClaims(ctx context.Context, reader client.Reader, release *kv1alpha1
 			result.Inputs = append(result.Inputs, input)
 			preview.Connection = param.Target.Connection
 		} else {
-			values, placeholders, err := provisionerPreview(ctx, reader, release.Namespace, param)
+			values, placeholders, err := provisionerPreview(ctx, reader, release.Namespace, param, trusted)
 			if err != nil {
 				return nil, fmt.Errorf("claim '%s': %w", param.Name, err)
 			}
@@ -85,8 +95,9 @@ func PreviewClaims(ctx context.Context, reader client.Reader, release *kv1alpha1
 	return result, nil
 }
 
-func provisionerPreview(ctx context.Context, reader client.Reader, namespace string, param claimParameter) (map[string]interface{}, []string, error) {
-	announced, err := announcedValues(ctx, reader, namespace, param.Target.Provisioner, param.Contract)
+func provisionerPreview(ctx context.Context, reader client.Reader, namespace string, param claimParameter,
+	trustedNamespaces map[string]bool) (map[string]interface{}, []string, error) {
+	announced, err := announcedValues(ctx, reader, namespace, param.Target.Provisioner, param.Contract, trustedNamespaces)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -100,6 +111,9 @@ func provisionerPreview(ctx context.Context, reader client.Reader, namespace str
 	defaults, schema, _, err := resolveContract(contract)
 	if err != nil {
 		return nil, nil, fmt.Errorf("contract '%s' is in error: %w", param.Contract, err)
+	}
+	if err := validateAnnouncedValues(announced, schema, param.Target.Provisioner, param.Contract); err != nil {
+		return nil, nil, err
 	}
 	values := misc.MergeMaps(defaults, announced)
 	properties, _ := schema["properties"].(map[string]interface{})
@@ -120,13 +134,46 @@ func provisionerPreview(ctx context.Context, reader client.Reader, namespace str
 	return values, placeholders, nil
 }
 
-// announcedValues reads the values a provisioner of the contract serving the namespace announces.
-func announcedValues(ctx context.Context, reader client.Reader, namespace, provisioner, contract string) (map[string]interface{}, error) {
+func validateAnnouncedValues(announced, schema map[string]interface{}, provisioner, contract string) error {
+	if len(announced) == 0 || schema == nil {
+		return nil
+	}
+	// Validate announced properties against the contract schema without top-level
+	// required fields (which the provisioner populates per claim at bind time).
+	partialSchema := maps.Clone(schema)
+	delete(partialSchema, "required")
+	compiled, err := kuboschema.CompileSchema(partialSchema)
+	if err != nil {
+		return fmt.Errorf("contract '%s' schema validation failed: %w", contract, err)
+	}
+	res, err := compiled.Validate(announced)
+	if err != nil {
+		return fmt.Errorf("announced values of provisioner '%s' do not match contract '%s': %w", provisioner, contract, err)
+	}
+	if !res.Valid() {
+		return fmt.Errorf("announced values of provisioner '%s' do not match contract '%s'", provisioner, contract)
+	}
+	return nil
+}
+
+// announcedValues reads the values a trusted READY provisioner of the contract serving the namespace announces.
+func announcedValues(ctx context.Context, reader client.Reader, namespace, provisioner, contract string,
+	trustedNamespaces map[string]bool) (map[string]interface{}, error) {
 	releases := &kv1alpha1.ReleaseList{}
 	if err := reader.List(ctx, releases); err != nil {
 		return nil, fmt.Errorf("could not list the releases: %s", apiError(err))
 	}
-	for _, r := range releases.Items {
+	var matched map[string]interface{}
+	matchCount := 0
+	for i := range releases.Items {
+		r := &releases.Items[i]
+		if r.Namespace != namespace && !trustedNamespaces[r.Namespace] {
+			continue
+		}
+		if !r.DeletionTimestamp.IsZero() || r.Spec.Suspended ||
+			r.Status.Phase != kv1alpha1.ReleasePhaseReady || r.Status.ObservedGeneration != r.Generation {
+			continue
+		}
 		for _, p := range r.Status.Provisioners {
 			if p.Name != provisioner || p.Contract != contract || !slices.Contains(p.Namespaces, namespace) {
 				continue
@@ -137,10 +184,17 @@ func announcedValues(ctx context.Context, reader client.Reader, namespace, provi
 					return nil, fmt.Errorf("the values of provisioner '%s' are not a map", provisioner)
 				}
 			}
-			return values, nil
+			matchCount++
+			if matchCount > 1 {
+				return nil, fmt.Errorf("multiple provisioners named '%s' of contract '%s' serve namespace '%s'", provisioner, contract, namespace)
+			}
+			matched = values
 		}
 	}
-	return nil, fmt.Errorf("no provisioner '%s' of contract '%s' serves namespace '%s'", provisioner, contract, namespace)
+	if matchCount == 0 {
+		return nil, fmt.Errorf("no provisioner '%s' of contract '%s' serves namespace '%s'", provisioner, contract, namespace)
+	}
+	return matched, nil
 }
 
 // placeholder is a value of the type of the property, saying that the provisioner sets it.

@@ -157,8 +157,14 @@ func checkConnection(contract *kv1alpha1.ClusterContract, connection *kv1alpha1.
 		return fmt.Errorf("contract in error: %w", err)
 	}
 	values := make(map[string]interface{})
-	if connection.GetValuesRaw() != nil {
-		if yaml.UnmarshalStrict(connection.GetValuesRaw(), &values) != nil {
+	if raw := connection.GetValuesRaw(); raw != nil {
+		if len(raw) > MaxConnectionValuesBytes {
+			return errors.New("connection values exceed maximum size limit")
+		}
+		if err := misc.CheckJSONBounds(raw, MaxCRDJSONDepth, MaxCRDJSONNodes); err != nil {
+			return errors.New("connection values exceed maximum nesting depth or node limit")
+		}
+		if yaml.UnmarshalStrict(raw, &values) != nil {
 			return errors.New("unable to parse connection values: they are not a map with distinct keys")
 		}
 	}

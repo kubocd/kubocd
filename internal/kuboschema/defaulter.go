@@ -21,6 +21,7 @@ import (
 	"kubocd/internal/misc"
 	"maps"
 	"slices"
+	"strings"
 )
 
 func Defaulter(schema KuboSchema) (map[string]interface{}, error) {
@@ -44,7 +45,8 @@ func BaseDefaulter(schema KuboSchema) (interface{}, error) {
 		return nil, fmt.Errorf("$schema is not defined. Seems it is not an openAPI schema")
 	}
 	nodes := 0
-	result, err := defaulterHandleNode("", schema, 0, &nodes)
+	var path []string
+	result, err := defaulterHandleNode(path, schema, 0, &nodes)
 	if err != nil {
 		return nil, err
 	}
@@ -54,7 +56,7 @@ func BaseDefaulter(schema KuboSchema) (interface{}, error) {
 	return result, nil
 }
 
-func defaulterHandleNode(path string, node map[string]interface{}, depth int, nodes *int) (interface{}, error) {
+func defaulterHandleNode(path []string, node map[string]interface{}, depth int, nodes *int) (interface{}, error) {
 	if depth > MaxSchemaDepth {
 		return nil, fmt.Errorf("schema exceeds maximum nesting depth of %d", MaxSchemaDepth)
 	}
@@ -70,20 +72,18 @@ func defaulterHandleNode(path string, node map[string]interface{}, depth int, no
 	if ok {
 		propertiesMap, ok := properties.(map[string]interface{})
 		if !ok {
-			return nil, fmt.Errorf("node '%s': properties is not a map", path)
+			return nil, fmt.Errorf("node '%s': properties is not a map", strings.Join(path, "."))
 		}
 		result := make(map[string]interface{})
 		for _, k := range slices.Sorted(maps.Keys(propertiesMap)) {
 			v := propertiesMap[k]
 			property, ok := v.(map[string]interface{})
 			if !ok {
-				return nil, fmt.Errorf("node '%s': properties is not a map", path)
+				return nil, fmt.Errorf("node '%s': properties is not a map", strings.Join(path, "."))
 			}
-			propertyPath := k
-			if path != "" {
-				propertyPath = path + "." + k
-			}
-			node2, err := defaulterHandleNode(propertyPath, property, depth+1, nodes)
+			path = append(path, k)
+			node2, err := defaulterHandleNode(path, property, depth+1, nodes)
+			path = path[:len(path)-1]
 			if err != nil {
 				return nil, err
 			}

@@ -17,6 +17,7 @@ limitations under the License.
 package rolestore
 
 import (
+	"fmt"
 	"kubocd/internal/configstore"
 	"slices"
 	"sync"
@@ -24,6 +25,28 @@ import (
 	"github.com/go-logr/logr"
 	"k8s.io/apimachinery/pkg/types"
 )
+
+const (
+	// MaxReleaseRoles caps distinct roles a single Release may register in RoleStore.
+	MaxReleaseRoles = 256
+	// MaxReleaseDependencies caps distinct role dependencies a single Release may declare.
+	MaxReleaseDependencies = 256
+	// MaxRoleNameLength caps the byte length of a single role or dependency name.
+	MaxRoleNameLength = 253
+)
+
+// ValidateRoleList enforces count and per-entry length bounds on role or dependency lists.
+func ValidateRoleList(field string, items []string, maxItems int) error {
+	if len(items) > maxItems {
+		return fmt.Errorf("%s exceeds the maximum of %d entries", field, maxItems)
+	}
+	for _, item := range items {
+		if len(item) == 0 || len(item) > MaxRoleNameLength {
+			return fmt.Errorf("%s entries must be between 1 and %d bytes", field, MaxRoleNameLength)
+		}
+	}
+	return nil
+}
 
 type RoleStore interface {
 	MissingDependency(requester types.NamespacedName, dependencies []string) string
@@ -127,9 +150,24 @@ func (store *roleStore) RegisterRelease(namespacedName types.NamespacedName, rol
 	store.mutex.Lock()
 	defer store.mutex.Unlock()
 	store.removeProviderLocked(namespacedName)
-	cloned := slices.Clone(roles)
+	cloned := make([]string, 0, min(len(roles), MaxReleaseRoles))
+	truncated := false
+	for _, role := range roles {
+		if len(role) == 0 || len(role) > MaxRoleNameLength {
+			truncated = true
+			continue
+		}
+		cloned = append(cloned, role)
+	}
 	slices.Sort(cloned)
 	cloned = slices.Compact(cloned)
+	if len(cloned) > MaxReleaseRoles {
+		cloned = cloned[:MaxReleaseRoles]
+		truncated = true
+	}
+	if truncated {
+		store.logger.Info("clamped oversized or invalid release role list", "release", namespacedName, "kept", len(cloned))
+	}
 	store.rolesByRelease[namespacedName] = cloned
 	for _, role := range cloned {
 		byNS := store.providersByRole[role]

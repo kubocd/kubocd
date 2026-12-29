@@ -81,6 +81,9 @@ func (p *PckContainer) SetPackage(pck *Package, status *Status, revision string,
 	if err != nil {
 		return err
 	}
+	// Extensions are only preserved for CLI tooling via Package.Groom; drop them
+	// from cached controller containers so unreferenced metadata cannot bloat RAM.
+	pck.Extensions = nil
 	if pck.Schema != nil {
 		var paramTree, contextTree map[string]interface{}
 		if pck.paramSchema != nil {
@@ -130,10 +133,9 @@ func (p *PckContainer) CacheWeight(rawManifestBytes int64) int64 {
 	if p == nil || p.Package == nil {
 		return rawManifestBytes
 	}
-	weight := rawManifestBytes
-	if p.Package.TemplateHeader != "" {
-		weight += int64(p.Package.parsedTemplateBytes) * 2
-	}
+	// text/template retains both parse.Tree.text and parse.TextNode.Text (2x source bytes)
+	// in addition to parsed non-text AST nodes.
+	weight := rawManifestBytes + int64(p.Package.parsedASTNodes)*256 + int64(p.Package.parsedTemplateBytes)*2
 	if p.ParameterSchema != nil {
 		weight += p.ParameterSchema.Weight()
 	}

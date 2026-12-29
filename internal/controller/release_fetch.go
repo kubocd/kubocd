@@ -285,8 +285,9 @@ func (f *PackageFetcher) LoadFile(folder string, name string, target interface{}
 	return decodeManifest(file, f.limits.ManifestSize, target)
 }
 
-// decodeManifest reads a manifest, one byte past limit at most, and decodes it
-// into target.
+// decodeManifest reads a manifest, one byte past limit at most, enforces limit
+// on both raw and alias-expanded YAML bytes, and decodes it into target. It
+// returns max(rawBytes, decodedBytes) for accurate cache weight accounting.
 func decodeManifest(manifest io.Reader, limit int64, target interface{}) (int64, error) {
 	content, err := io.ReadAll(io.LimitReader(manifest, limit+1))
 	if err != nil {
@@ -295,5 +296,16 @@ func decodeManifest(manifest io.Reader, limit int64, target interface{}) (int64,
 	if int64(len(content)) > limit {
 		return 0, packageLimitf("the file is more than the limit of %d bytes", limit)
 	}
-	return int64(len(content)), misc.YamlDecode(string(content), target)
+	decodeLimit := 0
+	if limit > 0 {
+		decodeLimit = int(min(limit, int64(math.MaxInt)))
+	}
+	stats, err := misc.YamlDecodeWithLimit(string(content), target, decodeLimit)
+	if err != nil {
+		if errors.Is(err, misc.ErrYAMLTooManyNodes) && limit > 0 {
+			return 0, packageLimitf("the decoded manifest exceeds the limit of %d bytes", limit)
+		}
+		return 0, err
+	}
+	return max(int64(len(content)), int64(stats.DecodedBytes)), nil
 }

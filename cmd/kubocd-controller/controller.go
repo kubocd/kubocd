@@ -43,6 +43,7 @@ import (
 
 	"github.com/go-logr/logr"
 	"github.com/spf13/cobra"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	ctrl "sigs.k8s.io/controller-runtime"
 	ctrlcache "sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/certwatcher"
@@ -93,7 +94,8 @@ var controllerParams struct {
 }
 
 func newReleaseReconciler(mgr ctrl.Manager, packageFetcher *controller.PackageFetcher, serverRoot string,
-	theConfigStore configstore.ConfigStore, roleStore rolestore.RoleStore) *controller.ReleaseReconciler {
+	theConfigStore configstore.ConfigStore, roleStore rolestore.RoleStore,
+	myPodNamespace string, configPublished chan<- event.GenericEvent) *controller.ReleaseReconciler {
 	return &controller.ReleaseReconciler{
 		Client:    mgr.GetClient(),
 		APIReader: mgr.GetAPIReader(),
@@ -108,6 +110,9 @@ func newReleaseReconciler(mgr ctrl.Manager, packageFetcher *controller.PackageFe
 		ConfigStore:             theConfigStore,
 		RoleStore:               roleStore,
 		SeedRoleStore:           true,
+		SeedConfigStore:         true,
+		MyPodNamespace:          myPodNamespace,
+		ConfigPublished:         configPublished,
 		AllowDNSLookups:         controllerParams.allowDNSLookups,
 		AllowDebugDumps:         controllerParams.allowDebugDumps,
 		ConnectionsGate:         controllerParams.gates[featureGateConnections],
@@ -546,7 +551,8 @@ var controllerCmd = &cobra.Command{
 		if controllerParams.allowDNSLookups {
 			controllerRootLog.Info("Package templates may resolve host names with resolveDNS")
 		}
-		releaseReconciler := newReleaseReconciler(mgr, packageFetcher, serverRoot, theConfigStore, roleStore)
+		releaseReconciler := newReleaseReconciler(
+			mgr, packageFetcher, serverRoot, theConfigStore, roleStore, myPodNamespace, configPublished)
 
 		err = releaseController(
 			mgr, releaseReconciler, theConfigStore, configPublished, myPodNamespace, connectionsEnabled, controllerRootLog)
@@ -608,6 +614,17 @@ var controllerCmd = &cobra.Command{
 		var cacheSynced atomic.Bool
 		if err := mgr.Add(&cacheSyncRunnable{cache: mgr.GetCache(), synced: &cacheSynced}); err != nil {
 			setupLog.Error(err, "unable to add cache sync runnable")
+			os.Exit(1)
+		}
+		if err := mgr.Add(&configStoreSyncRunnable{
+			cache:          mgr.GetCache(),
+			reader:         mgr.GetClient(),
+			configStore:    theConfigStore,
+			myPodNamespace: myPodNamespace,
+			published:      configPublished,
+			logger:         controllerRootLog.WithName("configStoreSync"),
+		}); err != nil {
+			setupLog.Error(err, "unable to add config store sync runnable")
 			os.Exit(1)
 		}
 
@@ -674,6 +691,44 @@ func (c *cacheSyncRunnable) NeedLeaderElection() bool { return false }
 func (c *cacheSyncRunnable) Start(ctx context.Context) error {
 	if c.cache.WaitForCacheSync(ctx) {
 		c.synced.Store(true)
+	}
+	<-ctx.Done()
+	return nil
+}
+
+// configStoreSyncRunnable resynchronizes ConfigStore from the synced informer cache
+// after leader election (and startup cache sync) so Config deletions or edits that
+// occurred before leadership was acquired take effect even when zero Config objects remain.
+type configStoreSyncRunnable struct {
+	cache          ctrlcache.Cache
+	reader         client.Reader
+	configStore    configstore.ConfigStore
+	myPodNamespace string
+	published      chan<- event.GenericEvent
+	logger         logr.Logger
+}
+
+func (c *configStoreSyncRunnable) NeedLeaderElection() bool { return true }
+
+func (c *configStoreSyncRunnable) Start(ctx context.Context) error {
+	if !c.cache.WaitForCacheSync(ctx) {
+		return nil
+	}
+	configs := &kubocdv1alpha1.ConfigList{}
+	if err := c.reader.List(ctx, configs, client.InNamespace(c.myPodNamespace)); err != nil {
+		return fmt.Errorf("sync config store from Config cache: %w", err)
+	}
+	prevVersion := c.configStore.Version()
+	if err := c.configStore.AddConfigs(configs, c.myPodNamespace); err != nil {
+		return err
+	}
+	if c.published != nil && c.configStore.Version() != prevVersion {
+		c.logger.V(0).Info("Resynchronized ConfigStore after cache sync / leader election")
+		select {
+		case c.published <- event.GenericEvent{Object: &kubocdv1alpha1.Config{
+			ObjectMeta: metav1.ObjectMeta{Namespace: c.myPodNamespace, Name: "resync"}}}:
+		default:
+		}
 	}
 	<-ctx.Done()
 	return nil

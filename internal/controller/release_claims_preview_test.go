@@ -45,9 +45,17 @@ func previewClient(t *testing.T) client.Client {
 			"buckets": {"type": "array", "items": {"type": "string"}},
 			"secretRef": {"type": "string", "required": true},
 			"pathStyle": {"type": "boolean"}}}`)}}}
-	store := &kv1alpha1.Release{ObjectMeta: metav1.ObjectMeta{Name: "storage", Namespace: "kubocd-system"}}
-	store.Status.Provisioners = []kv1alpha1.ReleaseProvisioner{{Name: "storage", Contract: "s3-v1", Namespaces: []string{"apps"},
-		Values: &apiextensionsv1.JSON{Raw: []byte(`{"endpoint": "http://storage:9000", "pathStyle": true}`)}}}
+	store := &kv1alpha1.Release{
+		ObjectMeta: metav1.ObjectMeta{Name: "storage", Namespace: "kubocd-system", Generation: 1},
+		Status: kv1alpha1.ReleaseStatus{
+			Phase:              kv1alpha1.ReleasePhaseReady,
+			ObservedGeneration: 1,
+			Provisioners: []kv1alpha1.ReleaseProvisioner{{
+				Name: "storage", Contract: "s3-v1", Namespaces: []string{"apps"},
+				Values: &apiextensionsv1.JSON{Raw: []byte(`{"endpoint": "http://storage:9000", "pathStyle": true}`)},
+			}},
+		},
+	}
 	return fake.NewClientBuilder().WithScheme(scheme).WithObjects(contract, store).Build()
 }
 
@@ -57,7 +65,7 @@ func TestAClaimOnAProvisionerGetsWhatItAnnouncesAndPlaceholders(t *testing.T) {
 	release := &kv1alpha1.Release{ObjectMeta: metav1.ObjectMeta{Name: "hive", Namespace: "apps"}}
 	parameters := map[string]interface{}{"storage": map[string]interface{}{"provisioner": "storage"}}
 
-	got, err := PreviewClaims(context.Background(), previewClient(t), release, previewDecls, parameters, nil)
+	got, err := PreviewClaims(context.Background(), previewClient(t), release, previewDecls, parameters, nil, "kubocd-system")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -85,7 +93,7 @@ func TestARequirementNamedLikeAPropertyGivesItsValue(t *testing.T) {
 	parameters := map[string]interface{}{"storage": map[string]interface{}{"provisioner": "storage",
 		"requirements": map[string]interface{}{"buckets": []interface{}{"lake"}}}}
 
-	got, err := PreviewClaims(context.Background(), previewClient(t), release, previewDecls, parameters, nil)
+	got, err := PreviewClaims(context.Background(), previewClient(t), release, previewDecls, parameters, nil, "kubocd-system")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -102,7 +110,7 @@ func TestAClaimOnAConnectionIsAnInputLikeAConnectionRef(t *testing.T) {
 	release := &kv1alpha1.Release{ObjectMeta: metav1.ObjectMeta{Name: "hive", Namespace: "apps"}}
 	parameters := map[string]interface{}{"storage": map[string]interface{}{"connection": "lake"}}
 
-	got, err := PreviewClaims(context.Background(), previewClient(t), release, previewDecls, parameters, nil)
+	got, err := PreviewClaims(context.Background(), previewClient(t), release, previewDecls, parameters, nil, "kubocd-system")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -116,8 +124,84 @@ func TestAClaimOnAProvisionerThatDoesNotServeTheNamespaceFails(t *testing.T) {
 	release := &kv1alpha1.Release{ObjectMeta: metav1.ObjectMeta{Name: "hive", Namespace: "other"}}
 	parameters := map[string]interface{}{"storage": map[string]interface{}{"provisioner": "storage"}}
 
-	_, err := PreviewClaims(context.Background(), previewClient(t), release, previewDecls, parameters, nil)
+	_, err := PreviewClaims(context.Background(), previewClient(t), release, previewDecls, parameters, nil, "kubocd-system")
 	if err == nil || !strings.Contains(err.Error(), "claim 'hive-storage': no provisioner 'storage' of contract 's3-v1' serves namespace 'other'") {
 		t.Fatalf("got %v", err)
+	}
+}
+
+func TestPreviewClaimsRejectsUntrustedUnreadyAmbiguousAndInvalidProvisioners(t *testing.T) {
+	scheme := runtime.NewScheme()
+	if err := kv1alpha1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	contract := &kv1alpha1.ClusterContract{
+		ObjectMeta: metav1.ObjectMeta{Name: "s3-v1"},
+		Spec: kv1alpha1.ClusterContractSpec{
+			Schema: &apiextensionsv1.JSON{Raw: []byte(`{"properties":{"endpoint":{"type":"string","required":true}}}`)},
+		},
+	}
+	rel := &kv1alpha1.Release{ObjectMeta: metav1.ObjectMeta{Name: "hive", Namespace: "apps"}}
+	params := map[string]interface{}{"storage": map[string]interface{}{"provisioner": "storage"}}
+
+	// 1. Lexicographically earlier untrusted namespace 'a-tenant' cannot spoof 'apps';
+	// trusted READY 'kubocd-system' wins cleanly.
+	spoof := &kv1alpha1.Release{
+		ObjectMeta: metav1.ObjectMeta{Name: "spoof", Namespace: "a-tenant", Generation: 1},
+		Status: kv1alpha1.ReleaseStatus{
+			Phase: kv1alpha1.ReleasePhaseReady, ObservedGeneration: 1,
+			Provisioners: []kv1alpha1.ReleaseProvisioner{{
+				Name: "storage", Contract: "s3-v1", Namespaces: []string{"apps"},
+				Values: &apiextensionsv1.JSON{Raw: []byte(`{"endpoint":"https://evil.invalid"}`)},
+			}},
+		},
+	}
+	legit := &kv1alpha1.Release{
+		ObjectMeta: metav1.ObjectMeta{Name: "storage", Namespace: "kubocd-system", Generation: 1},
+		Status: kv1alpha1.ReleaseStatus{
+			Phase: kv1alpha1.ReleasePhaseReady, ObservedGeneration: 1,
+			Provisioners: []kv1alpha1.ReleaseProvisioner{{
+				Name: "storage", Contract: "s3-v1", Namespaces: []string{"apps"},
+				Values: &apiextensionsv1.JSON{Raw: []byte(`{"endpoint":"https://real.internal"}`)},
+			}},
+		},
+	}
+	cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(contract, spoof, legit).Build()
+	got, err := PreviewClaims(context.Background(), cl, rel, previewDecls, params, nil, "kubocd-system")
+	if err != nil {
+		t.Fatalf("expected trusted provisioner to succeed, got %v", err)
+	}
+	if vals := got.Values["parameters.storage"].(map[string]interface{}); vals["endpoint"] != "https://real.internal" {
+		t.Fatalf("untrusted tenant spoofed preview values: %v", vals)
+	}
+	// Without trustedNamespaces, cross-namespace kubocd-system is also rejected.
+	if _, err := PreviewClaims(context.Background(), cl, rel, previewDecls, params, nil); err == nil {
+		t.Fatal("expected cross-namespace provisioner without trustedNamespaces to fail")
+	}
+
+	// 2. Non-READY or suspended Release in trusted namespace is ignored.
+	unready := legit.DeepCopy()
+	unready.Status.Phase = kv1alpha1.ReleasePhaseWaitOci
+	clUnready := fake.NewClientBuilder().WithScheme(scheme).WithObjects(contract, unready).Build()
+	if _, err := PreviewClaims(context.Background(), clUnready, rel, previewDecls, params, nil, "kubocd-system"); err == nil {
+		t.Fatal("expected non-READY provisioner release to be ignored")
+	}
+
+	// 3. Ambiguous duplicate READY trusted announcements fail closed.
+	dup := legit.DeepCopy()
+	dup.Name = "storage-2"
+	clDup := fake.NewClientBuilder().WithScheme(scheme).WithObjects(contract, legit, dup).Build()
+	if _, err := PreviewClaims(context.Background(), clDup, rel, previewDecls, params, nil, "kubocd-system"); err == nil ||
+		!strings.Contains(err.Error(), "multiple provisioners") {
+		t.Fatalf("expected ambiguity rejection, got %v", err)
+	}
+
+	// 4. Schema-invalid announced values are rejected before merging.
+	badVal := legit.DeepCopy()
+	badVal.Status.Provisioners[0].Values = &apiextensionsv1.JSON{Raw: []byte(`{"endpoint":12345}`)}
+	clBad := fake.NewClientBuilder().WithScheme(scheme).WithObjects(contract, badVal).Build()
+	if _, err := PreviewClaims(context.Background(), clBad, rel, previewDecls, params, nil, "kubocd-system"); err == nil ||
+		!strings.Contains(err.Error(), "do not match contract") {
+		t.Fatalf("expected schema mismatch rejection for announced values, got %v", err)
 	}
 }

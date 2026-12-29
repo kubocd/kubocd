@@ -1726,3 +1726,147 @@ func TestControllerChartContextsProtectedRequiresBoolean(t *testing.T) {
 		})
 	}
 }
+
+func TestChartsStrictBooleanSecurityToggles(t *testing.T) {
+	strFalse := strings.ToLower("FALSE")
+	strTrue := strings.ToLower("TRUE")
+	t.Run("kubocd-wh string false preserves hardened defaults", func(t *testing.T) {
+		docs := renderRelease(t, "kubocd-wh", "kubocd-wh", "kubocd", func(v map[string]interface{}) {
+			wh := v["webhook"].(map[string]interface{})
+			metrics := wh["metrics"].(map[string]interface{})
+			metrics["enabled"] = strFalse
+			metrics["secured"] = strTrue
+			np := v["networkPolicies"].(map[string]interface{})
+			np["enabled"] = strTrue
+		})
+		dep := deploymentOf(t, docs)
+		automount := dep.Spec.Template.Spec.AutomountServiceAccountToken
+		if automount == nil || *automount {
+			t.Fatalf("automountServiceAccountToken = %v, want false when webhook.metrics.enabled=\"false\"", automount)
+		}
+		args := dep.Spec.Template.Spec.Containers[0].Args
+		if !slices.Contains(args, "--metricsBindAddress=0") || slices.Contains(args, "--metricsBindAddress=:8443") {
+			t.Fatalf("unexpected webhook args for metrics.enabled=\"false\": %v", args)
+		}
+		assertNoMetricsGrants(t, docs)
+		policies := networkPolicies(t, docs)
+		pol, ok := policies["kubocd/kubocd-wh-webhook"]
+		if !ok {
+			t.Fatalf("expected webhook NetworkPolicy, got %v", slices.Sorted(maps.Keys(policies)))
+		}
+		if len(pol.Spec.Egress) != 0 || !slices.Contains(pol.Spec.PolicyTypes, networkingv1.PolicyTypeEgress) {
+			t.Fatalf("expected deny-all egress NetworkPolicy when webhook.metrics.enabled=\"false\", got %+v", pol.Spec)
+		}
+	})
+
+	t.Run("kubocd-ctrl string false disables allowDNSLookups, metrics, and networkPolicies", func(t *testing.T) {
+		docs := renderRelease(t, "kubocd-ctrl", "kubocd-ctrl", "kubocd", func(v map[string]interface{}) {
+			ctrl := v["controller"].(map[string]interface{})
+			ctrl["allowDNSLookups"] = strFalse
+			metrics := ctrl["metrics"].(map[string]interface{})
+			metrics["enabled"] = strFalse
+			metrics["secured"] = strFalse
+			np := v["networkPolicies"].(map[string]interface{})
+			np["enabled"] = strFalse
+		})
+		dep := deploymentOf(t, docs)
+		args := dep.Spec.Template.Spec.Containers[0].Args
+		if slices.Contains(args, "--allowDNSLookups=true") {
+			t.Fatalf("allowDNSLookups=\"false\" must not enable --allowDNSLookups=true: %v", args)
+		}
+		if !slices.Contains(args, "--metricsBindAddress=0") {
+			t.Fatalf("metrics.enabled=\"false\" must keep --metricsBindAddress=0: %v", args)
+		}
+		assertNoMetricsGrants(t, docs)
+		if policies := networkPolicies(t, docs); len(policies) != 0 {
+			t.Fatalf("networkPolicies.enabled=\"false\" rendered policies: %v", slices.Sorted(maps.Keys(policies)))
+		}
+	})
+
+	t.Run("rejects invalid non-boolean strings on security toggles", func(t *testing.T) {
+		for _, tc := range []struct {
+			chart  string
+			mutate func(map[string]interface{})
+			want   string
+		}{
+			{
+				chart: "kubocd-ctrl",
+				mutate: func(v map[string]interface{}) {
+					v["controller"].(map[string]interface{})["allowDNSLookups"] = "maybe"
+				},
+				want: "controller.allowDNSLookups",
+			},
+			{
+				chart: "kubocd-ctrl",
+				mutate: func(v map[string]interface{}) {
+					v["controller"].(map[string]interface{})["metrics"].(map[string]interface{})["enabled"] = "yes"
+				},
+				want: "controller.metrics.enabled",
+			},
+			{
+				chart: "kubocd-ctrl",
+				mutate: func(v map[string]interface{}) {
+					v["networkPolicies"].(map[string]interface{})["enabled"] = "nope"
+				},
+				want: "networkPolicies.enabled",
+			},
+			{
+				chart: "kubocd-wh",
+				mutate: func(v map[string]interface{}) {
+					v["webhook"].(map[string]interface{})["metrics"].(map[string]interface{})["enabled"] = "yes"
+				},
+				want: "webhook.metrics.enabled",
+			},
+			{
+				chart: "kubocd-wh",
+				mutate: func(v map[string]interface{}) {
+					v["webhook"].(map[string]interface{})["metrics"].(map[string]interface{})["secured"] = "maybe"
+				},
+				want: "webhook.metrics.secured",
+			},
+		} {
+			_, err := renderReleaseResult(t, tc.chart, tc.chart, "kubocd", tc.mutate)
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("%s (%s): got err=%v, want error mentioning %s", tc.chart, tc.want, err, tc.want)
+			}
+		}
+	})
+
+	t.Run("webhook networkPolicies.webhookIngressFrom scopes port 9443 without blocking 8443 metrics", func(t *testing.T) {
+		docs := renderRelease(t, "kubocd-wh", "kubocd-wh", "kubocd", func(v map[string]interface{}) {
+			np := v["networkPolicies"].(map[string]interface{})
+			np["enabled"] = true
+			np["webhookIngressFrom"] = []interface{}{
+				map[string]interface{}{
+					"ipBlock": map[string]interface{}{"cidr": "10.0.0.10/32"},
+				},
+			}
+			m := v["webhook"].(map[string]interface{})["metrics"].(map[string]interface{})
+			m["enabled"] = true
+		})
+		np := &networkingv1.NetworkPolicy{}
+		decodeStrict(t, docs, "NetworkPolicy", "kubocd-wh-webhook", np)
+		if len(np.Spec.Ingress) != 2 {
+			t.Fatalf("expected 2 ingress rules (scoped 9443 + metrics 8443), got %d", len(np.Spec.Ingress))
+		}
+		if len(np.Spec.Ingress[0].From) != 1 || np.Spec.Ingress[0].From[0].IPBlock == nil ||
+			np.Spec.Ingress[0].From[0].IPBlock.CIDR != "10.0.0.10/32" {
+			t.Fatalf("port 9443 from peers = %+v, want ipBlock 10.0.0.10/32", np.Spec.Ingress[0].From)
+		}
+		if len(np.Spec.Ingress[1].Ports) != 1 ||
+			np.Spec.Ingress[1].Ports[0].Port.IntVal != 8443 ||
+			len(np.Spec.Ingress[1].From) != 0 {
+			t.Fatalf("metrics 8443 rule = %+v, want unscoped port 8443", np.Spec.Ingress[1])
+		}
+	})
+
+	t.Run("controller.replicaCount rejects padded or non-integer string values", func(t *testing.T) {
+		for _, bad := range []interface{}{" 2 ", "2", "-1", "1.5", "true"} {
+			if _, err := renderReleaseResult(t, "kubocd-ctrl", "kubocd-ctrl", "kubocd", func(v map[string]interface{}) {
+				v["controller"].(map[string]interface{})["replicaCount"] = bad
+			}); err == nil {
+				t.Fatalf("expected controller.replicaCount=%v to fail rendering", bad)
+			}
+		}
+	})
+}

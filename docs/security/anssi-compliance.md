@@ -35,7 +35,7 @@ responsibilities (see [Multi-Tenant Trust Model](trust-model.md) Section 3).
    holds any Kubernetes API RBAC permission (`get`, `list`, `watch`, `create`, `update`, `patch`, `delete`) on `secrets`
    or `configmaps`, and neither binary contains code that queries `Secret` or `ConfigMap` objects over the Kubernetes
    API (see [RBAC Matrix](rbac-matrix.md)). Kubelet still mounts dedicated TLS certificate `Secret`s as read-only pod
-   volumes (`webhook-certs` on `kubocd-wh`, and `metrics-certs` when `metrics.enabled: true`) so the webhook and metrics
+   volumes (`webhook-certs` on `kubocd-wh`, and `metrics-certs` when `metrics.enabled: true` and `metrics.secured: true`) so the webhook and metrics
    HTTPS listeners can serve TLS 1.2+ certificates rotated by `certwatcher`.
 2. **ServiceAccount Token Mounting**:
    - `kubocd-wh` sets `automountServiceAccountToken: false` on both its `ServiceAccount` and `Deployment` by default.

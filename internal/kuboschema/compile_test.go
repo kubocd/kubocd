@@ -18,6 +18,7 @@ limitations under the License.
 package kuboschema
 
 import (
+	"encoding/json"
 	"fmt"
 	"strings"
 	"testing"
@@ -729,4 +730,767 @@ func TestSchemaPropertyNamesUnicodeFoldAndDependencies(t *testing.T) {
 			t.Fatal("expected over-budget pattern inside schema-valued dependencies to be rejected")
 		}
 	})
+}
+
+func TestSchemaRuneTableAndNonRegexValidationBudgets(t *testing.T) {
+	const draft07 = "http://json-schema.org/draft-07/schema#"
+
+	t.Run("rejects compileOnePass rune-table amplification and cumulative schema rune blowup", func(t *testing.T) {
+		// Single anchored repeated Unicode class (294 * 724 = 212k runes) must fail before regexp.Compile.
+		if _, err := CompileSchema(map[string]interface{}{
+			"$schema": draft07,
+			"type":    "string",
+			"pattern": `^\p{Cn}{294}00$`,
+		}); err == nil {
+			t.Fatal("expected repeated Unicode class rune-table amplification to be rejected")
+		}
+		if _, err := CompileSchema(map[string]interface{}{
+			"$schema":           draft07,
+			"type":              "object",
+			"patternProperties": map[string]interface{}{`^\p{Cn}{294}00$`: true},
+		}); err == nil {
+			t.Fatal("expected repeated Unicode class in patternProperties to be rejected")
+		}
+
+		// Cumulative rune cap across many patterns in one schema (10 patterns * 4344 runes > 32768).
+		props := make(map[string]interface{}, 10)
+		for i := range 10 {
+			props[fmt.Sprintf("p%d", i)] = map[string]interface{}{
+				"type":    "string",
+				"pattern": fmt.Sprintf(`^\p{Cn}{6}%02d$`, i),
+			}
+		}
+		if _, err := CompileSchema(map[string]interface{}{
+			"$schema":    draft07,
+			"type":       "object",
+			"properties": props,
+		}); err == nil {
+			t.Fatal("expected cumulative schema rune-table budget to reject multi-pattern amplification")
+		}
+
+		// Legitimate Unicode and bounded-ASCII patterns pass and report non-zero weight.
+		for _, okPat := range []string{`^[\p{L}\p{N}_-]+$`, `^[a-zA-Z0-9._%+-]{1,255}$`} {
+			sch, err := CompileSchema(map[string]interface{}{
+				"$schema": draft07,
+				"type":    "string",
+				"pattern": okPat,
+			})
+			if err != nil {
+				t.Fatalf("legitimate pattern %q rejected: %v", okPat, err)
+			}
+			if sch.Weight() <= 0 {
+				t.Fatalf("expected positive Schema.Weight() for %q", okPat)
+			}
+		}
+	})
+
+	t.Run("enforces Validate step budget on non-regex schemas with boolean subschema fanout", func(t *testing.T) {
+		allOfFalse := make([]interface{}, 2000)
+		for i := range allOfFalse {
+			allOfFalse[i] = false
+		}
+		sch, err := CompileSchema(map[string]interface{}{
+			"$schema": draft07,
+			"type":    "array",
+			"items":   map[string]interface{}{"allOf": allOfFalse},
+		})
+		if err != nil {
+			t.Fatalf("failed to compile non-regex allOf schema: %v", err)
+		}
+		bigList := make([]interface{}, 100)
+		for i := range bigList {
+			bigList[i] = 1
+		}
+		if _, err := sch.Validate(bigList); err == nil {
+			t.Fatal("expected non-regex allOf:[false...] array fanout to hit validation step budget")
+		}
+
+		// Normal non-regex array schema validates cleanly.
+		okSchema, err := CompileSchema(map[string]interface{}{
+			"$schema": draft07,
+			"type":    "array",
+			"items":   map[string]interface{}{"type": "integer"},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res, err := okSchema.Validate([]interface{}{1, 2, 3}); err != nil || !res.Valid() {
+			t.Fatalf("valid non-regex array failed Validate: res=%v err=%v", res, err)
+		}
+	})
+}
+
+func TestSchemaOnePassPropagationAndNonRegexMultiplicativeBudgets(t *testing.T) {
+	const draft07 = "http://json-schema.org/draft-07/schema#"
+
+	t.Run("rejects compileOnePass empty-width and capture rune-table propagation", func(t *testing.T) {
+		for name, badPat := range map[string]string{
+			"empty_width_anchors": strings.Repeat("^", 585) + `[\p{Lu}\p{Cn}\p{Mn}\p{Po}\p{So}\p{Nd}\p{Sm}\p{Sk}]$`,
+			"word_boundaries":     "^" + strings.Repeat(`\b`, 580) + `\p{Lu}$`,
+			"nested_captures":     "^" + strings.Repeat("(", 280) + `[\p{Lu}\p{Cn}]` + strings.Repeat(")", 280) + "$",
+			"onepass_copy_opt":    "^" + strings.Repeat("(", 290) + `(?:a??)?[\p{Lu}\p{Cn}]` + strings.Repeat(")", 290) + "$",
+		} {
+			if _, err := CompileSchema(map[string]interface{}{
+				"$schema": draft07,
+				"type":    "string",
+				"pattern": badPat,
+			}); err == nil {
+				t.Fatalf("%s: expected compileOnePass rune-table propagation to be rejected", name)
+			}
+		}
+		for _, okPat := range []string{`^[\p{L}\p{N}_-]+$`, `^([\p{L}\p{N}_-]+)$`, `^[a-zA-Z0-9._%+-]{1,255}$`} {
+			if _, err := CompileSchema(map[string]interface{}{
+				"$schema": draft07,
+				"type":    "string",
+				"pattern": okPat,
+			}); err != nil {
+				t.Fatalf("legitimate anchored pattern %q rejected: %v", okPat, err)
+			}
+		}
+	})
+
+	t.Run("rejects enum, required, dependencies property-list, and properties O(K*P) fanout", func(t *testing.T) {
+		enumSchema, err := CompileSchema(map[string]interface{}{
+			"$schema": draft07,
+			"type":    "array",
+			"items":   map[string]interface{}{"enum": []interface{}{strings.Repeat("x", 1<<20)}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		zeros := make([]interface{}, 50)
+		for i := range zeros {
+			zeros[i] = 0
+		}
+		if _, err := enumSchema.Validate(zeros); err == nil {
+			t.Fatal("expected large enum error amplification to hit validation memory budget")
+		}
+
+		reqList := make([]interface{}, 1000)
+		for i := range reqList {
+			reqList[i] = fmt.Sprintf("r%d", i)
+		}
+		reqSchema, err := CompileSchema(map[string]interface{}{
+			"$schema": draft07,
+			"type":    "array",
+			"items":   map[string]interface{}{"type": "object", "required": reqList},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		emptyObjs := make([]interface{}, 400)
+		for i := range emptyObjs {
+			emptyObjs[i] = map[string]interface{}{}
+		}
+		if _, err := reqSchema.Validate(emptyObjs); err == nil {
+			t.Fatal("expected required property fanout to hit validation step budget")
+		}
+
+		depSchema, err := CompileSchema(map[string]interface{}{
+			"$schema": draft07,
+			"type":    "array",
+			"items": map[string]interface{}{
+				"type":         "object",
+				"dependencies": map[string]interface{}{"a": reqList},
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		triggerObjs := make([]interface{}, 400)
+		for i := range triggerObjs {
+			triggerObjs[i] = map[string]interface{}{"a": 1}
+		}
+		if _, err := depSchema.Validate(triggerObjs); err == nil {
+			t.Fatal("expected dependencies property-list fanout to hit validation step budget")
+		}
+
+		manyProps := make(map[string]interface{}, 4000)
+		for i := range 4000 {
+			manyProps[fmt.Sprintf("p%d", i)] = map[string]interface{}{"type": "string"}
+		}
+		propsSchema, err := CompileSchema(map[string]interface{}{
+			"$schema": draft07,
+			"type":    "array",
+			"items":   map[string]interface{}{"type": "object", "properties": manyProps},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		unmatched := make(map[string]interface{}, 1000)
+		for i := range 1000 {
+			unmatched[fmt.Sprintf("u%d", i)] = "v"
+		}
+		objArr := make([]interface{}, 50)
+		for i := range objArr {
+			objArr[i] = unmatched
+		}
+		if _, err := propsSchema.Validate(objArr); err == nil {
+			t.Fatal("expected properties O(K*P) unmatched-key scan to hit validation step budget")
+		}
+	})
+}
+
+func TestSchemaErrorMessageAndPathMemoryBudgets(t *testing.T) {
+	const draft07 = "http://json-schema.org/draft-07/schema#"
+	bigKey := strings.Repeat("k", 256*1024)
+
+	t.Run("rejects large required name amplification across objects", func(t *testing.T) {
+		sch, err := CompileSchema(map[string]interface{}{
+			"$schema": draft07,
+			"type":    "array",
+			"items":   map[string]interface{}{"type": "object", "required": []interface{}{bigKey}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		objs := make([]interface{}, 100)
+		for i := range objs {
+			objs[i] = map[string]interface{}{}
+		}
+		if _, err := sch.Validate(objs); err == nil {
+			t.Fatal("expected large required key amplification to hit validation memory budget")
+		}
+	})
+
+	t.Run("rejects large dependencies property-list amplification", func(t *testing.T) {
+		sch, err := CompileSchema(map[string]interface{}{
+			"$schema": draft07,
+			"type":    "array",
+			"items": map[string]interface{}{
+				"type":         "object",
+				"dependencies": map[string]interface{}{"a": []interface{}{bigKey}},
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		objs := make([]interface{}, 100)
+		for i := range objs {
+			objs[i] = map[string]interface{}{"a": 1}
+		}
+		if _, err := sch.Validate(objs); err == nil {
+			t.Fatal("expected large dependencies property-list amplification to hit validation memory budget")
+		}
+	})
+
+	t.Run("rejects 4 KiB pattern amplification on empty strings", func(t *testing.T) {
+		bigPat := "^[" + strings.Repeat("a", 4000) + "]+$"
+		sch, err := CompileSchema(map[string]interface{}{
+			"$schema": draft07,
+			"type":    "array",
+			"items":   map[string]interface{}{"type": "string", "pattern": bigPat},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		empties := make([]interface{}, 10000)
+		for i := range empties {
+			empties[i] = ""
+		}
+		if _, err := sch.Validate(empties); err == nil {
+			t.Fatal("expected 4 KiB pattern on empty strings to hit validation memory budget")
+		}
+	})
+
+	t.Run("rejects additionalProperties/propertyNames false and deep path amplification on 256 KiB key", func(t *testing.T) {
+		branches := make([]interface{}, 100)
+		for i := range branches {
+			branches[i] = map[string]interface{}{"additionalProperties": false}
+		}
+		addSch, err := CompileSchema(map[string]interface{}{
+			"$schema": draft07,
+			"type":    "object",
+			"allOf":   branches,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := addSch.Validate(map[string]interface{}{bigKey: 1}); err == nil {
+			t.Fatal("expected additionalProperties: false 256 KiB key fanout to hit validation memory budget")
+		}
+
+		pathSch, err := CompileSchema(map[string]interface{}{
+			"$schema": draft07,
+			"type":    "object",
+			"additionalProperties": map[string]interface{}{
+				"type":  "array",
+				"items": map[string]interface{}{"type": "string"},
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		nums := make([]interface{}, 100)
+		for i := range nums {
+			nums[i] = i
+		}
+		if _, err := pathSch.Validate(map[string]interface{}{bigKey: nums}); err == nil {
+			t.Fatal("expected deep JSON path amplification under 256 KiB key to hit validation memory budget")
+		}
+	})
+}
+
+func TestSchemaDeepPathMultiErrorFanoutAndJSONNumberBounds(t *testing.T) {
+	const draft07 = "http://json-schema.org/draft-07/schema#"
+	t.Run("rejects deep-path multi-error fanout on uniqueItems, required, dependencies, and huge json.Number exponents", func(t *testing.T) {
+		deepKey := strings.Repeat("p", 50000)
+
+		// 1. uniqueItems array fanout under deep key (positive small valid array vs negative duplicate flood).
+		uniqueSch, err := CompileSchema(map[string]interface{}{
+			"$schema": draft07,
+			"type":    "object",
+			"additionalProperties": map[string]interface{}{
+				"type":        "array",
+				"uniqueItems": true,
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		dupArr := make([]interface{}, 500)
+		for i := range dupArr {
+			dupArr[i] = 0
+		}
+		if _, err := uniqueSch.Validate(map[string]interface{}{deepKey: dupArr}); err == nil {
+			t.Fatal("expected deep-path uniqueItems error fanout to hit validation memory budget")
+		}
+		if res, err := uniqueSch.Validate(map[string]interface{}{"items": []interface{}{1, 2, 3}}); err != nil || !res.Valid() {
+			t.Fatalf("valid uniqueItems array failed: res=%v err=%v", res, err)
+		}
+
+		// 2. required fanout under deep key (negative missing vs positive all-present).
+		reqKeys := make([]interface{}, 500)
+		presentObj := make(map[string]interface{}, 500)
+		for i := range reqKeys {
+			k := fmt.Sprintf("r%d", i)
+			reqKeys[i] = k
+			presentObj[k] = 1
+		}
+		reqSch, err := CompileSchema(map[string]interface{}{
+			"$schema": draft07,
+			"type":    "object",
+			"additionalProperties": map[string]interface{}{
+				"type":     "object",
+				"required": reqKeys,
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := reqSch.Validate(map[string]interface{}{deepKey: map[string]interface{}{}}); err == nil {
+			t.Fatal("expected deep-path missing required keys fanout to hit validation memory budget")
+		}
+		if res, err := reqSch.Validate(map[string]interface{}{deepKey: presentObj}); err != nil || !res.Valid() {
+			t.Fatalf("deep-path object with all required keys present should succeed: res=%v err=%v", res, err)
+		}
+
+		// 3. dependencies property-list fanout under deep key.
+		depSch, err := CompileSchema(map[string]interface{}{
+			"$schema": draft07,
+			"type":    "object",
+			"additionalProperties": map[string]interface{}{
+				"type":         "object",
+				"dependencies": map[string]interface{}{"trigger": reqKeys},
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := depSch.Validate(map[string]interface{}{deepKey: map[string]interface{}{"trigger": 1}}); err == nil {
+			t.Fatal("expected deep-path missing dependencies fanout to hit validation memory budget")
+		}
+		presentObj["trigger"] = 1
+		if res, err := depSch.Validate(map[string]interface{}{deepKey: presentObj}); err != nil || !res.Valid() {
+			t.Fatalf("deep-path object with all dependent keys present should succeed: res=%v err=%v", res, err)
+		}
+
+		// 4. Scientific-notation json.Number exponent bounds.
+		numSch, err := CompileSchema(map[string]interface{}{
+			"$schema": draft07,
+			"type":    "number",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, badNum := range []json.Number{"1e99999999", "1e-500000"} {
+			if _, err := numSch.Validate(badNum); err == nil {
+				t.Fatalf("expected huge exponent json.Number %q to be rejected", badNum)
+			}
+		}
+		if res, err := numSch.Validate(json.Number("42.5")); err != nil || !res.Valid() {
+			t.Fatalf("valid json.Number failed: res=%v err=%v", res, err)
+		}
+	})
+}
+
+func TestSchemaPreSimplificationRegexParseCostBudget(t *testing.T) {
+	const draft07 = "http://json-schema.org/draft-07/schema#"
+	keys := make(map[string]interface{}, 256)
+	for i := range 256 {
+		keys[fmt.Sprintf("k%03d", i)] = 1
+	}
+	for name, pat := range map[string]string{
+		"collapsed_class": `(?i)[` + strings.Repeat(`\p{Lu}`, 15) + `\P{Lu}B-\x{0841}` + strings.Repeat(`\W\w`, 200) + `]`,
+		"zero_repeat":     `(?i)([` + strings.Repeat(`\p{Lu}`, 16) + `B-\x{0841}` + strings.Repeat(`\w`, 200) + `]){0}`,
+	} {
+		sch, err := CompileSchema(map[string]interface{}{
+			"$schema":           draft07,
+			"type":              "object",
+			"patternProperties": map[string]interface{}{pat: true},
+		})
+		if err != nil {
+			t.Fatalf("%s: unexpected compile error: %v", name, err)
+		}
+		start := time.Now()
+		if _, err := sch.Validate(keys); err == nil {
+			t.Fatalf("%s: expected pre-simplification parse cost to cap patternProperties fanout", name)
+		}
+		if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+			t.Fatalf("%s: validation budget rejection took too long: %s", name, elapsed)
+		}
+	}
+
+	// Legitimate Unicode patternProperties on normal object still passes.
+	okSch, err := CompileSchema(map[string]interface{}{
+		"$schema":           draft07,
+		"type":              "object",
+		"patternProperties": map[string]interface{}{`^[\p{L}\p{N}_-]+$`: map[string]interface{}{"type": "integer"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res, err := okSch.Validate(map[string]interface{}{"alpha_1": 1, "beta-2": 2}); err != nil || !res.Valid() {
+		t.Fatalf("legitimate Unicode patternProperties failed: res=%v err=%v", res, err)
+	}
+}
+
+func TestValidatePreflightDependenciesRefCacheAndEmptyObjectProperties(t *testing.T) {
+	const draft07 = "http://json-schema.org/draft-07/schema#"
+
+	// 1. Large dependencies map validated against many empty objects must stay O(len(doc)).
+	deps := make(map[string]interface{}, 4500)
+	for i := range 4500 {
+		deps[fmt.Sprintf("k%04d", i)] = []interface{}{"req"}
+	}
+	depSch, err := CompileSchema(map[string]interface{}{
+		"$schema": draft07,
+		"type":    "array",
+		"items": map[string]interface{}{
+			"type":         "object",
+			"dependencies": deps,
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	emptyObjs := make([]interface{}, 2000)
+	for i := range emptyObjs {
+		emptyObjs[i] = map[string]interface{}{}
+	}
+	start := time.Now()
+	if res, err := depSch.Validate(emptyObjs); err != nil || !res.Valid() {
+		t.Fatalf("empty objects against large dependencies failed: res=%v err=%v", res, err)
+	}
+	if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+		t.Fatalf("large dependencies on empty objects took too long: %s", elapsed)
+	}
+	// Positive dependency check still rejects missing required dependent key.
+	if res, err := depSch.Validate([]interface{}{map[string]interface{}{"k0001": 1}}); err != nil || res.Valid() {
+		t.Fatalf("missing dependent property should fail validation: res=%v err=%v", res, err)
+	}
+	if res, err := depSch.Validate([]interface{}{map[string]interface{}{"k0001": 1, "req": 2}}); err != nil || !res.Valid() {
+		t.Fatalf("satisfied dependency should pass validation: res=%v err=%v", res, err)
+	}
+
+	// 2. Repeated $ref into a large schema definition must use O(1) compile-time ref cache.
+	refSch, err := CompileSchema(map[string]interface{}{
+		"$schema": draft07,
+		"definitions": map[string]interface{}{
+			"heavy": map[string]interface{}{
+				"type":        "integer",
+				"description": strings.Repeat("x", 500000),
+			},
+		},
+		"type":  "array",
+		"items": map[string]interface{}{"$ref": "#/definitions/heavy"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ints := make([]interface{}, 2000)
+	for i := range ints {
+		ints[i] = i
+	}
+	start = time.Now()
+	if res, err := refSch.Validate(ints); err != nil || !res.Valid() {
+		t.Fatalf("cached $ref validation failed: res=%v err=%v", res, err)
+	}
+	if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+		t.Fatalf("cached $ref validation took too long: %s", elapsed)
+	}
+
+	// 3. Large properties map against many empty objects must hit step budget instead of O(N*P) in gojsonschema.
+	props := make(map[string]interface{}, 9000)
+	for i := range 9000 {
+		props[fmt.Sprintf("p%04d", i)] = true
+	}
+	propSch, err := CompileSchema(map[string]interface{}{
+		"$schema": draft07,
+		"type":    "array",
+		"items": map[string]interface{}{
+			"type":       "object",
+			"properties": props,
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	start = time.Now()
+	if _, err := propSch.Validate(emptyObjs); err == nil {
+		t.Fatal("expected large properties map over 2000 empty objects to hit validation step budget")
+	}
+	if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+		t.Fatalf("empty-object properties budget rejection took too long: %s", elapsed)
+	}
+	if res, err := propSch.Validate(emptyObjs[:5]); err != nil || !res.Valid() {
+		t.Fatalf("small array of empty objects against large properties should pass: res=%v err=%v", res, err)
+	}
+}
+
+func TestCompileSchemaCanonicalRefLiteralExpansionAndUniqueListBudgets(t *testing.T) {
+	const draft07 = "http://json-schema.org/draft-07/schema#"
+
+	// 1. Non-canonical local $ref encodings (percent-encoding, unescaped ~, leading-zero/+ array indices) are rejected.
+	for name, sch := range map[string]map[string]interface{}{
+		"non_canonical_percent": {
+			"$schema":     draft07,
+			"definitions": map[string]interface{}{"abc": map[string]interface{}{"type": "string"}},
+			"$ref":        "#/definitions/%61bc",
+		},
+		"unescaped_tilde": {
+			"$schema":     draft07,
+			"definitions": map[string]interface{}{"a~b": map[string]interface{}{"type": "string"}},
+			"$ref":        "#/definitions/a~b",
+		},
+		"leading_zero_index": {
+			"$schema": draft07,
+			"anyOf":   []interface{}{map[string]interface{}{"type": "string"}},
+			"allOf":   []interface{}{map[string]interface{}{"$ref": "#/anyOf/00"}},
+		},
+		"plus_index": {
+			"$schema": draft07,
+			"anyOf":   []interface{}{map[string]interface{}{"type": "string"}},
+			"allOf":   []interface{}{map[string]interface{}{"$ref": "#/anyOf/+0"}},
+		},
+	} {
+		if _, err := CompileSchema(sch); err == nil {
+			t.Fatalf("%s: expected non-canonical $ref to be rejected", name)
+		}
+	}
+
+	// Canonical RFC 6901 + RFC 3986 pointers (including %20, ~0, ~1) succeed.
+	canonSch, err := CompileSchema(map[string]interface{}{
+		"$schema": draft07,
+		"definitions": map[string]interface{}{
+			"a b": map[string]interface{}{"type": "string"},
+			"a/b": map[string]interface{}{"type": "string"},
+			"a~b": map[string]interface{}{"type": "string"},
+		},
+		"allOf": []interface{}{
+			map[string]interface{}{"$ref": "#/definitions/a%20b"},
+			map[string]interface{}{"$ref": "#/definitions/a~1b"},
+			map[string]interface{}{"$ref": "#/definitions/a~0b"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("canonical $ref schema failed: %v", err)
+	}
+	if res, err := canonSch.Validate("ok"); err != nil || !res.Valid() {
+		t.Fatalf("canonical $ref validation failed: res=%v err=%v", res, err)
+	}
+
+	// 2. Canonical ancestor-chain $ref literal amplification > 4 MiB is rejected; bounded expansion reflected in Weight().
+	bigConst := strings.Repeat("x", 900<<10)
+	nested := map[string]interface{}{"const": bigConst}
+	for range 6 {
+		nested = map[string]interface{}{"not": nested}
+	}
+	if _, err := CompileSchema(map[string]interface{}{
+		"$schema":     draft07,
+		"definitions": map[string]interface{}{"d": nested},
+		"allOf": []interface{}{
+			map[string]interface{}{"$ref": "#/definitions/d"},
+			map[string]interface{}{"$ref": "#/definitions/d/not"},
+			map[string]interface{}{"$ref": "#/definitions/d/not/not"},
+			map[string]interface{}{"$ref": "#/definitions/d/not/not/not"},
+			map[string]interface{}{"$ref": "#/definitions/d/not/not/not/not"},
+		},
+	}); err == nil {
+		t.Fatal("expected expanded literal payload > 4 MiB to be rejected")
+	}
+	weightedSch, err := CompileSchema(map[string]interface{}{
+		"$schema":     draft07,
+		"definitions": map[string]interface{}{"d": map[string]interface{}{"const": strings.Repeat("y", 100<<10)}},
+		"allOf":       []interface{}{map[string]interface{}{"$ref": "#/definitions/d"}, map[string]interface{}{"$ref": "#/definitions/d"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if weightedSch.Weight() < 200<<10 {
+		t.Fatalf("expected Schema.Weight() to include expanded literals, got %d", weightedSch.Weight())
+	}
+
+	// 3. Quadratic enum / required cardinality & work caps.
+	tooMany := make([]interface{}, maxSchemaUniqueListItems+1)
+	for i := range tooMany {
+		tooMany[i] = fmt.Sprintf("k%04d", i)
+	}
+	if _, err := CompileSchema(map[string]interface{}{"$schema": draft07, "required": tooMany}); err == nil {
+		t.Fatal("expected oversized required list to be rejected")
+	}
+	if _, err := CompileSchema(map[string]interface{}{"$schema": draft07, "enum": tooMany}); err == nil {
+		t.Fatal("expected oversized enum list to be rejected")
+	}
+	heavyEnum := make([]interface{}, 500)
+	longPref := strings.Repeat("p", 100)
+	for i := range heavyEnum {
+		heavyEnum[i] = fmt.Sprintf("%s%04d", longPref, i)
+	}
+	if _, err := CompileSchema(map[string]interface{}{"$schema": draft07, "enum": heavyEnum}); err == nil {
+		t.Fatal("expected high quadratic work enum to be rejected")
+	}
+
+	// 4. Properties key-byte comparison budget blocks O(K*P*L) memequal scan blowups.
+	longKeyPref := strings.Repeat("k", 9995)
+	bigProps := make(map[string]interface{}, 50)
+	docNonMatch := make(map[string]interface{}, 50)
+	for i := range 50 {
+		bigProps[fmt.Sprintf("%sp%04d", longKeyPref, i)] = true
+		docNonMatch[fmt.Sprintf("%sx%04d", longKeyPref, i)] = 1
+	}
+	keySch, err := CompileSchema(map[string]interface{}{
+		"$schema":    draft07,
+		"type":       "object",
+		"properties": bigProps,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := keySch.Validate(docNonMatch); err == nil {
+		t.Fatal("expected 50x50x10KB non-matching properties key comparison to hit validation work budget")
+	}
+}
+
+func TestUnreferencedDefinitionsFanoutAndPropertiesFreeObjectValidateBudget(t *testing.T) {
+	const draft07 = "http://json-schema.org/draft-07/schema#"
+
+	// 1. Over-limit character-class escapes in a single regex fail fast before syntax.Parse.
+	heavyPat := `(?i)[\p{Any}` + strings.Repeat(`\W`, 600) + `]`
+	if _, err := CompileSchema(map[string]interface{}{
+		"$schema": draft07,
+		"type":    "string",
+		"pattern": heavyPat,
+	}); err == nil {
+		t.Fatal("expected >512 character-class escapes regex to be rejected")
+	}
+
+	// 2. Unreferenced definitions.fanout with many $refs to enum/regex finishes fast without re-parsing/re-marshaling.
+	bigEnum := []interface{}{strings.Repeat("a", 200<<10), strings.Repeat("b", 200<<10)}
+	fanoutRefs := make([]interface{}, 500)
+	for i := range fanoutRefs {
+		fanoutRefs[i] = map[string]interface{}{"$ref": "#/definitions/big"}
+	}
+	start := time.Now()
+	if _, err := CompileSchema(map[string]interface{}{
+		"$schema": draft07,
+		"type":    "object",
+		"definitions": map[string]interface{}{
+			"big": map[string]interface{}{
+				"pattern": `(?i)[` + strings.Repeat(`\p{Lu}`, 10) + `]`,
+				"enum":    bigEnum,
+			},
+			"fanout": map[string]interface{}{"allOf": fanoutRefs},
+		},
+	}); err != nil {
+		t.Fatalf("unreferenced definitions fanout unexpectedly failed: %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("unreferenced definitions fanout took too long: %s", elapsed)
+	}
+
+	// 3. Properties-free allOf of many {} subschemas charges len(doc) and docKeyBytes.
+	emptySubs := make([]interface{}, 500)
+	for i := range emptySubs {
+		emptySubs[i] = map[string]interface{}{}
+	}
+	propFreeSch, err := CompileSchema(map[string]interface{}{
+		"$schema": draft07,
+		"type":    "object",
+		"allOf":   emptySubs,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	manyKeys := make(map[string]interface{}, 500)
+	for i := range 500 {
+		manyKeys[fmt.Sprintf("k%04d", i)] = 1
+	}
+	if _, err := propFreeSch.Validate(manyKeys); err == nil {
+		t.Fatal("expected 500 properties-free allOf subschemas x 500 keys to hit validation budget")
+	}
+
+	// Positive: small legitimate properties-free allOf validates cleanly.
+	smallSch, err := CompileSchema(map[string]interface{}{
+		"$schema": draft07,
+		"type":    "object",
+		"allOf":   []interface{}{map[string]interface{}{}, map[string]interface{}{"type": "object"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res, err := smallSch.Validate(map[string]interface{}{"a": 1, "b": 2}); err != nil || !res.Valid() {
+		t.Fatalf("legitimate properties-free allOf failed: res=%v err=%v", res, err)
+	}
+}
+
+func TestNumericAndAssertionErrorFanoutBounded(t *testing.T) {
+	// Negative: allOf of 9 subschemas each with 5 numeric assertions over 9,900 numbers
+	// would emit ~445,500 ResultErrors (~250-300 MiB) without assertionCount fanout charging.
+	numSub := map[string]interface{}{
+		"minimum":          5,
+		"maximum":          1,
+		"exclusiveMinimum": 5,
+		"exclusiveMaximum": 1,
+		"multipleOf":       7,
+	}
+	allOf := make([]interface{}, 9)
+	for i := range allOf {
+		allOf[i] = numSub
+	}
+	sch, err := CompileSchema(map[string]interface{}{
+		"$schema": "http://json-schema.org/draft-07/schema#",
+		"type":    "array",
+		"items":   map[string]interface{}{"allOf": allOf},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	nums := make([]interface{}, 9900)
+	for i := range nums {
+		nums[i] = 2
+	}
+	if _, err := sch.Validate(nums); err == nil {
+		t.Fatal("expected numeric assertion error fanout over 9,900 elements to exceed validation budget")
+	}
+
+	// Positive: legitimate multi-assertion schema on reasonable array validates cleanly.
+	smallNums := []interface{}{2, 2, 2}
+	res, err := sch.Validate(smallNums)
+	if err != nil {
+		t.Fatalf("small multi-assertion array unexpectedly exceeded budget: %v", err)
+	}
+	if res.Valid() {
+		t.Fatal("expected small failing numbers to report invalid result")
+	}
 }

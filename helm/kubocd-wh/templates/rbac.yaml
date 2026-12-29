@@ -1,5 +1,7 @@
 
 {{- $metrics := .Values.webhook.metrics | default dict }}
+{{- $metricsEnabled := eq (include "kubocd.webhook.metrics.enabled" .) "true" }}
+{{- $metricsSecured := eq (include "kubocd.webhook.metrics.secured" .) "true" }}
 ---
 apiVersion: v1
 kind: ServiceAccount
@@ -47,7 +49,7 @@ subjects:
     name: {{ include "kubocd.webhook.serviceAccountName" . }}
     namespace: {{ .Release.Namespace }}
 
-{{ if and $metrics.enabled $metrics.secured }}
+{{ if and $metricsEnabled $metricsSecured }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole

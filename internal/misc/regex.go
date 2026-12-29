@@ -21,8 +21,10 @@ import (
 	"fmt"
 	"regexp"
 	"regexp/syntax"
+	"slices"
 	"strconv"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 )
 
@@ -31,12 +33,20 @@ const (
 	DefaultMaxRegexPatternLen = 4096
 	// DefaultMaxRegexProgInst caps compiled NFA program instructions after repetition expansion.
 	DefaultMaxRegexProgInst = 600
+	// DefaultMaxRegexProgRunes caps cumulative rune-table entries across all compiled NFA
+	// instructions to bound regexp.compileOnePass Rune/Next heap amplification.
+	DefaultMaxRegexProgRunes = 8192
 	// DefaultMaxRegexUnicodeClasses caps unescaped \p/\P Unicode property escapes per pattern
 	// to prevent regexp/syntax parseClass range-table amplification.
 	DefaultMaxRegexUnicodeClasses = 16
 	// DefaultMaxRegexFoldedClassRunes caps cumulative character-class range span under (?i)
 	// to prevent regexp/syntax appendFoldedRange SimpleFold CPU amplification.
 	DefaultMaxRegexFoldedClassRunes = 2048
+	// DefaultMaxRegexClassEscapes caps Perl/POSIX shorthand class escapes per pattern
+	// so collapsed classes such as (?i)[\p{Any}\W...] cannot burn CPU during syntax.Parse.
+	DefaultMaxRegexClassEscapes = 512
+	// DefaultMaxRegexParseCost caps combined pre-simplification regex parse work.
+	DefaultMaxRegexParseCost = 65536
 )
 
 // ErrRegexLimit indicates that a regular expression exceeded source length or instruction bounds.
@@ -86,6 +96,278 @@ func EstimateRegexSyntaxInst(re *syntax.Regexp, limit int) int {
 	default:
 		return 1
 	}
+}
+
+// EstimateRegexSyntaxRunes bounds cumulative rune-table entries of an unsimplified
+// regexp/syntax AST before Simplify() expands repeated character classes such as \p{Cn}{294}.
+func EstimateRegexSyntaxRunes(re *syntax.Regexp, limit int) int {
+	if re == nil || limit < 0 {
+		return limit + 1
+	}
+	switch re.Op {
+	case syntax.OpRepeat:
+		child := EstimateRegexSyntaxRunes(re.Sub[0], limit)
+		if child > limit {
+			return limit + 1
+		}
+		count := re.Max
+		if count < 0 {
+			count = re.Min + 1
+		}
+		if count < re.Min {
+			count = re.Min
+		}
+		if count == 0 || child == 0 {
+			return 0
+		}
+		if count > limit/child {
+			return limit + 1
+		}
+		return count * child
+	case syntax.OpStar, syntax.OpPlus, syntax.OpQuest, syntax.OpCapture:
+		return EstimateRegexSyntaxRunes(re.Sub[0], limit)
+	case syntax.OpConcat, syntax.OpAlternate:
+		total := 0
+		for _, sub := range re.Sub {
+			c := EstimateRegexSyntaxRunes(sub, limit-total)
+			if c > limit-total {
+				return limit + 1
+			}
+			total += c
+		}
+		return total
+	case syntax.OpCharClass, syntax.OpLiteral:
+		return len(re.Rune)
+	default:
+		return 0
+	}
+}
+
+func countFoldedRunePairs(r0 rune) int {
+	n := 2
+	for r1 := unicode.SimpleFold(r0); r1 != r0; r1 = unicode.SimpleFold(r1) {
+		n += 2
+	}
+	return n
+}
+
+func isOnePassEligible(prog *syntax.Prog) bool {
+	if prog == nil || prog.Start == 0 || len(prog.Inst) >= 1000 {
+		return false
+	}
+	start := prog.Inst[prog.Start]
+	if start.Op != syntax.InstEmptyWidth || syntax.EmptyOp(start.Arg)&syntax.EmptyBeginText != syntax.EmptyBeginText {
+		return false
+	}
+	hasAlt := false
+	for _, inst := range prog.Inst {
+		if inst.Op == syntax.InstAlt || inst.Op == syntax.InstAltMatch {
+			hasAlt = true
+			break
+		}
+	}
+	for _, inst := range prog.Inst {
+		opOut := prog.Inst[inst.Out].Op
+		switch inst.Op {
+		case syntax.InstAlt, syntax.InstAltMatch:
+			if opOut == syntax.InstMatch || prog.Inst[inst.Arg].Op == syntax.InstMatch {
+				return false
+			}
+		case syntax.InstEmptyWidth:
+			if opOut == syntax.InstMatch && syntax.EmptyOp(inst.Arg)&syntax.EmptyEndText != syntax.EmptyEndText {
+				return false
+			}
+		default:
+			if opOut == syntax.InstMatch && hasAlt {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// onePassCopyInsts mirrors stdlib regexp/onepass.go onePassCopy InstAlt
+// rewrites (A:BC + B:DA => A:BC + B:DC and A:BC + B:DC => A:DC + B:DC) before
+// estimating makeOnePass rune-table propagation.
+func onePassCopyInsts(orig []syntax.Inst) []syntax.Inst {
+	insts := slices.Clone(orig)
+	for pc := range insts {
+		switch insts[pc].Op {
+		default:
+			continue
+		case syntax.InstAlt, syntax.InstAltMatch:
+			pAOther := &insts[pc].Out
+			pAAlt := &insts[pc].Arg
+			instAlt := insts[*pAAlt]
+			if instAlt.Op != syntax.InstAlt && instAlt.Op != syntax.InstAltMatch {
+				pAAlt, pAOther = pAOther, pAAlt
+				instAlt = insts[*pAAlt]
+				if instAlt.Op != syntax.InstAlt && instAlt.Op != syntax.InstAltMatch {
+					continue
+				}
+			}
+			instOther := insts[*pAOther]
+			if instOther.Op == syntax.InstAlt || instOther.Op == syntax.InstAltMatch {
+				continue
+			}
+			pBAlt := &insts[*pAAlt].Out
+			pBOther := &insts[*pAAlt].Arg
+			patch := false
+			if instAlt.Out == uint32(pc) {
+				patch = true
+			} else if instAlt.Arg == uint32(pc) {
+				patch = true
+				pBAlt, pBOther = pBOther, pBAlt
+			}
+			if patch {
+				*pBAlt = *pAOther
+			}
+			if *pAOther == *pBAlt {
+				*pAAlt = *pBOther
+			}
+		}
+	}
+	return insts
+}
+
+// estimateOnePassProgRunes mirrors stdlib regexp/onepass.go onePassCopy + makeOnePass
+// rune-table propagation across InstEmptyWidth, InstCapture, InstNop, and InstAlt so
+// patterns like ^^^^^[\p{Lu}...]$ or ^((((...(?:a??)?[\p{Lu}\p{Cn}]...))))$ cannot
+// amplify retained memory past limit.
+func estimateOnePassProgRunes(prog *syntax.Prog, limit int) int {
+	if !isOnePassEligible(prog) {
+		return 0
+	}
+	insts := onePassCopyInsts(prog.Inst)
+	n := len(insts)
+	queued := make([]bool, n)
+	queue := make([]uint32, 0, n)
+	enqueue := func(pc uint32) {
+		if int(pc) < n && !queued[pc] {
+			queued[pc] = true
+			queue = append(queue, pc)
+		}
+	}
+	visited := make([]int, n)
+	effCount := make([]int, n)
+	effFirst := make([]rune, n)
+	leafDone := make([]bool, n)
+	total := 0
+	gen := 0
+
+	var check func(pc uint32) (int, rune, bool)
+	check = func(pc uint32) (int, rune, bool) {
+		if int(pc) >= n || total > limit {
+			return 0, 0, false
+		}
+		if visited[pc] == gen {
+			return effCount[pc], effFirst[pc], true
+		}
+		visited[pc] = gen
+		inst := insts[pc]
+		switch inst.Op {
+		case syntax.InstRune:
+			if leafDone[pc] {
+				return effCount[pc], effFirst[pc], true
+			}
+			leafDone[pc] = true
+			enqueue(inst.Out)
+			cnt := len(inst.Rune)
+			var first rune
+			if cnt > 0 {
+				first = inst.Rune[0]
+				if cnt == 1 && syntax.Flags(inst.Arg)&syntax.FoldCase != 0 {
+					cnt = countFoldedRunePairs(inst.Rune[0])
+				}
+			}
+			effCount[pc], effFirst[pc] = cnt, first
+			total += cnt
+			return cnt, first, total <= limit
+		case syntax.InstRune1:
+			if leafDone[pc] {
+				return effCount[pc], effFirst[pc], true
+			}
+			leafDone[pc] = true
+			enqueue(inst.Out)
+			cnt := 2
+			if syntax.Flags(inst.Arg)&syntax.FoldCase != 0 {
+				cnt = countFoldedRunePairs(inst.Rune[0])
+			}
+			effCount[pc], effFirst[pc] = cnt, inst.Rune[0]
+			total += cnt
+			return cnt, inst.Rune[0], total <= limit
+		case syntax.InstRuneAny, syntax.InstRuneAnyNotNL:
+			if leafDone[pc] {
+				return effCount[pc], effFirst[pc], true
+			}
+			leafDone[pc] = true
+			enqueue(inst.Out)
+			cnt := 2
+			if inst.Op == syntax.InstRuneAnyNotNL {
+				cnt = 4
+			}
+			effCount[pc], effFirst[pc] = cnt, 0
+			total += cnt
+			return cnt, 0, total <= limit
+		case syntax.InstCapture, syntax.InstNop, syntax.InstEmptyWidth:
+			c, f, ok := check(inst.Out)
+			if !ok {
+				return 0, 0, false
+			}
+			effCount[pc], effFirst[pc] = c, f
+			total += c
+			return c, f, total <= limit
+		case syntax.InstAlt, syntax.InstAltMatch:
+			c1, f1, ok1 := check(inst.Out)
+			if !ok1 {
+				return 0, 0, false
+			}
+			c2, f2, ok2 := check(inst.Arg)
+			if !ok2 {
+				return 0, 0, false
+			}
+			// Overlapping branches abort makeOnePass on mergeFailed without propagating upward.
+			if c1 > 0 && c2 > 0 && f1 == f2 {
+				return 0, 0, false
+			}
+			c := c1 + c2
+			f := f1
+			if c1 == 0 {
+				f = f2
+			}
+			effCount[pc], effFirst[pc] = c, f
+			total += c
+			return c, f, total <= limit
+		default:
+			return 0, 0, true
+		}
+	}
+
+	enqueue(uint32(prog.Start))
+	for head := 0; head < len(queue); head++ {
+		gen++
+		if _, _, ok := check(queue[head]); !ok {
+			if total > limit {
+				return limit + 1
+			}
+			break
+		}
+	}
+	return total
+}
+
+func countRegexProgRunes(prog *syntax.Prog, limit int) int {
+	if prog == nil {
+		return 0
+	}
+	raw := 0
+	for i := range prog.Inst {
+		raw += len(prog.Inst[i].Rune)
+		if raw > limit {
+			return limit + 1
+		}
+	}
+	return max(raw, estimateOnePassProgRunes(prog, limit))
 }
 
 func countUnicodePropertyClasses(pattern string) int {
@@ -224,20 +506,92 @@ func parseRegexClassAtom(pattern string, i int) (rune, int, bool) {
 	}
 }
 
-func checkBoundedFoldedClassRanges(name, pattern string, maxRunes int) error {
-	if !hasInlineFoldCase(pattern) {
-		return nil
+// RegexMetrics reports compiled and pre-simplification complexity metrics for a
+// validated regular expression.
+type RegexMetrics struct {
+	Insts                   int
+	Runes                   int
+	ParseCost               int
+	HasBranchOrOptional     bool
+	HasUnboundedRestartRisk bool
+}
+
+func isSimpleRegexAtom(re *syntax.Regexp) bool {
+	if re == nil {
+		return true
 	}
-	total := 0
+	switch re.Op {
+	case syntax.OpLiteral, syntax.OpCharClass, syntax.OpAnyChar, syntax.OpAnyCharNotNL:
+		return true
+	case syntax.OpCapture:
+		return len(re.Sub) == 1 && isSimpleRegexAtom(re.Sub[0])
+	default:
+		return false
+	}
+}
+
+// analyzeRegexRestartRisk inspects the unsimplified AST for alternation or
+// optional/star branches and for unbounded quantifiers nested inside them,
+// which can cause repeated ReplaceAll leftmost-first restarts to scan O(N^2).
+func analyzeRegexRestartRisk(re *syntax.Regexp, inBranchOrOpt bool) (hasBranchOrOpt, hasUnboundedRisk bool) {
+	if re == nil {
+		return false, false
+	}
+	nextBranch := inBranchOrOpt
+	switch re.Op {
+	case syntax.OpAlternate, syntax.OpQuest:
+		hasBranchOrOpt = true
+		nextBranch = true
+	case syntax.OpRepeat:
+		if re.Min == 0 {
+			hasBranchOrOpt = true
+			nextBranch = true
+		}
+		if inBranchOrOpt && re.Max < 0 {
+			hasUnboundedRisk = true
+		}
+	case syntax.OpStar:
+		if inBranchOrOpt {
+			hasUnboundedRisk = true
+		}
+		if len(re.Sub) > 0 && !isSimpleRegexAtom(re.Sub[0]) {
+			hasBranchOrOpt = true
+		}
+		nextBranch = true
+	case syntax.OpPlus:
+		if inBranchOrOpt {
+			hasUnboundedRisk = true
+		}
+	}
+	for _, sub := range re.Sub {
+		b, u := analyzeRegexRestartRisk(sub, nextBranch)
+		hasBranchOrOpt = hasBranchOrOpt || b
+		hasUnboundedRisk = hasUnboundedRisk || u
+	}
+	return hasBranchOrOpt, hasUnboundedRisk
+}
+
+func isPerlClassEscape(b byte) bool {
+	return b == 'd' || b == 'D' || b == 's' || b == 'S' || b == 'w' || b == 'W'
+}
+
+// scanRegexClassParseCost validates case-folded character-class range spans and
+// counts pre-simplification class expansion work (explicit folded ranges plus
+// Perl/POSIX class escapes) that syntax.Parse executes before cleanClass or
+// Simplify collapses the NFA.
+func scanRegexClassParseCost(name, pattern string, folded bool, maxRunes int) (foldedRunes, classEscapes int, err error) {
 	for i := 0; i < len(pattern); {
 		if pattern[i] == '\\' {
 			if i+1 < len(pattern) && pattern[i+1] == 'Q' {
 				end := strings.Index(pattern[i+2:], `\E`)
 				if end < 0 {
-					return nil
+					return foldedRunes, classEscapes, nil
 				}
 				i += 2 + end + 2
 				continue
+			}
+			if i+1 < len(pattern) && isPerlClassEscape(pattern[i+1]) {
+				classEscapes++
 			}
 			i += 2
 			continue
@@ -258,8 +612,12 @@ func checkBoundedFoldedClassRanges(name, pattern string, maxRunes int) error {
 			}
 			first = false
 			if n := matchPOSIXClass(pattern[i:]); n > 0 {
+				classEscapes++
 				i += n
 				continue
+			}
+			if pattern[i] == '\\' && i+1 < len(pattern) && isPerlClassEscape(pattern[i+1]) {
+				classEscapes++
 			}
 			lo, nextIdx, ok := parseRegexClassAtom(pattern, i)
 			i = nextIdx
@@ -267,12 +625,15 @@ func checkBoundedFoldedClassRanges(name, pattern string, maxRunes int) error {
 				hi, afterHi, hiOK := parseRegexClassAtom(pattern, i+1)
 				if hiOK {
 					i = afterHi
-					if hi >= lo && hi >= 0x0041 {
+					if folded && hi >= lo && hi >= 0x0041 {
 						span := int(hi-lo) + 1
-						if span > maxRunes-total {
-							return fmt.Errorf("%w: %s: case-folded character class range exceeds the maximum of %d runes", ErrRegexLimit, name, maxRunes)
+						if span > maxRunes-foldedRunes {
+							return 0, 0, fmt.Errorf(
+								"%w: %s: case-folded character class range exceeds the maximum of %d runes",
+								ErrRegexLimit, name, maxRunes,
+							)
 						}
-						total += span
+						foldedRunes += span
 					}
 				} else {
 					i++
@@ -280,55 +641,104 @@ func checkBoundedFoldedClassRanges(name, pattern string, maxRunes int) error {
 			}
 		}
 	}
-	return nil
+	return foldedRunes, classEscapes, nil
 }
 
-// ValidateBoundedRegex parses and validates pattern with regexp/syntax,
+// ValidateBoundedRegexMetrics parses and validates pattern with regexp/syntax,
 // enforcing source length, Unicode property class count, case-folded range
-// span, and compiled NFA instruction caps and returning the compiled
-// instruction count.
-func ValidateBoundedRegex(name, pattern string, maxLen, maxInst int) (int, error) {
+// span, compiled NFA instruction cap, and cumulative rune-table cap. It returns
+// compiled instruction count, rune-table count, and pre-simplification parse cost.
+func ValidateBoundedRegexMetrics(name, pattern string, maxLen, maxInst int) (RegexMetrics, error) {
 	if len(pattern) > maxLen {
-		return 0, fmt.Errorf("%w: %s: pattern exceeds the maximum length of %d bytes", ErrRegexLimit, name, maxLen)
+		return RegexMetrics{}, fmt.Errorf("%w: %s: pattern exceeds the maximum length of %d bytes", ErrRegexLimit, name, maxLen)
 	}
-	if countUnicodePropertyClasses(pattern) > DefaultMaxRegexUnicodeClasses {
-		return 0, fmt.Errorf("%w: %s: pattern exceeds the maximum of %d Unicode property classes", ErrRegexLimit, name, DefaultMaxRegexUnicodeClasses)
+	unicodeClasses := countUnicodePropertyClasses(pattern)
+	if unicodeClasses > DefaultMaxRegexUnicodeClasses {
+		return RegexMetrics{}, fmt.Errorf("%w: %s: pattern exceeds the maximum of %d Unicode property classes", ErrRegexLimit, name, DefaultMaxRegexUnicodeClasses)
 	}
-	if err := checkBoundedFoldedClassRanges(name, pattern, DefaultMaxRegexFoldedClassRunes); err != nil {
-		return 0, err
+	folded := hasInlineFoldCase(pattern)
+	foldedRunes, classEscapes, err := scanRegexClassParseCost(name, pattern, folded, DefaultMaxRegexFoldedClassRunes)
+	if err != nil {
+		return RegexMetrics{}, err
+	}
+	if classEscapes > DefaultMaxRegexClassEscapes {
+		return RegexMetrics{}, fmt.Errorf(
+			"%w: %s: pattern exceeds the maximum of %d character-class escapes",
+			ErrRegexLimit, name, DefaultMaxRegexClassEscapes,
+		)
+	}
+	unicodeWeight, escapeWeight := 1024, 8
+	if folded {
+		unicodeWeight, escapeWeight = 2048, 64
+	}
+	parseCost := unicodeClasses*unicodeWeight + foldedRunes + classEscapes*escapeWeight + len(pattern)/4
+	if parseCost > DefaultMaxRegexParseCost {
+		return RegexMetrics{}, fmt.Errorf(
+			"%w: %s: pattern exceeds the maximum parse complexity of %d",
+			ErrRegexLimit, name, DefaultMaxRegexParseCost,
+		)
 	}
 	parsed, err := syntax.Parse(pattern, syntax.Perl)
 	if err != nil {
 		var synErr *syntax.Error
 		if errors.As(err, &synErr) && synErr.Code == syntax.ErrLarge {
-			return 0, fmt.Errorf("%w: %s: compiled pattern exceeds the maximum of %d instructions", ErrRegexLimit, name, maxInst)
+			return RegexMetrics{}, fmt.Errorf("%w: %s: compiled pattern exceeds the maximum of %d instructions", ErrRegexLimit, name, maxInst)
 		}
-		return 0, err
+		return RegexMetrics{}, err
 	}
 	if EstimateRegexSyntaxInst(parsed, maxInst) > maxInst {
-		return 0, fmt.Errorf("%w: %s: compiled pattern exceeds the maximum of %d instructions", ErrRegexLimit, name, maxInst)
+		return RegexMetrics{}, fmt.Errorf("%w: %s: compiled pattern exceeds the maximum of %d instructions", ErrRegexLimit, name, maxInst)
+	}
+	if EstimateRegexSyntaxRunes(parsed, DefaultMaxRegexProgRunes) > DefaultMaxRegexProgRunes {
+		return RegexMetrics{}, fmt.Errorf("%w: %s: compiled pattern exceeds the maximum of %d rune-table entries", ErrRegexLimit, name, DefaultMaxRegexProgRunes)
 	}
 	prog, err := syntax.Compile(parsed.Simplify())
 	if err != nil {
-		return 0, err
+		return RegexMetrics{}, err
 	}
 	if len(prog.Inst) > maxInst {
-		return 0, fmt.Errorf("%w: %s: compiled pattern exceeds the maximum of %d instructions", ErrRegexLimit, name, maxInst)
+		return RegexMetrics{}, fmt.Errorf("%w: %s: compiled pattern exceeds the maximum of %d instructions", ErrRegexLimit, name, maxInst)
 	}
-	return len(prog.Inst), nil
+	runes := countRegexProgRunes(prog, DefaultMaxRegexProgRunes)
+	if runes > DefaultMaxRegexProgRunes {
+		return RegexMetrics{}, fmt.Errorf("%w: %s: compiled pattern exceeds the maximum of %d rune-table entries", ErrRegexLimit, name, DefaultMaxRegexProgRunes)
+	}
+	hasBranchOrOpt, hasUnboundedRisk := analyzeRegexRestartRisk(parsed, false)
+	return RegexMetrics{
+		Insts:                   len(prog.Inst),
+		Runes:                   runes,
+		ParseCost:               parseCost,
+		HasBranchOrOptional:     hasBranchOrOpt,
+		HasUnboundedRestartRisk: hasUnboundedRisk,
+	}, nil
 }
 
-// CompileBoundedRegexWithInsts validates pattern within maxLen bytes and maxInst
-// instructions before compiling it with stdlib regexp, returning the compiled
-// NFA instruction count alongside the regexp.
-func CompileBoundedRegexWithInsts(name, pattern string, maxLen, maxInst int) (*regexp.Regexp, int, error) {
-	insts, err := ValidateBoundedRegex(name, pattern, maxLen, maxInst)
+// ValidateBoundedRegex parses and validates pattern with regexp/syntax,
+// returning the compiled instruction count and cumulative rune-table entry count.
+func ValidateBoundedRegex(name, pattern string, maxLen, maxInst int) (int, int, error) {
+	m, err := ValidateBoundedRegexMetrics(name, pattern, maxLen, maxInst)
+	return m.Insts, m.Runes, err
+}
+
+// CompileBoundedRegexMetrics validates pattern within maxLen bytes, maxInst
+// instructions, and DefaultMaxRegexProgRunes rune-table entries before compiling
+// it with stdlib regexp, returning the compiled regex and complexity metrics.
+func CompileBoundedRegexMetrics(name, pattern string, maxLen, maxInst int) (*regexp.Regexp, RegexMetrics, error) {
+	metrics, err := ValidateBoundedRegexMetrics(name, pattern, maxLen, maxInst)
 	if err != nil {
-		return nil, 0, err
+		return nil, RegexMetrics{}, err
 	}
 	re, err := regexp.Compile(pattern)
 	if err != nil {
-		return nil, 0, err
+		return nil, RegexMetrics{}, err
 	}
-	return re, insts, nil
+	return re, metrics, nil
+}
+
+// CompileBoundedRegexWithInsts validates pattern within maxLen bytes, maxInst
+// instructions, and DefaultMaxRegexProgRunes rune-table entries before compiling
+// it with stdlib regexp, returning the compiled NFA instruction and rune-table counts.
+func CompileBoundedRegexWithInsts(name, pattern string, maxLen, maxInst int) (*regexp.Regexp, int, int, error) {
+	re, m, err := CompileBoundedRegexMetrics(name, pattern, maxLen, maxInst)
+	return re, m.Insts, m.Runes, err
 }

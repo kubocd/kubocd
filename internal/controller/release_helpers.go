@@ -58,6 +58,12 @@ func HandleParametersWithOptions(
 	var raw []byte
 	if release.Spec.Parameters != nil {
 		raw = release.Spec.Parameters.Raw
+		if len(raw) > maxParamRenderedBytes {
+			return nil, fmt.Errorf("spec.parameters exceeds maximum size of %d bytes", maxParamRenderedBytes)
+		}
+		if err := misc.CheckJSONBounds(raw, maxParamDepth, maxParamNodes); err != nil {
+			return nil, fmt.Errorf("spec.parameters %w", err)
+		}
 	}
 	pModel, err := BuildModel(kcontext, nil, release, configStore)
 	if err != nil {
@@ -105,13 +111,18 @@ func ComputeContext(ctx context.Context, k8sClient client.Client, release *kv1al
 		isPlatformDefault bool
 	}
 
-	defaultContexts := store.GetDefaultContexts()
+	var defaultContexts []kv1alpha1.NamespacedName
+	var defaultNamespaceContexts []string
+	if store != nil {
+		defaultContexts = store.GetDefaultContexts()
+		defaultNamespaceContexts = store.GetDefaultNamespaceContexts()
+	}
 	contextList := make([]contextEntry, 0, 3)
 	if !release.Spec.SkipDefaultContext {
 		for _, defCtx := range defaultContexts {
 			contextList = append(contextList, contextEntry{ref: defCtx, isPlatformDefault: true})
 		}
-		for _, nsContextName := range store.GetDefaultNamespaceContexts() {
+		for _, nsContextName := range defaultNamespaceContexts {
 			nsContext := kv1alpha1.NamespacedName{
 				Namespace: release.GetNamespace(),
 				Name:      nsContextName,
@@ -129,7 +140,12 @@ func ComputeContext(ctx context.Context, k8sClient client.Client, release *kv1al
 		})
 	}
 	effectiveContextList := make([]kv1alpha1.NamespacedName, 0, len(contextList))
-	resultContext := defaultContext
+	var resultContext map[string]interface{}
+	if defaultContext != nil {
+		// Deep-copy once up front so in-place merges never mutate cached package defaults.
+		resultContext = DeepCopyTree(defaultContext)
+	}
+	budget := newContextMergeBudget(MaxContextRawBytes, MaxMergedContextBytes, MaxMergedContextNodes)
 	for _, entry := range contextList {
 		contextObj := &kv1alpha1.Context{}
 		err := k8sClient.Get(ctx, entry.ref.ToObjectKey(), contextObj)
@@ -145,7 +161,7 @@ func ComputeContext(ctx context.Context, k8sClient client.Client, release *kv1al
 		if !entry.isPlatformDefault && !contextObj.AllowsNamespace(release.GetNamespace()) {
 			return nil, nil, NewReconcileError(fmt.Errorf("context '%s' not found or not accessible", entry.ref.String()), true, "ContextNotFound")
 		}
-		if contextObj.Status.Phase != kv1alpha1.ContextPhaseReady {
+		if !contextObj.IsReady() {
 			return nil, nil, NewReconcileError(fmt.Errorf("context '%s' is in error", entry.ref.String()), true, "ContextRetrieval")
 		}
 		// OK. Merge our info on top
@@ -153,9 +169,13 @@ func ComputeContext(ctx context.Context, k8sClient client.Client, release *kv1al
 		if ctxData == nil {
 			ctxData = contextObj.Spec.Context
 		}
-		resultContext, err = mergeContext(resultContext, ctxData)
+		resultContext, err = budget.merge(resultContext, ctxData)
 		if err != nil {
-			return nil, nil, NewReconcileError(fmt.Errorf("unable to merge context: %w", err), true, "ContextMerge")
+			reason := "ContextMerge"
+			if errors.Is(err, errContextTooLarge) {
+				reason = reasonContextTooLarge
+			}
+			return nil, nil, NewReconcileError(fmt.Errorf("unable to merge context: %w", err), true, reason)
 		}
 		effectiveContextList = append(effectiveContextList, entry.ref)
 	}
@@ -241,7 +261,13 @@ var errReleaseModel = errors.New("could not build the model of the templates: th
 // package, without the inputs.
 func BuildModel(context map[string]interface{}, parameters map[string]interface{}, release *kv1alpha1.Release,
 	store configstore.ConfigStore) (map[string]interface{}, error) {
-	releaseMap, err := misc.ObjectToMap(release)
+	releaseObj := release
+	if release != nil && len(release.ManagedFields) > 0 {
+		copied := *release
+		copied.ManagedFields = nil
+		releaseObj = &copied
+	}
+	releaseMap, err := misc.ObjectToMap(releaseObj)
 	if err != nil {
 		return nil, errReleaseModel
 	}

@@ -45,18 +45,26 @@ func LoadYaml(fileName string, targets ...interface{}) error {
 // fields, and map keys that are the same once converted to strings or that
 // cannot be converted.
 func YamlDecode(content string, target interface{}) error {
-	if err := CheckYAMLKeys([]byte(content)); err != nil {
+	_, err := YamlDecodeWithLimit(content, target, 0)
+	return err
+}
+
+// YamlDecodeWithLimit decodes content strictly into target while enforcing
+// maxDecodedBytes on raw input length and alias-expanded scalar bytes.
+func YamlDecodeWithLimit(content string, target interface{}, maxDecodedBytes int) (YAMLStats, error) {
+	stats, err := CheckYAMLKeysWithLimit([]byte(content), maxDecodedBytes)
+	if err != nil {
 		if errors.Is(err, ErrYAMLKeysCollide) || errors.Is(err, ErrYAMLKeyUnsupported) ||
 			errors.Is(err, ErrYAMLTooDeep) || errors.Is(err, ErrYAMLTooManyNodes) {
-			return fmt.Errorf("the YAML document %w", err)
+			return stats, fmt.Errorf("the YAML document %w", err)
 		}
-		return err
+		return stats, err
 	}
-	err := yaml.UnmarshalStrict([]byte(content), target)
+	err = yaml.UnmarshalStrict([]byte(content), target)
 	if err != nil {
 		if err != io.EOF { // EOF is not an error. Just an empty file (with or without comment)
-			return err
+			return stats, err
 		}
 	}
-	return nil
+	return stats, nil
 }

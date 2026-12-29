@@ -858,6 +858,11 @@ spec:
                   Context is the resulting context, after potential parent merging
                   if there is no parent, it is empty, so use the one from Spec.
                 x-kubernetes-preserve-unknown-fields: true
+              observedGeneration:
+                description: ObservedGeneration is the metadata.generation most recently
+                  reconciled into status.
+                format: int64
+                type: integer
               parents:
                 description: |-
                   Parents is a string to list our parents. Not technically used, but intended to be displayed
@@ -991,7 +996,10 @@ spec:
                   The roles we depend on. (appended to the one of the underlying package)
                   Default: []
                 items:
+                  maxLength: 253
+                  minLength: 1
                   type: string
+                maxItems: 256
                 type: array
               description:
                 description: Short description of this release. Single line only
@@ -1254,7 +1262,10 @@ spec:
                   List of roles fulfilled by this release. (appended to the one of the underlying package)
                   Default: []
                 items:
+                  maxLength: 253
+                  minLength: 1
                   type: string
+                maxItems: 256
                 type: array
               skipDefaultContext:
                 description: |-

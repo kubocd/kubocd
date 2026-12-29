@@ -27,7 +27,6 @@ import (
 	"kubocd/internal/archiveio"
 	"kubocd/internal/misc"
 	"log/slog"
-	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -43,6 +42,7 @@ import (
 	"helm.sh/helm/v4/pkg/getter"
 	"helm.sh/helm/v4/pkg/registry"
 	"helm.sh/helm/v4/pkg/repo/v1"
+	"oras.land/oras-go/v2/registry/remote/auth"
 	"sigs.k8s.io/yaml"
 )
 
@@ -58,57 +58,63 @@ var errInsecureHelmRepoCredentials = errors.New(
 		"use --allowInsecureCredentials to allow authentication over HTTP",
 )
 
+func hasStrayAtOutsideUserinfo(u *url.URL) bool {
+	clone := *u
+	clone.User = nil
+	return strings.Contains(clone.String(), "@")
+}
+
 func redactURL(raw string) string {
 	u, err := url.Parse(raw)
-	if err != nil || u.Scheme == "" || u.Host == "" || (u.User == nil && strings.Contains(raw, "@")) {
+	if err != nil || u.Scheme == "" || u.Host == "" || hasStrayAtOutsideUserinfo(u) {
 		return "<redacted-url>"
 	}
 	u.User, u.RawQuery, u.ForceQuery, u.Fragment, u.RawFragment = nil, "", false, "", ""
-	return u.String()
+	out := u.String()
+	if strings.Contains(out, "@") {
+		return "<redacted-url>"
+	}
+	return out
 }
 
 type helmRepoCredentials struct {
-	origin   string
-	username string
-	password string
-}
-
-func urlOrigin(u *url.URL) string {
-	scheme := strings.ToLower(u.Scheme)
-	host := strings.ToLower(u.Hostname())
-	port := u.Port()
-	if (scheme == schemeHTTPS && port == "443") || (scheme == schemeHTTP && port == "80") {
-		port = ""
-	}
-	if port != "" {
-		return scheme + "://" + net.JoinHostPort(host, port)
-	}
-	if strings.Contains(host, ":") {
-		return scheme + "://[" + host + "]"
-	}
-	return scheme + "://" + host
+	origin       *url.URL
+	hasBasicAuth bool
+	username     string
+	password     string
+	rawQuery     string
 }
 
 func sanitizeHelmRepoURL(raw string, allowInsecure bool) (string, *helmRepoCredentials, error) {
 	u, err := url.Parse(raw)
-	if err != nil || u.Scheme == "" || (u.Host == "" && u.Opaque == "") {
+	if err != nil || u.Scheme == "" || (u.Host == "" && u.Opaque == "") || hasStrayAtOutsideUserinfo(u) {
 		return "", nil, errors.New("invalid helmRepository URL")
 	}
-	if u.User == nil {
-		return raw, nil, nil
+	u.Fragment, u.RawFragment = "", ""
+	if u.User == nil && u.RawQuery == "" {
+		u.ForceQuery = false
+		return u.String(), nil, nil
 	}
-	scheme := strings.ToLower(u.Scheme)
-	if scheme != schemeHTTPS && (!allowInsecure || scheme != schemeHTTP) {
-		return "", nil, errInsecureHelmRepoCredentials
+	if u.User != nil {
+		scheme := strings.ToLower(u.Scheme)
+		if scheme != schemeHTTPS && (!allowInsecure || scheme != schemeHTTP) {
+			return "", nil, errInsecureHelmRepoCredentials
+		}
 	}
-	username := u.User.Username()
-	password, _ := u.User.Password()
+	originURL := &url.URL{Scheme: u.Scheme, Host: u.Host}
+	if !oci.SameOrigin(originURL, originURL) {
+		return "", nil, errors.New("invalid helmRepository URL")
+	}
 	creds := &helmRepoCredentials{
-		origin:   urlOrigin(u),
-		username: username,
-		password: password,
+		origin:       originURL,
+		hasBasicAuth: u.User != nil,
+		rawQuery:     u.RawQuery,
 	}
-	u.User = nil
+	if u.User != nil {
+		creds.username = u.User.Username()
+		creds.password, _ = u.User.Password()
+	}
+	u.User, u.RawQuery, u.ForceQuery = nil, "", false
 	return u.String(), creds, nil
 }
 
@@ -123,7 +129,7 @@ func (g *boundedHTTPGetter) Get(href string, _ ...getter.Option) (*bytes.Buffer,
 	ctx, cancel := context.WithTimeout(context.Background(), g.timeout)
 	defer cancel()
 	parsedHref, err := url.Parse(href)
-	if err != nil {
+	if err != nil || hasStrayAtOutsideUserinfo(parsedHref) {
 		return nil, errors.New("failed to prepare request for <redacted-url>")
 	}
 	if parsedHref.User != nil {
@@ -132,41 +138,31 @@ func (g *boundedHTTPGetter) Get(href string, _ ...getter.Option) (*bytes.Buffer,
 			return nil, errInsecureHelmRepoCredentials
 		}
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, href, nil)
+	sameOrigin := g.creds != nil && oci.SameOrigin(parsedHref, g.creds.origin)
+	if sameOrigin && g.creds.rawQuery != "" {
+		if parsedHref.RawQuery == "" {
+			parsedHref.RawQuery = g.creds.rawQuery
+		} else {
+			parsedHref.RawQuery = parsedHref.RawQuery + "&" + g.creds.rawQuery
+		}
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, parsedHref.String(), nil)
 	if err != nil {
 		return nil, fmt.Errorf("failed to prepare request for %s", redactURL(href))
 	}
 	sentAuth := parsedHref.User != nil
-	if g.creds != nil && urlOrigin(parsedHref) == g.creds.origin {
-		req.SetBasicAuth(g.creds.username, g.creds.password)
-		sentAuth = true
+	if sameOrigin {
+		if g.creds.hasBasicAuth {
+			req.SetBasicAuth(g.creds.username, g.creds.password)
+			sentAuth = true
+		}
+		if g.creds.rawQuery != "" {
+			sentAuth = true
+		}
 	}
 	client := &http.Client{
-		Timeout: g.timeout,
-		CheckRedirect: func(next *http.Request, via []*http.Request) error {
-			if len(via) >= 10 {
-				return errors.New("stopped after 10 redirects")
-			}
-			prev := via[len(via)-1].URL
-			if next.URL.User != nil && !strings.EqualFold(next.URL.Scheme, schemeHTTPS) &&
-				(!g.allowInsecure || !strings.EqualFold(next.URL.Scheme, schemeHTTP)) {
-				return errInsecureHelmRepoCredentials
-			}
-			if oci.LeftInitialOrigin(next.URL, via) {
-				next.Header.Del("Authorization")
-				next.Header.Del("Proxy-Authorization")
-				next.Header.Del("Cookie")
-				if next.URL.User != nil {
-					return errors.New("helmRepository redirect to a different origin with URL userinfo is not allowed")
-				}
-			}
-			if sentAuth && strings.EqualFold(prev.Scheme, schemeHTTPS) &&
-				!strings.EqualFold(next.URL.Scheme, schemeHTTPS) && !g.allowInsecure {
-				next.Header.Del("Authorization")
-				return errors.New("refusing HTTPS to HTTP redirect on authenticated helmRepository request")
-			}
-			return nil
-		},
+		Timeout:       g.timeout,
+		CheckRedirect: g.redirectPolicy(sentAuth),
 	}
 	resp, err := client.Do(req)
 	if err != nil {
@@ -192,6 +188,34 @@ func (g *boundedHTTPGetter) Get(href string, _ ...getter.Option) (*bytes.Buffer,
 		return nil, fmt.Errorf("helm repository response exceeds %d bytes", g.maxBytes)
 	}
 	return &buf, nil
+}
+
+func (g *boundedHTTPGetter) redirectPolicy(sentAuth bool) func(*http.Request, []*http.Request) error {
+	return func(next *http.Request, via []*http.Request) error {
+		next.Header.Del("Referer")
+		if len(via) >= 10 {
+			return errors.New("stopped after 10 redirects")
+		}
+		prev := via[len(via)-1].URL
+		if next.URL.User != nil && !strings.EqualFold(next.URL.Scheme, schemeHTTPS) &&
+			(!g.allowInsecure || !strings.EqualFold(next.URL.Scheme, schemeHTTP)) {
+			return errInsecureHelmRepoCredentials
+		}
+		if oci.LeftInitialOrigin(next.URL, via) {
+			next.Header.Del("Authorization")
+			next.Header.Del("Proxy-Authorization")
+			next.Header.Del("Cookie")
+			if next.URL.User != nil {
+				return errors.New("helmRepository redirect to a different origin with URL userinfo is not allowed")
+			}
+		}
+		if sentAuth && strings.EqualFold(prev.Scheme, schemeHTTPS) &&
+			!strings.EqualFold(next.URL.Scheme, schemeHTTPS) && !g.allowInsecure {
+			next.Header.Del("Authorization")
+			return errors.New("refusing HTTPS to HTTP redirect on authenticated helmRepository request")
+		}
+		return nil
+	}
 }
 
 type boundedRoundTripper struct {
@@ -267,6 +291,7 @@ func (g *boundedOCIGetter) Get(href string, options ...getter.Option) (*bytes.Bu
 
 func newOCIRedirectPolicy() func(*http.Request, []*http.Request) error {
 	return func(req *http.Request, via []*http.Request) error {
+		req.Header.Del("Referer")
 		if len(via) >= 10 {
 			return errors.New("OCI redirect limit exceeded")
 		}
@@ -298,7 +323,18 @@ func newBoundedOCIHTTPClient(maxBytes int64) *http.Client {
 
 func newBoundedOCIGetter(maxBytes int64, options ...getter.Option) (getter.Getter, error) {
 	httpClient := newBoundedOCIHTTPClient(maxBytes)
-	regClient, err := registry.NewClient(registry.ClientOptHTTPClient(httpClient))
+	// Force an anonymous ORAS authorizer so an untrusted HTTP(S) Helm repository
+	// index.yaml redirecting to oci:// can never wield ambient Docker, Helm, or
+	// OS-keychain credentials.
+	anonAuth := auth.Client{
+		Client: httpClient,
+		Cache:  auth.NewCache(),
+	}
+	regClient, err := registry.NewClient(
+		registry.ClientOptHTTPClient(httpClient),
+		registry.ClientOptAuthorizer(anonAuth),
+		registry.ClientOptRegistryAuthorizer(&anonAuth),
+	)
 	if err != nil {
 		return nil, err
 	}

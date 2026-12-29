@@ -18,28 +18,119 @@ package cmn
 
 import (
 	"fmt"
+	"io/fs"
 	"kubocd/cmd/kubocd/cmd/tgz"
 	"kubocd/internal/archiveio"
 	"kubocd/internal/kubopackage"
 	"kubocd/internal/misc"
+	"maps"
+	"math"
+	"path/filepath"
+	"slices"
 )
 
 func ExtractPackageCharts(manifest, output misc.RootedDir, status *kubopackage.Status,
 	limits ...*archiveio.Limits) error {
+	return ExtractPackageChartsForModules(manifest, output, status, nil, limits...)
+}
+
+func ExtractPackageChartsForModules(manifest, output misc.RootedDir, status *kubopackage.Status,
+	allowedModules map[string]bool, limits ...*archiveio.Limits) error {
+	if status == nil {
+		return nil
+	}
+	if len(status.ChartByModule) > kubopackage.MaxPackageModules {
+		return fmt.Errorf("%w: package status declares %d module charts, exceeding the limit of %d",
+			archiveio.ErrLimit, len(status.ChartByModule), kubopackage.MaxPackageModules)
+	}
+	base := archiveio.Defaults()
+	if len(limits) > 0 && limits[0] != nil {
+		base = *limits[0]
+	}
+	if err := base.Validate(); err != nil {
+		return err
+	}
+	var totalBudget, remaining, totalEntries, remainingEntries int64
+	if !base.Disabled {
+		totalBudget = base.ContentSize
+		if totalBudget < 64<<20 {
+			if totalBudget <= math.MaxInt64/4 {
+				totalBudget *= 4
+			} else {
+				totalBudget = math.MaxInt64 / 2
+			}
+		}
+		remaining = totalBudget
+		totalEntries = min(base.Entries*4, 1048576)
+		if totalEntries < base.Entries {
+			totalEntries = base.Entries
+		}
+		remainingEntries = totalEntries
+	}
 	charts, err := output.Child("charts")
 	if err != nil {
 		return err
 	}
-	for module, ref := range status.ChartByModule {
+	for _, module := range slices.Sorted(maps.Keys(status.ChartByModule)) {
+		if allowedModules != nil && !allowedModules[module] {
+			continue
+		}
+		ref := status.ChartByModule[module]
 		target, err := charts.Child(module)
 		if err != nil {
 			return err
 		}
+		perChart := base
+		if !base.Disabled {
+			if remaining <= 0 {
+				return fmt.Errorf("%w: cumulative extracted chart content exceeds %d bytes", archiveio.ErrLimit, totalBudget)
+			}
+			if remainingEntries <= 0 {
+				return fmt.Errorf("%w: cumulative extracted chart entries exceed %d", archiveio.ErrLimit, totalEntries)
+			}
+			if remaining < perChart.ContentSize {
+				perChart.ContentSize = remaining
+			}
+			if remainingEntries < perChart.Entries {
+				perChart.Entries = remainingEntries
+			}
+		}
 		archive := fmt.Sprintf("%s-%s.tgz", ref.Name, ref.Version)
 		fmt.Printf("Create %s\n", target.Path())
-		if err := tgz.ExtractAllAt(manifest, archive, target, limits...); err != nil {
+		if err := tgz.ExtractAllAt(manifest, archive, target, &perChart); err != nil {
 			return err
+		}
+		if !base.Disabled {
+			usedBytes, usedEntries, err := extractedDirStats(target.Path())
+			if err != nil {
+				return err
+			}
+			remaining -= usedBytes
+			remainingEntries -= usedEntries
 		}
 	}
 	return nil
+}
+
+func extractedDirStats(dir string) (int64, int64, error) {
+	var totalBytes, totalEntries int64
+	err := filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if path == dir {
+			return nil
+		}
+		totalEntries++
+		if d.IsDir() {
+			return nil
+		}
+		info, err := d.Info()
+		if err != nil {
+			return err
+		}
+		totalBytes += info.Size()
+		return nil
+	})
+	return totalBytes, totalEntries, err
 }

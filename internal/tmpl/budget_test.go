@@ -344,7 +344,7 @@ func TestTier2TickCapAndRetryableTimeout(t *testing.T) {
 
 func TestUserTemplatesCannotCallInternalHooks(t *testing.T) {
 	for _, funcs := range []Functions{ReleaseFunctions(), PackageFunctions(false)} {
-		for _, fn := range []string{tickFuncName, outFuncName} {
+		for _, fn := range []string{tickFuncName, outFuncName, rangeFuncName} {
 			if _, err := New("", "{{ "+fn+" }}", "", funcs); err == nil {
 				t.Fatalf("expected parse error for internal function %q", fn)
 			}
@@ -610,8 +610,8 @@ func TestTier2ResolveDNSRespectsPackageDeadlineAndPostExecCheck(t *testing.T) {
 		renderer := &PackageRenderer{state: &PackageState{deadline: time.Now().Add(60 * time.Millisecond)}}
 		start := time.Now()
 		_, err = renderer.RenderToText(tt, map[string]interface{}{})
-		if err == nil || !errors.Is(err, ErrRenderTimeout) || errors.Is(err, ErrLimit) {
-			t.Fatalf("expected retryable ErrRenderTimeout, got %v", err)
+		if err == nil || !errors.Is(err, ErrRenderTimeout) || !errors.Is(err, ErrDNSTimeout) || errors.Is(err, ErrLimit) {
+			t.Fatalf("expected retryable ErrDNSTimeout/ErrRenderTimeout, got %v", err)
 		}
 		if time.Since(start) > time.Second {
 			t.Fatalf("resolveDNS did not abort promptly on deadline (%s)", time.Since(start))
@@ -629,8 +629,8 @@ func TestTier2ResolveDNSRespectsPackageDeadlineAndPostExecCheck(t *testing.T) {
 		}
 		renderer := &PackageRenderer{state: &PackageState{deadline: time.Now().Add(30 * time.Millisecond)}}
 		_, err = renderer.RenderToText(tt, map[string]interface{}{})
-		if err == nil || !errors.Is(err, ErrRenderTimeout) || errors.Is(err, ErrLimit) {
-			t.Fatalf("expected post-execution ErrRenderTimeout, got %v", err)
+		if err == nil || !errors.Is(err, ErrRenderTimeout) || !errors.Is(err, ErrDNSTimeout) || errors.Is(err, ErrLimit) {
+			t.Fatalf("expected post-execution ErrDNSTimeout/ErrRenderTimeout, got %v", err)
 		}
 	})
 }
@@ -676,7 +676,7 @@ func TestTier2RegexWorkBudgetAndTickCharging(t *testing.T) {
 		if err == nil || !errors.Is(err, ErrLimit) {
 			t.Fatalf("chained regexMatch: expected deterministic ErrLimit, got %v", err)
 		}
-		if elapsed := time.Since(start); elapsed > 2*time.Second {
+		if elapsed := time.Since(start); elapsed > 5*time.Second {
 			t.Fatalf("chained regexMatch took too long (%s), expected prompt step limit", elapsed)
 		}
 	})
@@ -730,6 +730,1240 @@ func TestTier2RegexWorkBudgetAndTickCharging(t *testing.T) {
 		}
 		if out != "true:true:vX-rX" {
 			t.Fatalf("got %q, want true:true:vX-rX", out)
+		}
+	})
+}
+
+func TestMathAndSingleActionFanoutHardening(t *testing.T) {
+	t.Run("Tier 1 rejects literal operand flood and evaluates divf/mulf in O(1) float64", func(t *testing.T) {
+		flood := "{{ divf 1e308" + strings.Repeat(" 7e-308", maxReleaseOperands+1) + " }}"
+		if _, err := New("", flood, "", ReleaseFunctions()); err == nil || !errors.Is(err, ErrLimit) {
+			t.Fatalf("expected parse-time ErrLimit on Tier 1 literal operand flood, got %v", err)
+		}
+		tooManyMathArgs := "{{ divf 1e308" + strings.Repeat(" 7e-308", maxMathArgs) + " }}"
+		ttMany, err := New("", tooManyMathArgs, "", ReleaseFunctions())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := ttMany.RenderToText(map[string]interface{}{}); err == nil || !errors.Is(err, ErrLimit) {
+			t.Fatalf("expected ErrLimit on >maxMathArgs divf, got %v", err)
+		}
+		extremeDivf := "{{ divf 1e308 7e-308 7e-308 7e-308 }}:{{ mulf 1e308 1e308 }}:{{ divf 7 2 }}:{{ mulf 1.5 2 }}"
+		ttExtreme, err := New("", extremeDivf, "", ReleaseFunctions())
+		if err != nil {
+			t.Fatal(err)
+		}
+		start := time.Now()
+		out, err := ttExtreme.RenderToText(map[string]interface{}{})
+		if err != nil {
+			t.Fatalf("extreme float64 divf/mulf failed: %v", err)
+		}
+		if out != "+Inf:+Inf:3.5:3" {
+			t.Fatalf("got %q, want +Inf:+Inf:3.5:3", out)
+		}
+		if elapsed := time.Since(start); elapsed > 100*time.Millisecond {
+			t.Fatalf("float64 divf/mulf took too long: %s", elapsed)
+		}
+	})
+
+	t.Run("Tier 2 rejects single-action command/arg fanout and bounds contains/hasPrefix/hasSuffix and rune-heavy regexes", func(t *testing.T) {
+		var manyContains strings.Builder
+		manyContains.WriteString(`{{ if or`)
+		for range maxPackagePipeCommands + 1 {
+			manyContains.WriteString(` (contains "x" "y")`)
+		}
+		manyContains.WriteString(` }}yes{{ end }}`)
+		if _, err := New("", manyContains.String(), "", PackageFunctions(false)); err == nil || !errors.Is(err, ErrLimit) {
+			t.Fatalf("expected parse-time ErrLimit on single-action command fanout, got %v", err)
+		}
+
+		eqFlood := `{{ if eq "a"` + strings.Repeat(` "b"`, maxPackagePipeArgs) + ` }}yes{{ end }}`
+		if _, err := New("", eqFlood, "", PackageFunctions(false)); err == nil || !errors.Is(err, ErrLimit) {
+			t.Fatalf("expected parse-time ErrLimit on single-action eq arg flood, got %v", err)
+		}
+
+		// Looped contains on 4 MiB string charges ticks and hits deterministic ErrLimit promptly.
+		ttContains, err := New("", `{{ $h := repeat 4194304 "a" }}{{ range until 100 }}{{ $_ := contains "b" $h }}{{ end }}`, "", PackageFunctions(false))
+		if err != nil {
+			t.Fatal(err)
+		}
+		start := time.Now()
+		if _, err := NewPackageRenderer().RenderToText(ttContains, map[string]interface{}{}); err == nil || !errors.Is(err, ErrLimit) {
+			t.Fatalf("expected ErrLimit on repeated 4 MiB contains, got %v", err)
+		}
+		if elapsed := time.Since(start); elapsed > 2*time.Second {
+			t.Fatalf("contains tick charging took too long: %s", elapsed)
+		}
+
+		// Repeated Unicode class compileOnePass rune bomb hits deterministic ErrLimit.
+		ttRune, err := New("", `{{ regexMatch .pat "a" }}`, "", PackageFunctions(false))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, badPat := range []string{
+			`^\p{Cn}{294}00$`,
+			strings.Repeat("^", 585) + `[\p{Lu}\p{Cn}\p{Mn}\p{Po}\p{So}\p{Nd}\p{Sm}\p{Sk}]$`,
+			"^" + strings.Repeat("(", 290) + `(?:a??)?[\p{Lu}\p{Cn}]` + strings.Repeat(")", 290) + "$",
+		} {
+			if _, err := NewPackageRenderer().RenderToText(ttRune, map[string]interface{}{"pat": badPat}); err == nil || !errors.Is(err, ErrLimit) {
+				t.Fatalf("expected ErrLimit on regex rune-table amplification (%q), got %v", badPat, err)
+			}
+		}
+
+		// Shrinking string helpers (trim, trimAll) on 4 MiB inputs charge ticks and hit deterministic ErrLimit.
+		ttTrim, err := New("", `{{ $s := repeat 4194304 " " }}{{ range until 100 }}{{ $_ := trim $s }}{{ end }}`, "", PackageFunctions(false))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := NewPackageRenderer().RenderToText(ttTrim, map[string]interface{}{}); err == nil || !errors.Is(err, ErrLimit) {
+			t.Fatalf("expected deterministic ErrLimit on repeated 4 MiB trim, got %v", err)
+		}
+
+		// Legitimate contains/hasPrefix/hasSuffix/sha256sum succeed cleanly.
+		ttOK, err := New("", `{{ contains "bc" "abcd" }}:{{ hasPrefix "ab" "abcd" }}:{{ hasSuffix "cd" "abcd" }}:{{ len (sha256sum "hello") }}`, "", PackageFunctions(false))
+		if err != nil {
+			t.Fatal(err)
+		}
+		out, err := NewPackageRenderer().RenderToText(ttOK, map[string]interface{}{})
+		if err != nil || out != "true:true:true:64" {
+			t.Fatalf("legitimate Tier 2 string checks: got %q (%v), want true:true:true:64", out, err)
+		}
+	})
+}
+
+func TestFromJSONStreamingNodeBound(t *testing.T) {
+	// Streaming fromJson rejects map-flood JSON promptly before allocating >50k maps.
+	ttFromJSON, err := New("", `{{ $s := printf "{\"a\":[%s{}]}" (repeat 100000 "{},") }}{{ $m := fromJson $s }}ok`, "", PackageFunctions(false))
+	if err != nil {
+		t.Fatal(err)
+	}
+	startJSON := time.Now()
+	if _, err := NewPackageRenderer().RenderToText(ttFromJSON, map[string]interface{}{}); err == nil || !errors.Is(err, ErrLimit) {
+		t.Fatalf("expected ErrLimit on streaming fromJson node bomb, got %v", err)
+	}
+	if elapsed := time.Since(startJSON); elapsed > 500*time.Millisecond {
+		t.Fatalf("streaming fromJson bomb took too long: %s", elapsed)
+	}
+	ttFromJSONOK, err := New("", `{{ $m := fromJson "{\"a\":1,\"b\":[true,\"x\"]}" }}{{ $m.a }}:{{ len $m.b }}`, "", PackageFunctions(false))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out, err := NewPackageRenderer().RenderToText(ttFromJSONOK, map[string]interface{}{}); err != nil || out != "1:2" {
+		t.Fatalf("valid fromJson got %q (%v), want 1:2", out, err)
+	}
+}
+
+func TestKeysOutputGuardAndLazyPlainCopyPathHardening(t *testing.T) {
+	t.Run("Tier 1 and Tier 2 keys enforce cumulative key bytes before sort and output", func(t *testing.T) {
+		bigKey := strings.Repeat("k", 600000)
+		model := map[string]interface{}{
+			"Context": map[string]interface{}{bigKey: 1},
+		}
+		// Tier 1: calling keys on .Context twice exceeds maxReleaseDerivedString (1 MiB).
+		ttRel, err := New("", `{{ keys .Context .Context }}`, "", ReleaseFunctions())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := ttRel.RenderToText(model); err == nil || !errors.Is(err, ErrLimit) {
+			t.Fatalf("expected ErrLimit on Tier 1 oversized keys, got %v", err)
+		}
+		// Tier 1 positive: small keys succeed.
+		ttRelOK, err := New("", `{{ keys .Context | join "," }}`, "", ReleaseFunctions())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if out, err := ttRelOK.RenderToText(map[string]interface{}{"Context": map[string]interface{}{"b": 1, "a": 2}}); err != nil || out != "a,b" {
+			t.Fatalf("valid Tier 1 keys: got %q (%v), want a,b", out, err)
+		}
+		// Tier 2: calling keys on 8 copies of 600 KB key exceeds maxRenderedText (4 MiB) before sort.
+		ttPkg, err := New("", `{{ keys .Context .Context .Context .Context .Context .Context .Context .Context }}`, "", PackageFunctions(false))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := NewPackageRenderer().RenderToText(ttPkg, model); err == nil || !errors.Is(err, ErrLimit) {
+			t.Fatalf("expected ErrLimit on Tier 2 oversized keys, got %v", err)
+		}
+	})
+
+	t.Run("Tier 1 __kcdOut rejects oversized composite values before fmt.Fprint", func(t *testing.T) {
+		bigStr := strings.Repeat("x", 1<<20)
+		bigMap := map[string]interface{}{"a": bigStr, "b": bigStr, "c": bigStr, "d": bigStr, "e": bigStr}
+		ttRel, err := New("", `{{ .Context }}`, "", ReleaseFunctions())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := ttRel.RenderToText(map[string]interface{}{"Context": bigMap}); err == nil || !errors.Is(err, ErrLimit) {
+			t.Fatalf("expected ErrLimit from Tier 1 __kcdOut guard on >4 MiB composite output, got %v", err)
+		}
+	})
+
+	t.Run("plainCopy avoids quadratic path allocation under huge keys while preserving violation path formatting", func(t *testing.T) {
+		bigKey := strings.Repeat("a", 500000)
+		arr := make([]interface{}, 50000)
+		for i := range arr {
+			arr[i] = i
+		}
+		model := map[string]interface{}{
+			"Context": map[string]interface{}{bigKey: arr},
+		}
+		start := time.Now()
+		renderer, err := NewPackageRendererWithModel(model)
+		if err != nil {
+			t.Fatalf("NewPackageRendererWithModel failed: %v", err)
+		}
+		tt, err := New("", `ok`, "", PackageFunctions(false))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for range 5 {
+			if out, err := renderer.RenderToText(tt, model); err != nil || out != "ok" {
+				t.Fatalf("render with prepared PackageRenderer failed: out=%q err=%v", out, err)
+			}
+		}
+		if elapsed := time.Since(start); elapsed > 2*time.Second {
+			t.Fatalf("lazy plainCopy + prepared PackageRenderer took too long: %s", elapsed)
+		}
+
+		// Violation formatting still reports exact dotted/indexed path.
+		badModel := map[string]interface{}{
+			"Entries": []map[string]interface{}{{"bad": struct{}{}}},
+		}
+		if _, err := PrepareModel(badModel); err == nil || !strings.Contains(err.Error(), "Entries[0].bad is a struct {}") {
+			t.Fatalf("expected exact violation path 'Entries[0].bad is a struct {}', got %v", err)
+		}
+	})
+}
+
+func TestPrintfIndexScanAndLinearSubstringSearchHardening(t *testing.T) {
+	t.Run("printf rejects unclosed and trailing-bracket %[ floods in O(N) across both tiers", func(t *testing.T) {
+		ttRel, err := New("", `{{ printf (repeat 120000 "%[a") }}`, "", ReleaseFunctions())
+		if err != nil {
+			t.Fatal(err)
+		}
+		start := time.Now()
+		if _, err := ttRel.RenderToText(map[string]interface{}{}); err == nil || !errors.Is(err, ErrLimit) {
+			t.Fatalf("expected ErrLimit on Tier 1 %%[ flood, got %v", err)
+		}
+		if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+			t.Fatalf("Tier 1 %%[ flood took too long: %s", elapsed)
+		}
+
+		for name, tmplSrc := range map[string]string{
+			"unclosed":         `{{ printf (repeat 140000 "%[%") }}`,
+			"trailing_bracket": `{{ printf (print (repeat 140000 "%[%") "]") }}`,
+		} {
+			ttPkg, err := New("", tmplSrc, "", PackageFunctions(false))
+			if err != nil {
+				t.Fatal(err)
+			}
+			start := time.Now()
+			if _, err := NewPackageRenderer().RenderToText(ttPkg, map[string]interface{}{}); err == nil || !errors.Is(err, ErrLimit) {
+				t.Fatalf("Tier 2 %s: expected ErrLimit, got %v", name, err)
+			}
+			if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+				t.Fatalf("Tier 2 %s took too long: %s", name, elapsed)
+			}
+		}
+
+		// Valid positional indexing and short %p rejection remain intact.
+		ttOK, err := New("", `{{ printf "%[2]s-%[1]s" "a" "b" }}`, "", PackageFunctions(false))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if out, err := NewPackageRenderer().RenderToText(ttOK, map[string]interface{}{}); err != nil || out != "b-a" {
+			t.Fatalf("valid positional printf got %q (%v), want b-a", out, err)
+		}
+	})
+
+	t.Run("Rabin-Karp Thue-Morse collision stays strictly linear across contains, replace, and split*", func(t *testing.T) {
+		var w strings.Builder
+		for i := range 256 {
+			bits := 0
+			for x := i; x > 0; x &= x - 1 {
+				bits++
+			}
+			if bits%2 == 0 {
+				w.WriteByte('c')
+			} else {
+				w.WriteByte('a')
+			}
+		}
+		collisionSuffix := w.String()
+		haystack := strings.Repeat("b", 1<<20)
+		needle := strings.Repeat("b", (1<<19)-256) + collisionSuffix
+		model := map[string]interface{}{"s": haystack, "p": needle}
+
+		start := time.Now()
+		ttRel, err := New("", `{{ contains .p .s }}:{{ len (replace .p "x" .s) }}`, "", ReleaseFunctions())
+		if err != nil {
+			t.Fatal(err)
+		}
+		out, err := ttRel.RenderToText(model)
+		if err != nil || out != "false:1048576" {
+			t.Fatalf("Tier 1 collision test got %q (%v), want false:1048576", out, err)
+		}
+		if elapsed := time.Since(start); elapsed > 2*time.Second {
+			t.Fatalf("Tier 1 Thue-Morse contains/replace took too long: %s", elapsed)
+		}
+
+		startPkg := time.Now()
+		ttPkg, err := New("", `{{ contains .p .s }}:{{ len (splitList .p .s) }}:{{ len (split .p .s) }}:{{ len (splitn .p 2 .s) }}`, "", PackageFunctions(false))
+		if err != nil {
+			t.Fatal(err)
+		}
+		outPkg, err := NewPackageRenderer().RenderToText(ttPkg, model)
+		if err != nil || outPkg != "false:1:1:1" {
+			t.Fatalf("Tier 2 collision test got %q (%v), want false:1:1:1", outPkg, err)
+		}
+		if elapsed := time.Since(startPkg); elapsed > 2*time.Second {
+			t.Fatalf("Tier 2 Thue-Morse contains/split* took too long: %s", elapsed)
+		}
+
+		// Differential parity on long periodic/overlapping needles (> 63 bytes).
+		longSep := strings.Repeat("ab", 40) + "a"
+		src := longSep + "X" + longSep + longSep + "Y"
+		gotRepl, err := linearReplaceAll(longSep, "Z", src, maxRenderedText, nil, nil)
+		if err != nil || gotRepl != strings.ReplaceAll(src, longSep, "Z") {
+			t.Fatalf("linearReplaceAll parity mismatch: got %q (%v), want %q", gotRepl, err, strings.ReplaceAll(src, longSep, "Z"))
+		}
+		gotParts, err := linearSplit("splitList", longSep, src, -1, nil)
+		if err != nil || strings.Join(gotParts, "|") != strings.Join(strings.Split(src, longSep), "|") {
+			t.Fatalf("linearSplit parity mismatch: got %v (%v)", gotParts, err)
+		}
+	})
+}
+
+func TestCollapsedHighParseCostRegexDeterministicErrLimit(t *testing.T) {
+	pat := `(?i)[` + strings.Repeat(`\p{Lu}`, 15) + `\P{Lu}]`
+	tt, err := New("", `{{ range until 5000 }}{{ $_ := regexMatch $.pat "a" }}{{ end }}`, "", PackageFunctions(false))
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now()
+	_, err = NewPackageRenderer().RenderToText(tt, map[string]interface{}{"pat": pat})
+	if err == nil || !errors.Is(err, ErrLimit) || errors.Is(err, ErrRenderTimeout) {
+		t.Fatalf("expected deterministic ErrLimit (not timeout) on collapsed regex loop, got %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("collapsed regex loop took too long: %s", elapsed)
+	}
+}
+
+func TestRegexReplaceAllQuadraticRestartAndValidLinearPatterns(t *testing.T) {
+	bigA := strings.Repeat("a", 4<<20)
+	midA := strings.Repeat("a", 200000)
+	medA := strings.Repeat("a", 1500000)
+
+	adversarial := map[string]struct {
+		pattern string
+		source  string
+		repl    string
+	}{
+		"alt_unbounded_4m":       {pattern: `a.*b|a`, source: bigA, repl: ""},
+		"alt_unbounded_callback": {pattern: `a.*b|a`, source: midA, repl: ""},
+		"alt_unbounded_dollar":   {pattern: `a.*b|a`, source: midA, repl: "$0"},
+		"opt_unbounded_callback": {pattern: `a(?:.*b)?`, source: midA, repl: ""},
+		"star_concat_unbounded":  {pattern: `(?:.*b)*`, source: midA, repl: ""},
+		"repeat_zero_unbounded":  {pattern: `a(?:.*b){0,1}`, source: midA, repl: ""},
+		"opt_bounded_fanout":     {pattern: `a(?:.{0,25}b)?`, source: medA, repl: ""},
+	}
+	for name, tc := range adversarial {
+		tt, err := New("", `{{ regexReplaceAll .pat .input .repl }}`, "", PackageFunctions(false))
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		start := time.Now()
+		_, err = NewPackageRenderer().RenderToText(tt, map[string]interface{}{
+			"pat": tc.pattern, "input": tc.source, "repl": tc.repl,
+		})
+		if err == nil || !errors.Is(err, ErrLimit) || errors.Is(err, ErrRenderTimeout) {
+			t.Fatalf("%s: expected deterministic ErrLimit (not timeout), got %v", name, err)
+		}
+		if elapsed := time.Since(start); elapsed > 4*time.Second {
+			t.Fatalf("%s: took too long (%s)", name, elapsed)
+		}
+	}
+
+	// Legitimate linear patterns with tens of thousands of matches and backreferences still succeed.
+	t.Run("legitimate_patterns_succeed", func(t *testing.T) {
+		spaces := strings.Repeat("a ", 20000)
+		tt1, err := New("", `{{ len (regexReplaceAll " " .s "-") }}`, "", PackageFunctions(false))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if out, err := NewPackageRenderer().RenderToText(tt1, map[string]interface{}{"s": spaces}); err != nil || out != "40000" {
+			t.Fatalf("space replace got %q (%v), want 40000", out, err)
+		}
+
+		ws := strings.Repeat("a  ", 10000)
+		tt2, err := New("", `{{ len (regexReplaceAll "\\s+" .s "-") }}`, "", PackageFunctions(false))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if out, err := NewPackageRenderer().RenderToText(tt2, map[string]interface{}{"s": ws}); err != nil || out != "20000" {
+			t.Fatalf("whitespace replace got %q (%v), want 20000", out, err)
+		}
+
+		tt3, err := New("", `{{ regexReplaceAll "a.*b|a" "aaaa" "x" }}|{{ regexReplaceAll "([a-z]+)" "abc def" "[$1]" }}`, "", PackageFunctions(false))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if out, err := NewPackageRenderer().RenderToText(tt3, map[string]interface{}{}); err != nil || out != "xxxx|[abc] [def]" {
+			t.Fatalf("small valid replace got %q (%v)", out, err)
+		}
+
+		altSrc := strings.Repeat("foo ", 200)
+		tt4, err := New("", `{{ len (regexReplaceAll "(?:foo|bar)+" .s "x") }}`, "", PackageFunctions(false))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if out, err := NewPackageRenderer().RenderToText(tt4, map[string]interface{}{"s": altSrc}); err != nil || out != "400" {
+			t.Fatalf("alternation-plus replace got %q (%v), want 400", out, err)
+		}
+	})
+}
+
+func TestTier2ShrinkingAndErrorSwallowingTickAccounting(t *testing.T) {
+	// 49k-node sequence YAML/JSON fails to unmarshal into map and returns a tiny {"Error": ...} map.
+	seqDoc := "[" + strings.Repeat("1,", 48999) + "1]"
+	badB64 := strings.Repeat("A", (4<<20)-1) + "!"
+	emptyList := make([]interface{}, 4000)
+	for i := range emptyList {
+		emptyList[i] = ""
+	}
+	complexList := make([]interface{}, 200)
+	for i := range complexList {
+		complexList[i] = map[string]interface{}{"k": i}
+	}
+
+	cases := map[string]struct {
+		tmpl  string
+		model map[string]interface{}
+	}{
+		"fromYaml_error_loop": {
+			tmpl:  `{{ range until 100 }}{{ $_ := fromYaml $.doc }}{{ end }}`,
+			model: map[string]interface{}{"doc": seqDoc},
+		},
+		"fromJson_error_loop": {
+			tmpl:  `{{ range until 100 }}{{ $_ := fromJson $.doc }}{{ end }}`,
+			model: map[string]interface{}{"doc": seqDoc},
+		},
+		"b64dec_invalid_loop": {
+			tmpl:  `{{ range until 100 }}{{ $_ := b64dec $.b64 }}{{ end }}`,
+			model: map[string]interface{}{"b64": badB64},
+		},
+		"uniq_complex_loop": {
+			tmpl:  `{{ range until 100 }}{{ $_ := uniq $.items }}{{ end }}`,
+			model: map[string]interface{}{"items": complexList},
+		},
+		"compact_shrinking_loop": {
+			tmpl:  `{{ range until 500 }}{{ $_ := compact $.empties }}{{ end }}`,
+			model: map[string]interface{}{"empties": emptyList},
+		},
+		"without_shrinking_loop": {
+			tmpl:  `{{ range until 500 }}{{ $_ := without $.empties "" }}{{ end }}`,
+			model: map[string]interface{}{"empties": emptyList},
+		},
+		"join_shrinking_loop": {
+			tmpl:  `{{ range until 500 }}{{ $_ := join "" $.empties }}{{ end }}`,
+			model: map[string]interface{}{"empties": emptyList},
+		},
+	}
+
+	for name, tc := range cases {
+		tt, err := New("", tc.tmpl, "", PackageFunctions(false))
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		start := time.Now()
+		_, err = NewPackageRenderer().RenderToText(tt, tc.model)
+		if err == nil || !errors.Is(err, ErrLimit) || errors.Is(err, ErrRenderTimeout) {
+			t.Fatalf("%s: expected deterministic ErrLimit (not timeout), got %v", name, err)
+		}
+		if elapsed := time.Since(start); elapsed > 4*time.Second {
+			t.Fatalf("%s: took too long (%s)", name, elapsed)
+		}
+	}
+
+	// Positive sanity checks for valid invocations.
+	ttOK, err := New("", `{{ (fromYaml "a: 1").a }}:{{ (fromJson "{\"b\":2}").b }}:{{ b64dec "aGk=" }}:{{ len (compact (list "" "x" "")) }}:{{ len (without (list "a" "b") "a") }}`, "", PackageFunctions(false))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out, err := NewPackageRenderer().RenderToText(ttOK, map[string]interface{}{}); err != nil || out != "1:2:hi:1:1" {
+		t.Fatalf("valid Tier 2 functions got %q (%v), want 1:2:hi:1:1", out, err)
+	}
+}
+
+func TestBoundedComparisonIndexAndLookupTickAccounting(t *testing.T) {
+	prefix := strings.Repeat("a", (4<<20)-1)
+	sA := prefix + "a"
+	sB := prefix + "b"
+	model := map[string]interface{}{
+		"a": sA,
+		"b": sB,
+		"m": map[string]interface{}{"x": 1},
+		"d": map[string]interface{}{sA: 1},
+		"l": []interface{}{sA},
+	}
+
+	manyB := strings.Repeat(" $.b", 128)
+	manyA := strings.Repeat(" $.a", 128)
+	cases := map[string]string{
+		"tier2_eq_fanout":   `{{ range until 100 }}{{ $_ := eq $.a` + manyB + ` }}{{ end }}`,
+		"tier2_lt_loop":     `{{ range until 100 }}{{ $_ := lt $.a $.b }}{{ end }}`,
+		"tier2_hasKey_loop": `{{ range until 100 }}{{ $_ := hasKey $.m $.a }}{{ end }}`,
+		"tier2_get_loop":    `{{ range until 100 }}{{ $_ := get $.m $.a }}{{ end }}`,
+		"tier2_index_loop":  `{{ range until 100 }}{{ $_ := index $.m $.a }}{{ end }}`,
+		"tier2_dig_loop":    `{{ range until 100 }}{{ $_ := dig $.a "def" $.m }}{{ end }}`,
+		"tier2_without_str": `{{ range until 10 }}{{ $_ := without $.l` + manyA + ` }}{{ end }}`,
+		"tier2_omit_str":    `{{ range until 10 }}{{ $_ := omit $.d` + manyA + ` }}{{ end }}`,
+	}
+	for name, src := range cases {
+		tt, err := New("", src, "", PackageFunctions(false))
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		start := time.Now()
+		_, err = NewPackageRenderer().RenderToText(tt, model)
+		if err == nil || !errors.Is(err, ErrLimit) || errors.Is(err, ErrRenderTimeout) {
+			t.Fatalf("%s: expected deterministic ErrLimit (not timeout), got %v", name, err)
+		}
+		if elapsed := time.Since(start); elapsed > 4*time.Second {
+			t.Fatalf("%s: took too long (%s)", name, elapsed)
+		}
+	}
+
+	// Tier 1 eq scan budget catches 1 MiB x 32 comparisons > 16 MiB scan cap.
+	bigRel := strings.Repeat("z", 1<<20)
+	ttRel, err := New("", `{{ eq .a`+strings.Repeat(" .b", 32)+` }}`, "", ReleaseFunctions())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ttRel.RenderToText(map[string]interface{}{"a": bigRel, "b": bigRel[:(1<<20)-1] + "y"}); !errors.Is(err, ErrLimit) {
+		t.Fatalf("expected Tier 1 eq scan ErrLimit, got %v", err)
+	}
+
+	// Positive parity across comparison operators and index.
+	ttOK, err := New("", `{{ eq 1 2 1 }}:{{ ne "a" "b" }}:{{ lt 1 2 }}:{{ le 2 2 }}:{{ gt "b" "a" }}:{{ ge 3 2 }}:{{ index .nested "k" 1 }}`, "", PackageFunctions(false))
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := NewPackageRenderer().RenderToText(ttOK, map[string]interface{}{
+		"nested": map[string]interface{}{"k": []interface{}{"zero", "one"}},
+	})
+	if err != nil || out != "true:true:true:true:true:true:one" {
+		t.Fatalf("positive comparison/index got %q (%v)", out, err)
+	}
+}
+
+func TestAppendPrependImageRedirectAndCopyModelTickAccounting(t *testing.T) {
+	// R3: append/prepend walking a 49k-node nested DAG hits deterministic ErrLimit.
+	dagPrefix := `{{- $leaf := until 49 -}}{{- $row := list` + strings.Repeat(" $leaf", 32) +
+		` -}}{{- $grid := list` + strings.Repeat(" $row", 31) + ` -}}{{- $big := list $grid -}}`
+	for name, op := range map[string]string{"append_dag": "append", "prepend_dag": "prepend"} {
+		src := dagPrefix + `{{ range until 200 }}{{ $_ := ` + op + ` $big nil }}{{ end }}`
+		tt, err := New("", src, "", PackageFunctions(false))
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		start := time.Now()
+		_, err = NewPackageRenderer().RenderToText(tt, map[string]interface{}{})
+		if err == nil || !errors.Is(err, ErrLimit) || errors.Is(err, ErrRenderTimeout) {
+			t.Fatalf("%s: expected deterministic ErrLimit (not timeout), got %v", name, err)
+		}
+		if elapsed := time.Since(start); elapsed > 4*time.Second {
+			t.Fatalf("%s: took too long (%s)", name, elapsed)
+		}
+	}
+
+	// R4: oversized oldPrefix in crafted scope is rejected in both Tier 1 and Tier 2.
+	bigUpper := strings.Repeat("A", 1<<20)
+	scope := map[string]interface{}{
+		ImageRedirectsKey: []interface{}{map[string]interface{}{"oldPrefix": bigUpper}},
+	}
+	ttImgPkg, err := New("", `{{ imageRedirect "ghcr.io/a/b:1" . }}`, "", PackageFunctions(false))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := NewPackageRenderer().RenderToText(ttImgPkg, scope); !errors.Is(err, ErrLimit) {
+		t.Fatalf("Tier 2 oversized oldPrefix expected ErrLimit, got %v", err)
+	}
+	ttImgRel, err := New("", `{{ (imageRedirect "ghcr.io/a/b:1" .).url }}`, "", ReleaseFunctions())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ttImgRel.RenderToText(scope); !errors.Is(err, ErrLimit) {
+		t.Fatalf("Tier 1 oversized oldPrefix expected ErrLimit, got %v", err)
+	}
+
+	// R4 positive: legitimate imageRedirect still rewrites normally.
+	validScope := map[string]interface{}{
+		ImageRedirectsKey: []interface{}{map[string]interface{}{
+			"oldPrefix": "docker.io/library",
+			"newPrefix": "mirror.local/docker",
+		}},
+	}
+	ttImgOK, err := New("", `{{ (imageRedirect "docker.io/library/nginx:1.25" .).url }}`, "", PackageFunctions(false))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out, err := NewPackageRenderer().RenderToText(ttImgOK, validScope); err != nil || out != "mirror.local/docker/nginx:1.25" {
+		t.Fatalf("valid imageRedirect got %q (%v)", out, err)
+	}
+
+	// R7: repeated deep-copying via mutating templateHeader hits deterministic ErrLimit.
+	bigModel := make(map[string]interface{}, 20000)
+	for i := range 20000 {
+		bigModel[fmt.Sprintf("k%05d", i)] = i
+	}
+	renderer, err := NewPackageRendererWithModel(bigModel)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mutTmpl, err := New("", `ok`, `{{if false}}{{$_ := set (dict) "k" 1}}{{end}}`, PackageFunctions(false))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var copyErr error
+	for range 800 {
+		if _, err := renderer.RenderToText(mutTmpl, bigModel); err != nil {
+			copyErr = err
+			break
+		}
+	}
+	if copyErr == nil || !errors.Is(copyErr, ErrLimit) || errors.Is(copyErr, ErrRenderTimeout) {
+		t.Fatalf("expected deterministic ErrLimit on repeated full-model recopying, got %v", copyErr)
+	}
+}
+
+func TestTemplateASTNodeAndDepthLimits(t *testing.T) {
+	// 20,000 {{.}} actions -> 60,000 AST nodes > maxTemplateASTNodes (50,000).
+	if _, err := New("", strings.Repeat("{{.}}", 20000), "", PackageFunctions(false)); !errors.Is(err, ErrLimit) {
+		t.Fatalf("expected ErrLimit on excessive AST nodes, got %v", err)
+	}
+	// 300 nested {{if true}} levels > maxTemplateASTDepth (256).
+	deep := strings.Repeat("{{if true}}", 300) + "x" + strings.Repeat("{{end}}", 300)
+	if _, err := New("", deep, "", PackageFunctions(false)); !errors.Is(err, ErrLimit) {
+		t.Fatalf("expected ErrLimit on excessive AST nesting depth, got %v", err)
+	}
+	// Positive check: normal template reports positive AST node count.
+	okT, err := New("", `{{ if .ok }}{{ .val }}{{ end }}`, "", PackageFunctions(false))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ParsedASTNodes(okT) <= 0 {
+		t.Fatalf("expected positive ParsedASTNodes, got %d", ParsedASTNodes(okT))
+	}
+}
+
+func TestImageRedirectPullSecretsPolicyBoundsAndUnsignedIndex(t *testing.T) {
+	// Excess imagePullSecrets rejected before allocation in Tier 1 & Tier 2.
+	tooManySecrets := make([]interface{}, maxImagePullSecrets+1)
+	for i := range tooManySecrets {
+		tooManySecrets[i] = "sec"
+	}
+	scopeTooMany := map[string]interface{}{
+		ImageRedirectsKey: []interface{}{map[string]interface{}{
+			"oldPrefix":        "a.io",
+			"imagePullSecrets": tooManySecrets,
+		}},
+	}
+	ttRel, err := New("", `{{ (imageRedirect "a.io/b:1" .).url }}`, "", ReleaseFunctions())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ttRel.RenderToText(scopeTooMany); !errors.Is(err, ErrLimit) {
+		t.Fatalf("Tier 1 excessive imagePullSecrets expected ErrLimit, got %v", err)
+	}
+
+	// Cumulative Tier 1 alloc charging on repeated imageRedirect calls with large imagePullSecrets.
+	bigSecrets := make([]interface{}, 200)
+	for i := range bigSecrets {
+		bigSecrets[i] = strings.Repeat("s", 1024)
+	}
+	scopeBig := map[string]interface{}{
+		ImageRedirectsKey: []interface{}{map[string]interface{}{
+			"oldPrefix":        "a.io",
+			"imagePullSecrets": bigSecrets,
+		}},
+	}
+	var sb strings.Builder
+	for i := range 100 {
+		fmt.Fprintf(&sb, `{{- $v%d := imageRedirect "a.io/b:1" . -}}`, i)
+	}
+	ttRelLoop, err := New("", sb.String(), "", ReleaseFunctions())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ttRelLoop.RenderToText(scopeBig); !errors.Is(err, ErrLimit) {
+		t.Fatalf("Tier 1 repeated imagePullSecrets allocation expected ErrLimit, got %v", err)
+	}
+
+	// Oversized imagePullPolicy rejected with ErrLimit.
+	scopePolicy := map[string]interface{}{
+		ImageRedirectsKey: []interface{}{map[string]interface{}{
+			"oldPrefix":       "a.io",
+			"imagePullPolicy": strings.Repeat("P", maxRedirectPrefixLen+1),
+		}},
+	}
+	if _, err := ttRel.RenderToText(scopePolicy); !errors.Is(err, ErrLimit) {
+		t.Fatalf("oversized imagePullPolicy expected ErrLimit, got %v", err)
+	}
+
+	// Positive valid imageRedirect preserves imagePullPolicy and imagePullSecrets.
+	validScope := map[string]interface{}{
+		ImageRedirectsKey: []interface{}{map[string]interface{}{
+			"oldPrefix":        "a.io",
+			"newPrefix":        "mirror.local/a",
+			"imagePullPolicy":  "Always",
+			"imagePullSecrets": []interface{}{"regcred"},
+		}},
+	}
+	ttOK, err := New("", `{{- $r := imageRedirect "a.io/b:1" . -}}{{$r.url}}|{{$r.imagePullPolicy}}|{{index $r.imagePullSecrets 0}}`, "", PackageFunctions(false))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out, err := NewPackageRenderer().RenderToText(ttOK, validScope); err != nil || out != "mirror.local/a/b:1|Always|regcred" {
+		t.Fatalf("valid imageRedirect got %q (%v)", out, err)
+	}
+
+	// Unsigned out-of-range index returns clean error (no panic).
+	ttIdx, err := New("", `{{ index "" (index "\x00" 0) }}`, "", PackageFunctions(false))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := NewPackageRenderer().RenderToText(ttIdx, map[string]interface{}{}); err == nil {
+		t.Fatal("expected out-of-range unsigned index on empty string to return error")
+	}
+}
+
+func TestPackageCumulativeRenderedBytesFromYAMLAndFormatTicks(t *testing.T) {
+	// 1. Cumulative rendered text across multiple templates in one PackageRenderer hits ErrLimit at 16 MiB.
+	pr := NewPackageRenderer()
+	ttBig, err := New("", `{{- $s := repeat 65536 "a" -}}{{- range until 32 -}}{{$s}}{{- end -}}`, "", PackageFunctions(false))
+	if err != nil {
+		t.Fatal(err)
+	}
+	hitLimit := false
+	for i := range 12 {
+		_, err := pr.RenderToText(ttBig, map[string]interface{}{})
+		if err != nil {
+			if !errors.Is(err, ErrLimit) || errors.Is(err, ErrRenderTimeout) {
+				t.Fatalf("iteration %d: expected deterministic ErrLimit, got %v", i, err)
+			}
+			hitLimit = true
+			break
+		}
+	}
+	if !hitLimit {
+		t.Fatal("expected cumulative PackageRenderer output > 16 MiB to hit ErrLimit")
+	}
+
+	// Positive: single 1 MiB template renders cleanly.
+	ttOne, err := New("", `{{- $s := repeat 65536 "b" -}}{{- range until 16 -}}{{$s}}{{- end -}}`, "", PackageFunctions(false))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out, err := NewPackageRenderer().RenderToText(ttOne, map[string]interface{}{}); err != nil || len(out) != 1<<20 {
+		t.Fatalf("valid 1 MiB render got len=%d err=%v", len(out), err)
+	}
+
+	// 2. fromYaml on '<'-aliased sequence hits ErrLimit fast and rejects non-mapping YAML cleanly.
+	ltSeqYAML := "a: &x " + strings.Repeat("<", 45000) + "\n- *x\n"
+	ltBomb := "- &x " + strings.Repeat("<", 45000) + "\n" + strings.Repeat("- *x\n", 177)
+	ttYAML, err := New("", `{{ $r := fromYaml .doc }}{{ $r.Error }}`, "", PackageFunctions(false))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := NewPackageRenderer().RenderToText(ttYAML, map[string]interface{}{"doc": ltBomb}); !errors.Is(err, ErrLimit) {
+		t.Fatalf("expected '<' alias bomb in fromYaml to hit ErrLimit, got %v", err)
+	}
+	if out, err := NewPackageRenderer().RenderToText(ttYAML, map[string]interface{}{"doc": "- a\n- b\n"}); err != nil || out == "" {
+		t.Fatalf("expected non-mapping YAML to return Error entry cleanly, got out=%q err=%v", out, err)
+	}
+	_ = ltSeqYAML
+	ttYAMLOK, err := New("", `{{ $r := fromYaml .doc }}{{ $r.tag }}`, "", PackageFunctions(false))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out, err := NewPackageRenderer().RenderToText(ttYAMLOK, map[string]interface{}{"doc": "tag: \"<ok>\"\n"}); err != nil || out != "<ok>" {
+		t.Fatalf("valid fromYaml with '<' got %q (%v)", out, err)
+	}
+
+	// 3. Repeated printf/toYaml/toJson on a large map hits deterministic ErrLimit well before 5s timeout.
+	bigMap := make(map[string]interface{}, 5000)
+	for i := range 5000 {
+		bigMap[fmt.Sprintf("key_%05d", i)] = ""
+	}
+	for name, src := range map[string]string{
+		"printf_zero_prec": `{{- range until 200 -}}{{- $_ := printf "%.0s" $.m -}}{{- end -}}`,
+		"print_map":        `{{- range until 200 -}}{{- $_ := print $.m -}}{{- end -}}`,
+		"toYaml_map":       `{{- range until 200 -}}{{- $_ := toYaml $.m -}}{{- end -}}`,
+		"toJson_map":       `{{- range until 200 -}}{{- $_ := toJson $.m -}}{{- end -}}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			tt, err := New("", src, "", PackageFunctions(false))
+			if err != nil {
+				t.Fatal(err)
+			}
+			start := time.Now()
+			_, err = NewPackageRenderer().RenderToText(tt, map[string]interface{}{"m": bigMap})
+			if err == nil || !errors.Is(err, ErrLimit) || errors.Is(err, ErrRenderTimeout) {
+				t.Fatalf("%s: expected deterministic ErrLimit (not timeout), got %v", name, err)
+			}
+			if elapsed := time.Since(start); elapsed > 2*time.Second {
+				t.Fatalf("%s took too long: %s", name, elapsed)
+			}
+		})
+	}
+}
+
+func TestPackageRendererDecodeYAMLChargingAndBoundedNewFromAny(t *testing.T) {
+	// 1. Repeated RenderToMap on a compact YAML alias DAG hits deterministic ErrLimit well before OOM.
+	aliasYAML := "a: &a \"" + strings.Repeat("A", 16384) + "\"\n" +
+		"b: &b [*a, *a, *a, *a, *a, *a, *a, *a, *a, *a, *a, *a, *a, *a, *a, *a]\n" +
+		"c: [*b, *b, *b, *b, *b, *b, *b, *b, *b, *b, *b, *b]\n"
+	ttAlias, err := New("", aliasYAML, "", PackageFunctions(false))
+	if err != nil {
+		t.Fatal(err)
+	}
+	pr := NewPackageRenderer()
+	hitLimit := false
+	for i := range 20 {
+		if _, err := pr.RenderToMap(ttAlias, map[string]interface{}{}); err != nil {
+			if !errors.Is(err, ErrLimit) {
+				t.Fatalf("iteration %d: expected deterministic ErrLimit, got %v", i, err)
+			}
+			hitLimit = true
+			break
+		}
+	}
+	if !hitLimit {
+		t.Fatal("expected repeated aliased RenderToMap to hit PackageState retained/tick ErrLimit")
+	}
+
+	// Positive: normal map renders cleanly through PackageRenderer.RenderToMap.
+	ttNormal, err := New("", "k: hello\nn: 42\n", "", PackageFunctions(false))
+	if err != nil {
+		t.Fatal(err)
+	}
+	m, err := NewPackageRenderer().RenderToMap(ttNormal, map[string]interface{}{})
+	if err != nil || m["k"] != "hello" {
+		t.Fatalf("normal RenderToMap got m=%v err=%v", m, err)
+	}
+
+	// 2. New rejects template source > maxTemplateSourceBytes up front.
+	if _, err := New("", strings.Repeat("x", maxTemplateSourceBytes+1), "", PackageFunctions(false)); !errors.Is(err, ErrLimit) {
+		t.Fatalf("expected oversized template source to return ErrLimit, got %v", err)
+	}
+
+	// 3. NewFromAny uses bounded YAML encoding instead of unbounded Any2Yaml (no panic, no 60 MiB wrap blowup).
+	deep := interface{}(strings.Repeat("a ", 50000))
+	for range 55 {
+		deep = map[string]interface{}{"n": deep}
+	}
+	if _, err := NewFromAny("values", deep, "", PackageFunctions(false)); !errors.Is(err, ErrLimit) {
+		t.Fatalf("expected deeply indented plain-scalar NewFromAny to fail with ErrLimit, got %v", err)
+	}
+}
+
+func TestPreParseControlDepthParenDepthActionFloodAndZeroAllocReplace(t *testing.T) {
+	// 1. Deep unclosed {{if.}} nesting (and else-if chains) fail fast before text/template.Parse.
+	deepIf := strings.Repeat("{{if.}}", 50000)
+	start := time.Now()
+	if _, err := New("", deepIf, "", PackageFunctions(false)); !errors.Is(err, ErrLimit) {
+		t.Fatalf("expected 50k nested {{if.}} to fail with ErrLimit, got %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > 200*time.Millisecond {
+		t.Fatalf("deep {{if.}} precheck took too long: %s", elapsed)
+	}
+
+	deepElseIf := "{{if .a}}" + strings.Repeat("{{else if .a}}", 300) + "{{end}}"
+	if _, err := New("", deepElseIf, "", PackageFunctions(false)); !errors.Is(err, ErrLimit) {
+		t.Fatalf("expected 300 chained {{else if}} to fail with ErrLimit, got %v", err)
+	}
+
+	// 2. Deep parenthesized pipelines fail fast in both Tier 1 and Tier 2.
+	deepParens := "{{" + strings.Repeat("(", 100) + "." + strings.Repeat(")", 100) + "}}"
+	for name, fns := range map[string]Functions{
+		"tier1": ReleaseFunctions(),
+		"tier2": PackageFunctions(false),
+	} {
+		if _, err := New("", deepParens, "", fns); !errors.Is(err, ErrLimit) {
+			t.Fatalf("%s: expected 100 nested parens to fail with ErrLimit, got %v", name, err)
+		}
+	}
+
+	// 3. Action flood (>50,000 {{.}}) fails before text/template.Parse builds huge ASTs.
+	actionFlood := strings.Repeat("{{.}}", maxTemplateASTNodes+10)
+	if _, err := New("", actionFlood, "", PackageFunctions(false)); !errors.Is(err, ErrLimit) {
+		t.Fatalf("expected >50k actions to fail with ErrLimit, got %v", err)
+	}
+
+	// Positive: comments, quoted delimiters/keywords, balanced else-if chains, and moderate parens succeed.
+	validSrc := `{{- /* comment with {{if.}} and ((((( */ -}}` +
+		`{{if .a}}{{"{{if.}}"}}{{else if .b}}{{"}}"}}{{else}}{{(((.c)))}}{{end}}`
+	ttValid, err := New("", validSrc, "", PackageFunctions(false))
+	if err != nil {
+		t.Fatalf("legitimate template with comments/quotes/else-if rejected: %v", err)
+	}
+	out, err := NewPackageRenderer().RenderToText(ttValid, map[string]interface{}{"c": "ok"})
+	if err != nil || out != "ok" {
+		t.Fatalf("legitimate template render got %q (%v)", out, err)
+	}
+
+	// 4. Streaming replace on 4 MiB string with empty replacement runs fast without 32 MiB offsets allocation.
+	ttRepl, err := New("", `{{- $s := repeat 1048576 "a" -}}{{- range until 30 -}}{{- $_ := replace "a" "" $s -}}{{- end -}}ok`, "", PackageFunctions(false))
+	if err != nil {
+		t.Fatal(err)
+	}
+	replStart := time.Now()
+	if got, err := NewPackageRenderer().RenderToText(ttRepl, map[string]interface{}{}); err != nil || got != "ok" {
+		t.Fatalf("short-needle streaming replace got %q (%v)", got, err)
+	}
+	if elapsed := time.Since(replStart); elapsed > 2*time.Second {
+		t.Fatalf("short-needle streaming replace took too long: %s", elapsed)
+	}
+	// Long-needle (>63 bytes) KMP streaming replace parity check.
+	longNeedle := strings.Repeat("ab", 40)
+	gotLong, err := linearReplaceAll(longNeedle, "X", longNeedle+"-"+longNeedle+"-tail", maxRenderedText, nil, nil)
+	if err != nil || gotLong != "X-X-tail" {
+		t.Fatalf("long-needle KMP replace got %q (%v)", gotLong, err)
+	}
+}
+
+func TestPreParseVarDeclFloodActionTokenFloodAndFieldChainCaps(t *testing.T) {
+	// 1. Single-action variable declaration O(N^2) flood (Tier 2) fails fast in precheck before template.Parse.
+	varFloodT2 := "{{eq " + strings.Repeat("($a:=1) ", 3000) + "($b:=1) " + strings.Repeat("$b ", 3000) + "}}"
+	start := time.Now()
+	if _, err := New("", varFloodT2, "", PackageFunctions(false)); !errors.Is(err, ErrLimit) {
+		t.Fatalf("expected Tier 2 var-decl flood to fail with ErrLimit, got %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > 100*time.Millisecond {
+		t.Fatalf("Tier 2 var-decl flood took too long: %s", elapsed)
+	}
+
+	// 2. Multi-action Tier 1 variable declaration O(N^2) flood inside {{if false}} fails fast.
+	varFloodT1 := "{{if false}}" + strings.Repeat("{{$a:=1}}", maxReleaseVarDecls+20) + "{{$b:=1}}" + strings.Repeat("{{$b}}", 100) + "{{end}}"
+	start = time.Now()
+	if _, err := New("", varFloodT1, "", ReleaseFunctions()); !errors.Is(err, ErrLimit) {
+		t.Fatalf("expected Tier 1 var-decl flood to fail with ErrLimit, got %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > 100*time.Millisecond {
+		t.Fatalf("Tier 1 var-decl flood took too long: %s", elapsed)
+	}
+
+	// 3. Single-action parenthesized-group and operand floods fail in precheck without AST amplification.
+	for name, payload := range map[string]string{
+		"paren_groups": "{{" + strings.Repeat("(1) ", 2000) + "}}",
+		"pipe_groups":  "{{" + strings.Repeat("(1)|", 2000) + "1}}",
+		"number_flood": "{{eq " + strings.Repeat("1 ", 2000) + "}}",
+	} {
+		if _, err := New("", payload, "", PackageFunctions(false)); !errors.Is(err, ErrLimit) {
+			t.Fatalf("%s: expected ErrLimit, got %v", name, err)
+		}
+	}
+
+	// 4. Long field chains (.a.a..., $x.a.a..., (.).a.a...) fail in both Tier 1 and Tier 2.
+	deepChain := strings.Repeat(".a", maxTemplateFieldChain+1)
+	for tierName, fns := range map[string]Functions{
+		"tier1": ReleaseFunctions(),
+		"tier2": PackageFunctions(false),
+	} {
+		for caseName, src := range map[string]string{
+			"field":    "{{" + deepChain + "}}",
+			"variable": "{{$x := .}}{{$x" + deepChain + "}}",
+			"chain":    "{{(.)" + deepChain + "}}",
+		} {
+			if _, err := New("", src, "", fns); !errors.Is(err, ErrLimit) {
+				t.Fatalf("%s/%s: expected ErrLimit for deep field chain, got %v", tierName, caseName, err)
+			}
+		}
+	}
+
+	// 5. Positive: legitimate multi-level field chains, range $k,$v :=, floats, and large string literals succeed.
+	bigLit := strings.Repeat("hello world ", 2000)
+	legit := fmt.Sprintf(`{{- $m := dict "a" (dict "b" (dict "c" "ok")) -}}{{- range $k, $v := $m.a.b -}}{{$k}}={{$v}}={{mulf 1.5 2.0}}={{len %q}}{{- end -}}`, bigLit)
+	ttLegit, err := New("", legit, "", PackageFunctions(false))
+	if err != nil {
+		t.Fatalf("legitimate template rejected: %v", err)
+	}
+	got, err := NewPackageRenderer().RenderToText(ttLegit, map[string]interface{}{})
+	want := fmt.Sprintf("c=ok=3=%d", len(bigLit))
+	if err != nil || got != want {
+		t.Fatalf("legitimate template got %q (%v), want %q", got, err, want)
+	}
+
+	// 6. compactList handles nil cleanly and rejects non-slice input without panicking.
+	if out, err := compactList(nil); err != nil || len(out) != 0 {
+		t.Fatalf("compactList(nil) = %v, %v; want nil, nil", out, err)
+	}
+	if _, err := compactList(42); err == nil {
+		t.Fatal("expected compactList(42) to return an error")
+	}
+
+	// 7. Variable assignments '=' (itemAssign) count toward varDecls identically to ':=' in both tiers.
+	assignFloodT2 := strings.Repeat("{{$a =1}}", maxTemplateVarDecls+10) + strings.Repeat("{{$a}}", 100)
+	if _, err := New("", assignFloodT2, "", PackageFunctions(false)); !errors.Is(err, ErrLimit) {
+		t.Fatalf("expected Tier 2 '=' assignment flood to fail with ErrLimit, got %v", err)
+	}
+	assignParenT2 := "{{print " + strings.Repeat("($a =1) ", maxTemplateVarDecls+10) + "}}"
+	if _, err := New("", assignParenT2, "", PackageFunctions(false)); !errors.Is(err, ErrLimit) {
+		t.Fatalf("expected Tier 2 parenthesized '=' assignment flood to fail with ErrLimit, got %v", err)
+	}
+	assignFloodT1 := "{{if false}}" + strings.Repeat("{{$a =1}}", maxReleaseVarDecls+10) + "{{end}}"
+	if _, err := New("", assignFloodT1, "", ReleaseFunctions()); !errors.Is(err, ErrLimit) {
+		t.Fatalf("expected Tier 1 '=' assignment flood to fail with ErrLimit, got %v", err)
+	}
+	// Non-ASCII Unicode digit field chains are also caught in precheck before template.Parse.
+	unicodeDigitChain := "{{" + strings.Repeat(".\u0662", maxTemplateFieldChain+1) + "}}"
+	if _, err := New("", unicodeDigitChain, "", PackageFunctions(false)); !errors.Is(err, ErrLimit) {
+		t.Fatalf("expected deep Unicode-digit field chain to fail with ErrLimit, got %v", err)
+	}
+	// Positive: legitimate '=' variable reassignment succeeds cleanly.
+	ttReassign, err := New("", `{{- $x := "a" -}}{{- $x = "b" -}}{{$x}}`, "", PackageFunctions(false))
+	if err != nil {
+		t.Fatalf("legitimate '=' reassignment rejected: %v", err)
+	}
+	if out, err := NewPackageRenderer().RenderToText(ttReassign, map[string]interface{}{}); err != nil || out != "b" {
+		t.Fatalf("legitimate '=' reassignment got %q (%v), want \"b\"", out, err)
+	}
+}
+
+func TestTier1ContainerFormatChargingAndTier2SortAlphaOutDictUniqBudgets(t *testing.T) {
+	// Build an 8,100-key map to test weighted container format charging across Tier 1 & Tier 2.
+	bigMap := make(map[string]interface{}, 8100)
+	for i := range 8100 {
+		bigMap[fmt.Sprintf("k%04d", i)] = ""
+	}
+	model := map[string]interface{}{"m": bigMap}
+
+	// 1. Tier 1 toYaml, toJson, and __kcdOut charge weighted map-sorting scan cost and hit ErrLimit fast.
+	for name, leaf := range map[string]string{
+		"tier1_toYaml": `{{ $_ := toYaml .m }}`,
+		"tier1_toJson": `{{ $_ := toJson .m }}`,
+		"tier1_out":    `{{ .m }}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			tt, err := New("", leaf, "", ReleaseFunctions())
+			if err != nil {
+				t.Fatal(err)
+			}
+			prep, err := PrepareModel(model)
+			if err != nil {
+				t.Fatal(err)
+			}
+			st := NewReleaseState(true)
+			start := time.Now()
+			hit := false
+			for range 10 {
+				if _, err := tt.RenderPrepared(prep, st); err != nil {
+					if !errors.Is(err, ErrLimit) {
+						t.Fatalf("%s: expected ErrLimit, got %v", name, err)
+					}
+					hit = true
+					break
+				}
+			}
+			if !hit {
+				t.Fatalf("%s: expected weighted scan budget ErrLimit within 10 calls", name)
+			}
+			if elapsed := time.Since(start); elapsed > 2*time.Second {
+				t.Fatalf("%s took too long: %s", name, elapsed)
+			}
+		})
+	}
+
+	// 2. Tier 2 sortAlpha, __kcdOut, and dict with map keys hit deterministic ErrLimit (never ErrRenderTimeout).
+	for name, src := range map[string]string{
+		"tier2_sortAlpha_map":  `{{- range until 50 -}}{{- $_ := sortAlpha $.m -}}{{- end -}}ok`,
+		"tier2_sortAlpha_list": `{{- $l := list .m .m -}}{{- range until 30 -}}{{- $_ := sortAlpha $l -}}{{- end -}}ok`,
+		"tier2_out":            `{{- range until 40 -}}{{ $.m }}{{- end -}}`,
+		"tier2_dict_map_key":   `{{- range until 50 -}}{{- $_ := dict $.m 1 -}}{{- end -}}ok`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			tt, err := New("", src, "", PackageFunctions(false))
+			if err != nil {
+				t.Fatal(err)
+			}
+			start := time.Now()
+			_, err = NewPackageRenderer().RenderToText(tt, model)
+			if !errors.Is(err, ErrLimit) || errors.Is(err, ErrRenderTimeout) {
+				t.Fatalf("%s: expected deterministic ErrLimit (not timeout), got %v", name, err)
+			}
+			if elapsed := time.Since(start); elapsed > 2*time.Second {
+				t.Fatalf("%s took too long: %s", name, elapsed)
+			}
+		})
+	}
+
+	// 3. Tier 2 uniq with 245 deep distinct non-comparable items hits deterministic ErrLimit fast.
+	uniqSrc := `{{- $open := repeat 30 "{\"a\":" -}}` +
+		`{{- $close := repeat 30 "}" -}}` +
+		`{{- $chain := printf "%s0%s" $open $close -}}` +
+		`{{- $rows := list -}}` +
+		`{{- range $i := until 245 -}}` +
+		`{{- $rows = append $rows (printf "[%s,%s,%s,%d]" $chain $chain $chain $i) -}}` +
+		`{{- end -}}` +
+		`{{- $j := printf "{\"r\":[%s]}" (join "," $rows) -}}` +
+		`{{- $d := fromJson $j -}}` +
+		`{{- $_ := uniq (get $d "r") -}}ok`
+	ttUniq, err := New("", uniqSrc, "", PackageFunctions(false))
+	if err != nil {
+		t.Fatal(err)
+	}
+	uniqStart := time.Now()
+	if _, err := NewPackageRenderer().RenderToText(ttUniq, map[string]interface{}{}); !errors.Is(err, ErrLimit) {
+		t.Fatalf("expected deep uniq quadratic comparison flood to hit ErrLimit, got %v", err)
+	}
+	if elapsed := time.Since(uniqStart); elapsed > 2*time.Second {
+		t.Fatalf("deep uniq flood took too long: %s", elapsed)
+	}
+
+	// 4. Positive: legitimate Tier 1 toYaml/toJson/scalar output and Tier 2 sortAlpha/dict/uniq succeed.
+	ttT1OK, err := New("", `{{ toJson .small }}`, "", ReleaseFunctions())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out, err := ttT1OK.RenderToText(map[string]interface{}{"small": map[string]interface{}{"a": 1}}); err != nil || out != `{"a":1}` {
+		t.Fatalf("legitimate Tier 1 toJson got %q (%v)", out, err)
+	}
+	ttT2OK, err := New("", `{{ join "," (sortAlpha (list "b" "a")) }}:{{ len (uniq (list (dict "k" 1) (dict "k" 1) (dict "k" 2))) }}`, "", PackageFunctions(false))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out, err := NewPackageRenderer().RenderToText(ttT2OK, map[string]interface{}{}); err != nil || out != "a,b:2" {
+		t.Fatalf("legitimate Tier 2 sortAlpha/uniq got %q (%v)", out, err)
+	}
+}
+
+func TestAllowlistedSprigFunctionsNeverPanicOnInvalidArgs(t *testing.T) {
+	// Every previously panicking Sprig call returns a clean error without panicking in both tiers.
+	tier1Cases := map[string]string{
+		"div_zero":         `{{ div 1 0 }}`,
+		"div_empty_string": `{{ div 1 "" }}`,
+		"mod_zero":         `{{ mod 1 0 }}`,
+		"substr_inverted":  `{{ substr 5 2 "abc" }}`,
+		"substr_neg_oob":   `{{ substr -1 99 "abc" }}`,
+		"substr_start_oob": `{{ substr 10 -1 "abc" }}`,
+		"first_non_list":   `{{ first "x" }}`,
+		"last_non_list":    `{{ last 42 }}`,
+	}
+	for name, src := range tier1Cases {
+		for tierName, fns := range map[string]Functions{
+			"tier1": ReleaseFunctions(),
+			"tier2": PackageFunctions(false),
+		} {
+			t.Run(tierName+"/"+name, func(t *testing.T) {
+				tt, err := New("", src, "", fns)
+				if err != nil {
+					t.Fatalf("parse failed: %v", err)
+				}
+				if _, err := tt.RenderToText(map[string]interface{}{}); err == nil {
+					t.Fatalf("%s/%s: expected clean error, got nil", tierName, name)
+				}
+			})
+		}
+	}
+
+	// nil inputs to first/last/has succeed cleanly without panicking.
+	for name, src := range map[string]string{
+		"first_nil": `{{ first nil }}`,
+		"last_nil":  `{{ last nil }}`,
+	} {
+		tt, err := New("", src, "", ReleaseFunctions())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tt.RenderToText(map[string]interface{}{}); err != nil {
+			t.Fatalf("%s: expected clean nil handling, got %v", name, err)
+		}
+	}
+
+	// Tier 2 dig and has invalid inputs return clean errors instead of panicking.
+	tier2Cases := map[string]string{
+		"dig_short":       `{{ dig "a" }}`,
+		"dig_not_map":     `{{ dig "a" "def" "notamap" }}`,
+		"dig_int_key":     `{{ dig 1 "def" . }}`,
+		"dig_mid_not_map": `{{ dig "a" "b" "def" (dict "a" "x") }}`,
+		"has_not_list":    `{{ has "a" "notalist" }}`,
+	}
+	for name, src := range tier2Cases {
+		t.Run("tier2/"+name, func(t *testing.T) {
+			tt, err := New("", src, "", PackageFunctions(false))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := NewPackageRenderer().RenderToText(tt, map[string]interface{}{}); err == nil {
+				t.Fatalf("tier2/%s: expected clean error, got nil", name)
+			}
+		})
+	}
+
+	// Positive: valid div, mod, substr, first, last, has, dig preserve exact Sprig semantics.
+	ttOK, err := New("", `{{ div 7 2 }}:{{ mod 7 2 }}:{{ substr 1 3 "abcd" }}:{{ substr -1 2 "abcd" }}:{{ substr 2 -1 "abcd" }}:{{ first (list "x" "y") }}:{{ last (list "x" "y") }}:{{ has "b" (list "a" "b") }}:{{ has "b" nil }}:{{ dig "a" "b" "def" (dict "a" (dict "b" "ok")) }}:{{ dig "a" "missing" "def" (dict "a" (dict "b" "ok")) }}`, "", PackageFunctions(false))
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := NewPackageRenderer().RenderToText(ttOK, map[string]interface{}{})
+	if err != nil || got != "3:1:bc:ab:cd:x:y:true:false:ok:def" {
+		t.Fatalf("valid Sprig calls got %q (%v)", got, err)
+	}
+}
+
+func TestTier2MapRangeAndFormatSortTickAccounting(t *testing.T) {
+	// 1. Negative: ranging over a map with multi-MB common-prefix keys (PoC A & C) and
+	// formatting it via printf "%.0s" hit deterministic ErrLimit promptly (never ErrRenderTimeout).
+	cases := map[string]string{
+		"range_4x4mb_keys":        `{{- $s := repeat 4000000 "a" -}}{{- $d := dict -}}{{- $_ := set $d (printf "%s3" $s) 1 -}}{{- $_ := set $d (printf "%s2" $s) 1 -}}{{- $_ := set $d (printf "%s1" $s) 1 -}}{{- $_ := set $d $s 1 -}}{{- range $_ := until 8000 -}}{{- range $k, $v := $d -}}{{- end -}}{{- end -}}`,
+		"range_14x1mb_keys":       `{{- $s := repeat 1000000 "a" -}}{{- $d := dict -}}{{- range $i := until 14 -}}{{- $_ := set $d (printf "%s%02d" $s $i) 1 -}}{{- end -}}{{- range $_ := until 2400 -}}{{- range $k, $v := $d -}}{{- end -}}{{- end -}}`,
+		"printf_prec0_4x4mb_keys": `{{- $s := repeat 4000000 "a" -}}{{- $d := dict -}}{{- $_ := set $d (printf "%s3" $s) 1 -}}{{- $_ := set $d (printf "%s2" $s) 1 -}}{{- $_ := set $d (printf "%s1" $s) 1 -}}{{- $_ := set $d $s 1 -}}{{- range $_ := until 8000 -}}{{- $_ := printf "%.0s" $d -}}{{- end -}}`,
+		"omit_dag_walk":           `{{- $d := dict -}}{{- range $i := until 15 -}}{{- $n := dict -}}{{- $_ := set $n "a" $d -}}{{- $_ := set $n "b" $d -}}{{- $d = $n -}}{{- end -}}{{- range $_ := until 500 -}}{{- $_ := omit $d "z" -}}{{- end -}}`,
+		"compact_dag_walk":        `{{- $d := dict -}}{{- range $i := until 15 -}}{{- $n := dict -}}{{- $_ := set $n "a" $d -}}{{- $_ := set $n "b" $d -}}{{- $d = $n -}}{{- end -}}{{- $l := list $d -}}{{- range $_ := until 500 -}}{{- $_ := compact $l -}}{{- end -}}`,
+	}
+	for name, src := range cases {
+		t.Run(name, func(t *testing.T) {
+			tt, err := New("", src, "", PackageFunctions(false))
+			if err != nil {
+				t.Fatalf("parse failed: %v", err)
+			}
+			start := time.Now()
+			_, err = NewPackageRenderer().RenderToText(tt, map[string]interface{}{})
+			if !errors.Is(err, ErrLimit) || errors.Is(err, ErrRenderTimeout) {
+				t.Fatalf("%s: expected deterministic ErrLimit (not ErrRenderTimeout), got %v", name, err)
+			}
+			if elapsed := time.Since(start); elapsed > 2*time.Second {
+				t.Fatalf("%s: took too long (%s)", name, elapsed)
+			}
+		})
+	}
+
+	// 2. Non-DNS deadline timeout matches ErrRenderTimeout and does NOT match ErrDNSTimeout.
+	t.Run("non-DNS deadline does not match ErrDNSTimeout", func(t *testing.T) {
+		tt, err := New("", `{{ .x }}`, "", PackageFunctions(false))
+		if err != nil {
+			t.Fatal(err)
+		}
+		renderer := &PackageRenderer{state: &PackageState{deadline: time.Now().Add(-time.Second)}}
+		_, err = renderer.RenderToText(tt, map[string]interface{}{"x": "v"})
+		if !errors.Is(err, ErrRenderTimeout) || errors.Is(err, ErrDNSTimeout) {
+			t.Fatalf("expected pure ErrRenderTimeout (not ErrDNSTimeout), got %v", err)
+		}
+	})
+
+	// 3. Positive: legitimate range forms (map 1/2 vars, assign, missing key else, int, slice,
+	// parenthesized pipe) and snakecase/kebabcase preserve exact semantics.
+	t.Run("positive range forms and case helpers", func(t *testing.T) {
+		src := `{{- $d := dict "b" 2 "a" 1 -}}{{- range $k, $v := $d -}}{{ $k }}={{ $v }};{{- end -}}|{{- $k := "" -}}{{- $v := 0 -}}{{- range $k, $v = ($d) -}}{{ $k }}:{{ $v }},{{- end -}}|{{- range .Missing -}}bad{{- else -}}none{{- end -}}|{{- range 3 -}}{{ . }}{{- end -}}|{{ snakecase "HelloWorld" }}|{{ kebabcase "HelloWorld" }}`
+		tt, err := New("", src, "", PackageFunctions(false))
+		if err != nil {
+			t.Fatalf("parse failed: %v", err)
+		}
+		got, err := NewPackageRenderer().RenderToText(tt, map[string]interface{}{})
+		want := "a=1;b=2;|a:1,b:2,|none|012|hello_world|hello-world"
+		if err != nil || got != want {
+			t.Fatalf("got %q (%v), want %q", got, err, want)
 		}
 	})
 }

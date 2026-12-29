@@ -136,12 +136,18 @@ func (r *ClaimReconciler) bindingError(ctx context.Context, claim *kv1alpha1.Cla
 	}
 	values := make(map[string]interface{})
 	if raw := connection.GetValuesRaw(); raw != nil {
+		if len(raw) > MaxConnectionValuesBytes || misc.CheckJSONBounds(raw, MaxCRDJSONDepth, MaxCRDJSONNodes) != nil {
+			return fmt.Sprintf("the values of connection '%s' exceed safe parsing bounds", name), nil
+		}
 		if yaml.UnmarshalStrict(raw, &values) != nil {
 			return fmt.Sprintf("the values of connection '%s' are not a map", name), nil
 		}
 	}
 	requirements := make(map[string]interface{})
 	if claim.Spec.Requirements != nil {
+		if len(claim.Spec.Requirements.Raw) > MaxContextRawBytes || misc.CheckJSONBounds(claim.Spec.Requirements.Raw, MaxCRDJSONDepth, MaxCRDJSONNodes) != nil {
+			return "the requirements exceed safe parsing bounds", nil
+		}
 		if yaml.UnmarshalStrict(claim.Spec.Requirements.Raw, &requirements) != nil {
 			return "the requirements are not a map", nil
 		}

@@ -51,6 +51,7 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 )
 
@@ -89,6 +90,42 @@ type ReleaseReconciler struct {
 	SeedRoleStore   bool
 	roleStoreSeedMu sync.Mutex
 	roleStoreSeeded bool
+	// SeedConfigStore enables lazy one-time ConfigStore resynchronization from the synced
+	// informer cache on the first Reconcile (after cache sync and leader election) so Config
+	// deletions or edits during startup or standby failover take effect immediately.
+	SeedConfigStore   bool
+	MyPodNamespace    string
+	ConfigPublished   chan<- event.GenericEvent
+	configStoreSeedMu sync.Mutex
+	configStoreSeeded bool
+}
+
+func (r *ReleaseReconciler) seedConfigStoreOnce(ctx context.Context) error {
+	if !r.SeedConfigStore || r.ConfigStore == nil || r.Client == nil || r.MyPodNamespace == "" {
+		return nil
+	}
+	r.configStoreSeedMu.Lock()
+	defer r.configStoreSeedMu.Unlock()
+	if r.configStoreSeeded {
+		return nil
+	}
+	configs := &kv1alpha1.ConfigList{}
+	if err := r.List(ctx, configs, client.InNamespace(r.MyPodNamespace)); err != nil {
+		return fmt.Errorf("could not sync config store from Config cache: %s", apiError(err))
+	}
+	prevVersion := r.ConfigStore.Version()
+	if err := r.ConfigStore.AddConfigs(configs, r.MyPodNamespace); err != nil {
+		return err
+	}
+	r.configStoreSeeded = true
+	if r.ConfigPublished != nil && r.ConfigStore.Version() != prevVersion {
+		select {
+		case r.ConfigPublished <- event.GenericEvent{Object: &kv1alpha1.Config{
+			ObjectMeta: metav1.ObjectMeta{Namespace: r.MyPodNamespace, Name: "resync"}}}:
+		default:
+		}
+	}
+	return nil
 }
 
 func (r *ReleaseReconciler) seedRoleStoreOnce(ctx context.Context) error {
@@ -222,6 +259,47 @@ func atPlace(place string, rErr ReconcileError) ReconcileError {
 // +kubebuilder:rbac:groups=kubocd.kubotal.io,resources=releases/finalizers,verbs=update
 // +kubebuilder:rbac:groups="",resources=events,verbs=create;patch
 
+func (r *ReleaseReconciler) validateReleaseSpecInputs(release *kv1alpha1.Release) ReconcileError {
+	if err := release.Spec.ValidateDurations(); err != nil {
+		return NewReconcileError(err, true, "InvalidDuration")
+	}
+	if len(release.Spec.Contexts) > MaxReleaseContexts {
+		return NewReconcileError(
+			fmt.Errorf("spec.contexts exceeds maximum of %d entries", MaxReleaseContexts),
+			true, "TooManyContexts")
+	}
+	if err := rolestore.ValidateRoleList("spec.roles", release.Spec.Roles, rolestore.MaxReleaseRoles); err != nil {
+		return NewReconcileError(err, true, "InvalidRoles")
+	}
+	if err := rolestore.ValidateRoleList("spec.dependencies", release.Spec.Dependencies, rolestore.MaxReleaseDependencies); err != nil {
+		return NewReconcileError(err, true, "InvalidDependencies")
+	}
+	if err := ValidateOutputAllowedNamespacesSyntax(release); err != nil {
+		return NewReconcileError(err, true, "InvalidOutputAllowedNamespaces")
+	}
+	if !r.ConnectionsGate && len(release.Spec.OutputAllowedNamespaces) > 0 {
+		return NewReconcileError(
+			errors.New("spec.outputAllowedNamespaces requires the connections feature gate to be enabled"),
+			true, "ConnectionsGateDisabled")
+	}
+	for _, ovr := range release.Spec.ModuleOverrides {
+		if ovr.SpecPatch == nil {
+			continue
+		}
+		if len(ovr.SpecPatch.Raw) > MaxSpecPatchRawBytes {
+			return NewReconcileError(
+				fmt.Errorf("moduleOverrides specPatch for module '%s' exceeds maximum size of %d bytes", ovr.Module, MaxSpecPatchRawBytes),
+				true, "InvalidSpecPatch")
+		}
+		if err := misc.CheckJSONBounds(ovr.SpecPatch.Raw, MaxCRDJSONDepth, MaxCRDJSONNodes); err != nil {
+			return NewReconcileError(
+				fmt.Errorf("moduleOverrides specPatch for module '%s' %w", ovr.Module, err),
+				true, "InvalidSpecPatch")
+		}
+	}
+	return nil
+}
+
 // Reconcile is part of the main kubernetes reconciliation loop which aims to
 // move the current state of the cluster closer to the desired state.
 // For more details, check Reconcile and its Result here:
@@ -236,6 +314,9 @@ func (r *ReleaseReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 }
 
 func (r *ReleaseReconciler) reconcile2(ctx context.Context, req ctrl.Request, logger logr.Logger) (ctrl.Result, error) {
+	if err := r.seedConfigStoreOnce(ctx); err != nil {
+		return ctrl.Result{}, err
+	}
 	if err := r.seedRoleStoreOnce(ctx); err != nil {
 		return ctrl.Result{}, err
 	}
@@ -300,6 +381,12 @@ func (r *ReleaseReconciler) reconcile2(ctx context.Context, req ctrl.Request, lo
 		r.Event(op.release, "Warning", "DebugDumpsDisabled", "Debug dumps are disabled by controller configuration")
 	}
 
+	// Capture the prior protection snapshot before clearing stale markers on generation bumps
+	// so suspended Releases pinned to an active served revision can restore fail-safe protection.
+	prevProtected := release.Status.Protected
+	prevPrintProtected := release.Status.PrintProtected
+	prevProtectedRevision := release.Status.ProtectedRevision
+
 	// Clear stale package protection markers whenever a new spec generation has not been
 	// evaluated yet so early returns cannot leave an outdated "-" paired with the new generation.
 	if release.DeletionTimestamp.IsZero() && release.Generation != release.Status.ProtectedGeneration &&
@@ -334,24 +421,30 @@ func (r *ReleaseReconciler) reconcile2(ctx context.Context, req ctrl.Request, lo
 		return ctrl.Result{}, nil
 	}
 
-	// Sync output Connection grants before deletion, finalizer, validation, Suspended, or WAIT_*
-	// returns so revocations and drift corrections propagate immediately, including while a
-	// terminating Release is waiting on child finalizers.
+	// Sync output Connection grants, OCIRepository policy, and executionIdentity before
+	// deletion, finalizer, validation, Suspended, or WAIT_* returns so revocations and drift
+	// corrections propagate immediately without one transient error blocking sibling guards.
+	var earlySyncErr ReconcileError
 	if reconcileError := r.syncOwnedOutputConnectionGrants(op); reconcileError != nil {
-		return r.reportError(op, reconcileError, forceUpdate)
+		earlySyncErr = reconcileError
 	}
-
-	if reconcileError := r.syncOwnedOciRepositoryPolicy(op); reconcileError != nil {
-		return r.reportError(op, reconcileError, forceUpdate)
+	if reconcileError := r.syncOwnedOciRepositoryPolicy(op); reconcileError != nil && earlySyncErr == nil {
+		earlySyncErr = reconcileError
 	}
-
 	if !release.DeletionTimestamp.IsZero() {
-		r.RoleStore.UnRegisterRelease(req.NamespacedName)
+		if earlySyncErr != nil {
+			return r.reportError(op, earlySyncErr, forceUpdate)
+		}
+		if r.RoleStore != nil {
+			r.RoleStore.UnRegisterRelease(req.NamespacedName)
+		}
 		return r.reconcileDelete(op, helmRepositoryFolder, metaFolder, forceUpdate)
 	}
-
-	if reconcileError := r.syncOwnedHelmReleaseExecutionIdentity(op); reconcileError != nil {
-		return r.reportError(op, reconcileError, forceUpdate)
+	if reconcileError := r.syncOwnedHelmReleaseExecutionIdentity(op); reconcileError != nil && earlySyncErr == nil {
+		earlySyncErr = reconcileError
+	}
+	if earlySyncErr != nil {
+		return r.reportError(op, earlySyncErr, forceUpdate)
 	}
 
 	// Not under deletion. Add a finalizer if not already set.
@@ -365,22 +458,9 @@ func (r *ReleaseReconciler) reconcile2(ctx context.Context, req ctrl.Request, lo
 		return ctrl.Result{}, nil // we reschedule, to avoid an 'object has been modified' on next status update
 	}
 
-	// Validate user durations, context bounds, and output allowlists before grooming and reconciliation
-	if err := release.Spec.ValidateDurations(); err != nil {
-		return r.reportError(op, NewReconcileError(err, true, "InvalidDuration"), forceUpdate)
-	}
-	if len(release.Spec.Contexts) > MaxReleaseContexts {
-		return r.reportError(op, NewReconcileError(
-			fmt.Errorf("spec.contexts exceeds maximum of %d entries", MaxReleaseContexts),
-			true, "TooManyContexts"), forceUpdate)
-	}
-	if err := ValidateOutputAllowedNamespacesSyntax(release); err != nil {
-		return r.reportError(op, NewReconcileError(err, true, "InvalidOutputAllowedNamespaces"), forceUpdate)
-	}
-	if !r.ConnectionsGate && len(release.Spec.OutputAllowedNamespaces) > 0 {
-		return r.reportError(op, NewReconcileError(
-			errors.New("spec.outputAllowedNamespaces requires the connections feature gate to be enabled"),
-			true, "ConnectionsGateDisabled"), forceUpdate)
+	// Validate user durations, context/role/dependency bounds, and output allowlists before reconciliation
+	if rerr := r.validateReleaseSpecInputs(release); rerr != nil {
+		return r.reportError(op, rerr, forceUpdate)
 	}
 	GroomRelease(release, logger, r.ConfigStore)
 
@@ -390,6 +470,10 @@ func (r *ReleaseReconciler) reconcile2(ctx context.Context, req ctrl.Request, lo
 		return r.reportError(op, reconcileError, forceUpdate)
 	}
 	if ociRepository == nil {
+		// If the companion HelmRepository is already Ready on an active revision while
+		// the next OCI revision is unavailable/broken, prune superseded digest dirs so
+		// a broken tag cannot pin 2x /works storage indefinitely.
+		r.pruneSupersededWhenHelmRepoReady(op, helmRepositoryFolder, metaFolder)
 		// set phase to WAIT_OCI
 		// No need to requeue, as we should be notified when the OCI repo status will change
 		return r.updateStatus(op, kv1alpha1.ReleasePhaseWaitOci, waitMessage, forceUpdate)
@@ -398,11 +482,49 @@ func (r *ReleaseReconciler) reconcile2(ctx context.Context, req ctrl.Request, lo
 	// ---------------------------------- Validate revision and stage/verify/publish before HelmRepository
 	ociArtifact := ociRepository.Status.Artifact
 	revision := ociArtifact.Revision
+	// When suspended after an active revision was already served, keep the served HelmRepository,
+	// published chart directory, metadata, and delete protection bound to the active frozen revision
+	// instead of staging or evaluating an unserved floating-tag revision.
+	if op.release.Spec.Suspended {
+		servedRev, servedErr := r.activeServedRevision(op, metaFolder)
+		if servedErr != nil {
+			return r.reportError(op, NewReconcileError(fmt.Errorf("failed to inspect served HelmRepository: %w", servedErr), false, "HelmRepository"), forceUpdate)
+		}
+		if servedRev != "" && servedRev != revision {
+			if protected, ok := r.resolveSuspendedProtection(
+				op, metaFolder, servedRev, prevProtected, prevPrintProtected, prevProtectedRevision,
+			); ok {
+				printProtected := misc.Ternary(protected, "X", "-")
+				if protected != op.release.Status.Protected ||
+					printProtected != op.release.Status.PrintProtected ||
+					op.release.Status.ProtectedGeneration != op.release.Generation ||
+					op.release.Status.ProtectedRevision != servedRev {
+					op.release.Status.Protected = protected
+					op.release.Status.PrintProtected = printProtected
+					op.release.Status.ProtectedGeneration = op.release.Generation
+					op.release.Status.ProtectedRevision = servedRev
+					forceUpdate = true
+				}
+			}
+			r.pruneSupersededWhenHelmRepoReady(op, helmRepositoryFolder, metaFolder)
+			return r.updateStatus(op, kv1alpha1.ReleasePhaseSuspended, "", forceUpdate)
+		}
+	}
 	if op.release.Status.ProtectedRevision != "" && op.release.Status.ProtectedRevision != revision {
-		op.release.Status.PrintProtected = ""
-		op.release.Status.ProtectedGeneration = 0
-		op.release.Status.ProtectedRevision = ""
-		forceUpdate = true
+		if op.release.Spec.Protected == nil {
+			// Durably clear cached package protection markers in etcd before staging or
+			// updating HelmRepository/HelmRelease on a same-generation floating-tag move.
+			if err := r.clearStaleProtection(
+				op, kv1alpha1.ReleasePhaseWaitHelmRepo, "Waiting for HelmRepository to serve updated package revision",
+			); err != nil {
+				return r.reportError(op, NewReconcileError(err, false, "StatusUpdateFailed"), forceUpdate)
+			}
+		} else {
+			op.release.Status.PrintProtected = ""
+			op.release.Status.ProtectedGeneration = 0
+			op.release.Status.ProtectedRevision = ""
+			forceUpdate = true
+		}
 	}
 	_, revisionDigest, err := kubopackage.ExtractRevisionDigest(revision)
 	if err != nil {
@@ -437,24 +559,20 @@ func (r *ReleaseReconciler) reconcile2(ctx context.Context, req ctrl.Request, lo
 	}
 
 	// ----------------------------------------------------------Setup our companion HelmRepository and wait its readiness
-	// When suspended after an active revision was already served, keep the existing HelmRepository and
-	// served chart digest untouched so frozen child HelmReleases stay reconcilable if a floating tag moves.
-	if !op.release.Spec.Suspended || !r.hasActiveDifferentServedRevision(op, metaFolder, revision) {
-		repoURLPath := path.Join(helmRepositoryPath, revisionDigest)
-		repoUrl := fmt.Sprintf("http://%s/%s", r.HelmRepoAdvAddr, repoURLPath)
-		helmRepository, waitMessage, reconcileError := r.handleHelmRepository(op, revision, repoUrl)
-		if reconcileError != nil {
-			return r.reportError(op, reconcileError, forceUpdate)
-		}
-		if helmRepository == nil {
-			// set phase to WAIT_HELM_REPO
-			// No need to requeue, as we should be notified when the Helm repo status will change
-			return r.updateStatus(op, kv1alpha1.ReleasePhaseWaitHelmRepo, waitMessage, forceUpdate)
-		}
-		// Record the actively served revision and prune older digest directories only after HelmRepository is ready.
-		if rerr := r.markServedRevisionAndPrune(helmRepositoryFolder, metaFolder, revision, revisionDigest); rerr != nil {
-			return r.reportError(op, rerr, forceUpdate)
-		}
+	repoURLPath := path.Join(helmRepositoryPath, revisionDigest)
+	repoUrl := fmt.Sprintf("http://%s/%s", r.HelmRepoAdvAddr, repoURLPath)
+	helmRepository, waitMessage, reconcileError := r.handleHelmRepository(op, revision, repoUrl)
+	if reconcileError != nil {
+		return r.reportError(op, reconcileError, forceUpdate)
+	}
+	if helmRepository == nil {
+		// set phase to WAIT_HELM_REPO
+		// No need to requeue, as we should be notified when the Helm repo status will change
+		return r.updateStatus(op, kv1alpha1.ReleasePhaseWaitHelmRepo, waitMessage, forceUpdate)
+	}
+	// Record the actively served revision and prune older digest directories only after HelmRepository is ready.
+	if rerr := r.markServedRevisionAndPrune(helmRepositoryFolder, metaFolder, revision, revisionDigest); rerr != nil {
+		return r.reportError(op, rerr, forceUpdate)
 	}
 
 	// ---------------------------------------------------------- Retrieve package from cache, or load from unserved meta
@@ -574,8 +692,7 @@ func (r *ReleaseReconciler) reconcile2(ctx context.Context, req ctrl.Request, lo
 		if errors.Is(err, kubopackage.ErrNamespaceBoundary) {
 			reason = "NamespaceBoundary"
 		}
-		fatal := !errors.Is(err, tmpl.ErrRenderTimeout)
-		return r.reportError(op, NewReconcileError(err, fatal, reason), forceUpdate)
+		return r.reportError(op, NewReconcileError(err, r.isRenderInputsErrorFatal(err), reason), forceUpdate)
 	}
 	if !r.ConnectionsGate {
 		if len(inputs) > 0 || len(op.pckContainer.ParamConnectionDecls) > 0 ||
@@ -601,16 +718,20 @@ func (r *ReleaseReconciler) reconcile2(ctx context.Context, req ctrl.Request, lo
 			return r.reportError(op, NewReconcileError(err, true, "ConnectionParameters"), forceUpdate)
 		}
 		inputs = append(inputs, generatedInputs...)
+		if len(inputs) > MaxWatchedInputConnections {
+			return r.reportError(op, NewReconcileError(
+				fmt.Errorf("package inputs exceed the maximum of %d entries", MaxWatchedInputConnections),
+				true, "InputTooLarge"), forceUpdate)
+		}
 		// --------------------------------- Create the claims, and generate the inputs of the bound ones
 		claimInputs, claimBindings, claimMessages, reconcileError := r.handleClaims(op, parameters, inputs)
 		if reconcileError != nil {
 			return r.reportError(op, reconcileError, forceUpdate)
 		}
 		if len(claimMessages) > 0 {
-			for _, message := range claimMessages {
-				r.Event(op.release, "Warning", "UnboundClaim", truncateStatusMessage(message))
-			}
-			r, err := r.updateStatus(op, kv1alpha1.ReleasePhaseWaitClaims, strings.Join(claimMessages, " - "), forceUpdate)
+			joined := truncateStatusMessage(strings.Join(claimMessages, " - "))
+			r.Event(op.release, "Warning", "UnboundClaim", joined)
+			r, err := r.updateStatus(op, kv1alpha1.ReleasePhaseWaitClaims, joined, forceUpdate)
 			if err != nil {
 				return ctrl.Result{}, err
 			}
@@ -674,13 +795,24 @@ func (r *ReleaseReconciler) reconcile2(ctx context.Context, req ctrl.Request, lo
 		if errors.Is(err, kubopackage.ErrNamespaceBoundary) {
 			return r.reportError(op, NewReconcileError(fmt.Errorf("error on rendering: %w", err), true, "NamespaceBoundary"), forceUpdate)
 		}
-		return r.reportError(op, NewReconcileError(fmt.Errorf("error on rendering: %w", err), errors.Is(err, tmpl.ErrLimit), "Rendering"),
+		return r.reportError(op, NewReconcileError(fmt.Errorf("error on rendering: %w", err), r.isRenderErrorFatal(err), "Rendering"),
 			forceUpdate)
 	}
-	if !r.ConnectionsGate && len(rendered.Outputs) > 0 {
-		return r.reportError(op, NewReconcileError(
-			errors.New("package outputs require the connections feature gate to be enabled"),
-			true, "ConnectionsGateDisabled"), forceUpdate)
+	if !r.ConnectionsGate {
+		if len(rendered.Outputs) > 0 {
+			return r.reportError(op, NewReconcileError(
+				errors.New("package outputs require the connections feature gate to be enabled"),
+				true, "ConnectionsGateDisabled"), forceUpdate)
+		}
+		if len(rendered.Provisioners) > 0 {
+			return r.reportError(op, NewReconcileError(
+				errors.New("package provisioners require the connections feature gate to be enabled"),
+				true, "ConnectionsGateDisabled"), forceUpdate)
+		}
+		if len(op.release.Status.Provisioners) > 0 {
+			op.release.Status.Provisioners = nil
+			forceUpdate = true
+		}
 	}
 	if err := ValidateOutputAllowedNamespacesAgainstOutputs(release, rendered.Outputs); err != nil {
 		return r.reportError(op, NewReconcileError(err, true, "InvalidOutputAllowedNamespaces"), forceUpdate)
@@ -704,7 +836,13 @@ func (r *ReleaseReconciler) reconcile2(ctx context.Context, req ctrl.Request, lo
 	// --------------------------------------------------------------------- compute roles/dependencies
 	// Roles will be registered at the end, only if status is READY
 	op.roles = misc.RemoveDuplicates(append(rendered.Roles, release.Spec.Roles...))
+	if err := rolestore.ValidateRoleList("roles", op.roles, rolestore.MaxReleaseRoles); err != nil {
+		return r.reportError(op, NewReconcileError(err, true, "InvalidRoles"), forceUpdate)
+	}
 	op.dependencies = misc.RemoveDuplicates(append(rendered.Dependencies, release.Spec.Dependencies...))
+	if err := rolestore.ValidateRoleList("dependencies", op.dependencies, rolestore.MaxReleaseDependencies); err != nil {
+		return r.reportError(op, NewReconcileError(err, true, "InvalidDependencies"), forceUpdate)
+	}
 	if !reflect.DeepEqual(op.roles, op.release.Status.Roles) {
 		op.release.Status.Roles = op.roles
 		forceUpdate = true
@@ -729,7 +867,9 @@ func (r *ReleaseReconciler) reconcile2(ctx context.Context, req ctrl.Request, lo
 	missing := r.RoleStore.MissingDependency(req.NamespacedName, op.dependencies)
 	if missing != "" {
 		message := "Waiting for a required role dependency to be ready"
-		r.Event(op.release, "Normal", "MissingDependency", truncateStatusMessage(message))
+		if op.release.Status.Phase != kv1alpha1.ReleasePhaseWaitDependencies || op.release.Status.Message != message {
+			r.Event(op.release, "Normal", "MissingDependency", truncateStatusMessage(message))
+		}
 		r, err := r.updateStatus(op, kv1alpha1.ReleasePhaseWaitDependencies, message, forceUpdate)
 		if err != nil {
 			return ctrl.Result{}, err
@@ -929,6 +1069,52 @@ func computeReadyConnection(op *releaseOperation) (string, bool) {
 	return fmt.Sprintf("%d/%d", cnt, len(op.outputConnectionByName)), cnt == len(op.outputConnectionByName)
 }
 
+func (r *ReleaseReconciler) resolveSuspendedProtection(
+	op *releaseOperation,
+	metaFolder, servedRev string,
+	prevProtected bool,
+	prevPrintProtected, prevProtectedRevision string,
+) (bool, bool) {
+	if op.release.Spec.Protected != nil {
+		return *op.release.Spec.Protected, true
+	}
+	if r.Fetcher != nil && metaFolder != "" {
+		r.publishMu.Lock()
+		revRaw, revErr := os.ReadFile(filepath.Join(metaFolder, "revision.txt"))
+		var pck kubopackage.Package
+		var loadErr error
+		matched := revErr == nil && strings.TrimSpace(string(revRaw)) == servedRev
+		if matched {
+			_, loadErr = r.Fetcher.LoadFile(metaFolder, "original.yaml", &pck)
+		}
+		r.publishMu.Unlock()
+		if matched && loadErr == nil {
+			return pck.Protected, true
+		}
+	}
+	// After an emptyDir wipe where original.yaml is unavailable, preserve an already-proven
+	// protected ("X") state fail-safely, but never fabricate "-" without authoritative metadata
+	// in case spec.protected was removed from false to nil on a package with protected: true.
+	if prevProtectedRevision == servedRev && prevProtected && prevPrintProtected == "X" {
+		return true, true
+	}
+	return false, false
+}
+
+func (r *ReleaseReconciler) isRenderInputsErrorFatal(err error) bool {
+	return !r.AllowDNSLookups || !errors.Is(err, tmpl.ErrDNSTimeout)
+}
+
+func (r *ReleaseReconciler) isRenderErrorFatal(err error) bool {
+	if errors.Is(err, tmpl.ErrLimit) {
+		return true
+	}
+	if errors.Is(err, tmpl.ErrRenderTimeout) || errors.Is(err, tmpl.ErrDNSTimeout) {
+		return !r.AllowDNSLookups || !errors.Is(err, tmpl.ErrDNSTimeout)
+	}
+	return false
+}
+
 // If error is 'fatal', this means it is due to something which can't be fixed with retry (i.e: invalid image).
 // In such case, set status.phase = ERROR, log and don't retry
 func (r *ReleaseReconciler) reportError(op *releaseOperation, rErr ReconcileError, forceUpdate bool) (ctrl.Result, error) {
@@ -952,6 +1138,10 @@ func (r *ReleaseReconciler) updateStatus(op *releaseOperation, phase kv1alpha1.R
 	message = truncateStatusMessage(message)
 	if phase != kv1alpha1.ReleasePhaseReady {
 		r.RoleStore.UnRegisterRelease(op.request.NamespacedName)
+	}
+	if (phase == kv1alpha1.ReleasePhaseError || phase == kv1alpha1.ReleasePhaseSuspended) && len(op.release.Status.Provisioners) > 0 {
+		op.release.Status.Provisioners = nil
+		force = true
 	}
 	observed := op.release.Status.ObservedGeneration == op.release.Generation &&
 		readyConditionUpToDate(op.release.Status.Conditions, phase, message, op.release.Generation)

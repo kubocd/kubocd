@@ -523,6 +523,12 @@ func (r *ReleaseReconciler) syncOwnedOciRepositoryPolicy(op *releaseOperation) R
 // subsequent Status().Update conflict, stale informer cache, or Pod restart cannot
 // leave a stale "-" valid for Delete admission while Flux pulls the new source.
 func (r *ReleaseReconciler) clearStaleProtectionBeforeSourceChange(op *releaseOperation) error {
+	return r.clearStaleProtection(op, kv1alpha1.ReleasePhaseWaitOci, waitOciRepository)
+}
+
+func (r *ReleaseReconciler) clearStaleProtection(
+	op *releaseOperation, phase kv1alpha1.ReleasePhase, message string,
+) error {
 	statusSource := op.release
 	if statusSource.Status.PrintProtected == "" &&
 		statusSource.Status.ProtectedGeneration == 0 &&
@@ -533,10 +539,10 @@ func (r *ReleaseReconciler) clearStaleProtectionBeforeSourceChange(op *releaseOp
 		}
 		live := &kv1alpha1.Release{}
 		if err := reader.Get(op.ctx, client.ObjectKeyFromObject(op.release), live); err != nil {
-			return fmt.Errorf("could not verify Release protection status before updating OCIRepository: %s", apiError(err))
+			return fmt.Errorf("could not verify Release protection status before updating package source: %s", apiError(err))
 		}
 		if live.UID != op.release.UID || live.Generation != op.release.Generation || !live.DeletionTimestamp.IsZero() {
-			return errors.New("release changed while checking protection status before updating OCIRepository")
+			return errors.New("release changed while checking protection status before updating package source")
 		}
 		if live.Status.PrintProtected == "" &&
 			live.Status.ProtectedGeneration == 0 &&
@@ -560,12 +566,12 @@ func (r *ReleaseReconciler) clearStaleProtectionBeforeSourceChange(op *releaseOp
 	statusObj.Status.PrintProtected = ""
 	statusObj.Status.ProtectedGeneration = 0
 	statusObj.Status.ProtectedRevision = ""
-	statusObj.Status.Phase = kv1alpha1.ReleasePhaseWaitOci
-	statusObj.Status.Message = waitOciRepository
+	statusObj.Status.Phase = phase
+	statusObj.Status.Message = message
 	statusObj.Status.ObservedGeneration = op.release.Generation
-	apimeta.SetStatusCondition(&statusObj.Status.Conditions, readyCondition(kv1alpha1.ReleasePhaseWaitOci, waitOciRepository, op.release.Generation))
+	apimeta.SetStatusCondition(&statusObj.Status.Conditions, readyCondition(phase, message, op.release.Generation))
 	if err := r.Status().Update(op.ctx, statusObj); err != nil {
-		return fmt.Errorf("could not clear stale protection status before updating OCIRepository: %s", apiError(err))
+		return fmt.Errorf("could not clear stale protection status before updating package source: %s", apiError(err))
 	}
 	op.release.ResourceVersion = statusObj.ResourceVersion
 	op.release.Status = statusObj.Status

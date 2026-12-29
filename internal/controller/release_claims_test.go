@@ -175,6 +175,7 @@ provisioners: |
 
 func TestAReleasePublishesTheProvisionersOfItsPackage(t *testing.T) {
 	bed := newReleaseTestbed(t, provisionerPackage, "", "")
+	bed.reconciler.ConnectionsGate = true
 	bed.reconcile(t)
 	release := &kv1alpha1.Release{}
 	if err := bed.client.Get(context.Background(), types.NamespacedName{Namespace: "apps", Name: "demo"}, release); err != nil {
@@ -186,13 +187,21 @@ func TestAReleasePublishesTheProvisionersOfItsPackage(t *testing.T) {
 		t.Fatalf("got provisioners %+v", release.Status.Provisioners)
 	}
 
+	// Default posture (ConnectionsGate == false) fails closed on package provisioners.
+	gatedBed := newReleaseTestbed(t, provisionerPackage, "", "")
+	gatedBed.reconcile(t).mustReportEvent(t, "package provisioners require the connections feature gate to be enabled")
+
 	incomplete := strings.Replace(provisionerPackage, "    namespaces: [{{ .Release.metadata.namespace }}]\n", "", 1)
-	newReleaseTestbed(t, incomplete, "", "").reconcile(t).
+	incompleteBed := newReleaseTestbed(t, incomplete, "", "")
+	incompleteBed.reconciler.ConnectionsGate = true
+	incompleteBed.reconcile(t).
 		mustReportEvent(t, "provisioners[0]: 'name', 'contract' and 'namespaces' are required")
 
 	notAnObject := strings.Replace(provisionerPackage, "      port: 5432\n", "", 1)
 	notAnObject = strings.Replace(notAnObject, "    values:\n", "    values: [5432]\n", 1)
-	newReleaseTestbed(t, notAnObject, "", "").reconcile(t).
+	notObjBed := newReleaseTestbed(t, notAnObject, "", "")
+	notObjBed.reconciler.ConnectionsGate = true
+	notObjBed.reconcile(t).
 		mustReportEvent(t, "provisioners[0]: 'values' must be an object")
 }
 

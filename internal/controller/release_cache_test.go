@@ -122,8 +122,17 @@ func TestThePackageInCacheWeighsItsManifests(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if want := int64(len(manifest) + len(status)); len(cached.weights) != 1 || cached.weights[0] != want {
-		t.Fatalf("got the weights %v, want one of %d bytes", cached.weights, want)
+	rawBytes := int64(len(manifest) + len(status))
+	if len(cached.sets) != 1 || len(cached.weights) != 1 {
+		t.Fatalf("got %d sets / %d weights, want 1", len(cached.sets), len(cached.weights))
+	}
+	entry := testbed.reconciler.PackageCache.Get(cached.sets[0])
+	if entry == nil {
+		t.Fatalf("expected cached package entry for %q", cached.sets[0])
+	}
+	container := entry.(*kubopackage.PckContainer)
+	if minWant := container.CacheWeight(rawBytes); cached.weights[0] < minWant || minWant < rawBytes {
+		t.Fatalf("got the weights %v, want at least %d bytes (raw %d)", cached.weights, minWant, rawBytes)
 	}
 }
 

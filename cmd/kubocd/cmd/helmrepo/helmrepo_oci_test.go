@@ -253,6 +253,64 @@ func TestBoundedOCIGetterRedirectAndCredentialPolicy(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("oci index pivot never wields ambient docker or helm registry credentials", func(t *testing.T) {
+		m := newMockOCIRegistryTransport(t, "oci://reg.test/charts/demo:1.0.0")
+		m.basic = true
+		prev := http.DefaultTransport
+		http.DefaultTransport = m
+		t.Cleanup(func() { http.DefaultTransport = prev })
+
+		installDockerCredentials(t)
+		helmRegCfg := filepath.Join(t.TempDir(), "registry.json")
+		authVal := base64.StdEncoding.EncodeToString([]byte("bob:helm-secret-pass"))
+		cfgBytes := []byte(fmt.Sprintf(`{"auths":{"reg.test":{"auth":%q}}}`, authVal))
+		if err := os.WriteFile(helmRegCfg, cfgBytes, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("HELM_REGISTRY_CONFIG", helmRegCfg)
+
+		op := &Operation{
+			WorkDir:      t.TempDir(),
+			RepoUrl:      "https://charts.test/repo",
+			ChartName:    "demo",
+			ChartVersion: "1.0.0",
+		}
+		_, helmClient, err := SetupHelmRepo(op, "oci-anon-pivot")
+		if err != nil {
+			t.Fatalf("SetupHelmRepo failed: %v", err)
+		}
+		if _, _, err := GetChartArchiveFromHelmRepo("", helmClient, "oci-anon-pivot", op); err == nil {
+			t.Fatal("expected 401 refusal because oci:// pivot from helmRepository must stay strictly anonymous")
+		}
+		for _, req := range m.snapshot() {
+			if req.Auth != "" {
+				t.Fatalf("oci:// pivot leaked ambient Authorization header: %+v", req)
+			}
+		}
+
+		// Positive: anonymous public oci:// chart in index.yaml still succeeds with zero Authorization sent.
+		mPub := newMockOCIRegistryTransport(t, "oci://reg.test/charts/demo:1.0.0")
+		http.DefaultTransport = mPub
+		opPub := &Operation{
+			WorkDir:      t.TempDir(),
+			RepoUrl:      "https://charts.test/repo",
+			ChartName:    "demo",
+			ChartVersion: "1.0.0",
+		}
+		_, pubClient, err := SetupHelmRepo(opPub, "oci-anon-pub")
+		if err != nil {
+			t.Fatalf("SetupHelmRepo(pub) failed: %v", err)
+		}
+		if _, _, err := GetChartArchiveFromHelmRepo("", pubClient, "oci-anon-pub", opPub); err != nil {
+			t.Fatalf("public anonymous oci:// pivot failed: %v", err)
+		}
+		for _, req := range mPub.snapshot() {
+			if req.Auth != "" {
+				t.Fatalf("public oci:// pivot sent unexpected Authorization header: %+v", req)
+			}
+		}
+	})
 }
 
 func TestBoundedOCIGetterRedirectHeaderAndRealmPolicy(t *testing.T) {

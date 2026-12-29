@@ -23,6 +23,7 @@ import (
 	stderrors "errors"
 	"fmt"
 	kv1alpha1 "kubocd/api/v1alpha1"
+	"kubocd/internal/misc"
 	"math/big"
 	"slices"
 	"strings"
@@ -125,6 +126,7 @@ func (r *ContextReconciler) reconcile2(ctx context.Context, req ctrl.Request, lo
 
 		// ------ And now, build the current context
 		base := make(map[string]interface{})
+		budget := newContextMergeBudget(MaxContextRawBytes, MaxMergedContextBytes, MaxMergedContextNodes)
 		for _, parent := range kcontext.Spec.Parents {
 			parentContext, ok := fetchedParents[parent]
 			if ok && parentContext == nil {
@@ -145,7 +147,7 @@ func (r *ContextReconciler) reconcile2(ctx context.Context, req ctrl.Request, lo
 			if !parentContext.AllowsNamespace(kcontext.Namespace) {
 				return r.reportError(op, NewReconcileError(fmt.Errorf("parent '%s' not found or not accessible", parent.String()), true, "MissingParent"))
 			}
-			if parentContext.Status.Phase != kv1alpha1.ContextPhaseReady {
+			if !parentContext.IsReady() {
 				return r.reportError(op, NewReconcileError(fmt.Errorf("parent '%s' is in error", parent.String()), false, "ParentError"))
 			}
 			// OK. Merge our info on top of our parent
@@ -153,20 +155,33 @@ func (r *ContextReconciler) reconcile2(ctx context.Context, req ctrl.Request, lo
 			if ctx == nil {
 				ctx = parentContext.Spec.Context
 			}
-			base, err = mergeContext(base, ctx)
+			base, err = budget.merge(base, ctx)
 			if err != nil {
-				return r.reportError(op, NewReconcileError(fmt.Errorf("unable to merge context from '%s': %w", parent.String(), err), true, "ContextError")) // Should not occurs
+				reason := "ContextError"
+				if stderrors.Is(err, errContextTooLarge) {
+					reason = reasonContextTooLarge
+				}
+				return r.reportError(op, NewReconcileError(fmt.Errorf("unable to merge context from '%s': %w", parent.String(), err), true, reason))
 			}
 		}
 		// And merge out own content
-		base, err = mergeContext(base, kcontext.Spec.Context)
+		base, err = budget.merge(base, kcontext.Spec.Context)
 		if err != nil {
-			return r.reportError(op, NewReconcileError(fmt.Errorf("unable to merge our own context values: %w", err), true, "ContextError")) // Should not occurs
+			reason := "ContextError"
+			if stderrors.Is(err, errContextTooLarge) {
+				reason = "ContextTooLarge"
+			}
+			return r.reportError(op, NewReconcileError(fmt.Errorf("unable to merge our own context values: %w", err), true, reason))
 		}
 		// And store in status
 		ba, err := json.Marshal(&base)
 		if err != nil {
 			return r.reportError(op, NewReconcileError(fmt.Errorf("unable to marshal result"), false, "ContextError")) // Should not occurs
+		}
+		if len(ba) > MaxContextStatusBytes {
+			return r.reportError(op, NewReconcileError(
+				fmt.Errorf("%w: merged status context exceeds %d bytes", errContextTooLarge, MaxContextStatusBytes),
+				true, reasonContextTooLarge))
 		}
 		kcontext.Status.Context = &apiextensionsv1.JSON{
 			Raw: ba,
@@ -180,7 +195,7 @@ const (
 	// MaxContextParents caps Context.spec.parents entries to bound graph walks and field indexing.
 	MaxContextParents      = 256
 	maxContextParentDepth  = 32
-	maxContextVisitedNodes = 256
+	maxContextVisitedNodes = MaxContextParents + 1
 )
 
 const (
@@ -323,6 +338,16 @@ func groomContext(kcontext *kv1alpha1.Context, logger logr.Logger) ReconcileErro
 	if kcontext.Spec.Context == nil {
 		return nil
 	}
+	if len(kcontext.Spec.Context.Raw) > MaxContextRawBytes {
+		return NewReconcileError(
+			fmt.Errorf("%w: single context exceeds %d bytes", errContextTooLarge, MaxContextRawBytes),
+			true, reasonContextTooLarge)
+	}
+	if err := misc.CheckJSONBounds(kcontext.Spec.Context.Raw, MaxCRDJSONDepth, MaxCRDJSONNodes); err != nil {
+		return NewReconcileError(
+			fmt.Errorf("%w: %w", errContextTooLarge, err),
+			true, reasonContextTooLarge)
+	}
 	kuboContext := make(map[string]interface{})
 	err := yaml.UnmarshalStrict(kcontext.Spec.Context.Raw, &kuboContext)
 	if err != nil {
@@ -336,6 +361,7 @@ func groomContext(kcontext *kv1alpha1.Context, logger logr.Logger) ReconcileErro
 func (r *ContextReconciler) reportError(op *contextOperation, rErr ReconcileError) (ctrl.Result, error) {
 	statusChanged := op.prevStatus == nil ||
 		op.prevStatus.Phase != kv1alpha1.ContextPhaseError ||
+		op.prevStatus.ObservedGeneration != op.kcontext.Generation ||
 		op.prevStatus.Parents != op.kcontext.Status.Parents ||
 		op.prevStatus.Context != nil
 	force := op.kcontext.Status.Context != nil ||
@@ -388,6 +414,9 @@ func sameValue(a, b interface{}) bool {
 		if !ok {
 			return false
 		}
+		if !misc.IsBoundedJSONNumber(a.String()) || !misc.IsBoundedJSONNumber(b.String()) {
+			return a == b
+		}
 		x, xOk := new(big.Rat).SetString(a.String())
 		y, yOk := new(big.Rat).SetString(b.String())
 		return xOk && yOk && x.Cmp(y) == 0
@@ -418,11 +447,12 @@ func sameValue(a, b interface{}) bool {
 }
 
 func (r *ContextReconciler) updatePhase(op *contextOperation, phase kv1alpha1.ContextPhase, force bool) error {
-	if op.kcontext.Status.Phase == phase && !force {
+	if op.kcontext.Status.Phase == phase && op.kcontext.Status.ObservedGeneration == op.kcontext.Generation && !force {
 		op.logger.V(1).Info("Context phase is already up-to-date", "phase", phase)
 		return nil
 	}
 	op.logger.V(1).Info("Updating phase", "newPhase", phase, "oldPhase", op.kcontext.Status.Phase, "force", force)
 	op.kcontext.Status.Phase = phase
+	op.kcontext.Status.ObservedGeneration = op.kcontext.Generation
 	return r.Status().Update(op.ctx, op.kcontext)
 }

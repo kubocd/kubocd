@@ -1,11 +1,17 @@
 
-{{ if .Values.controller.enabled }}
-{{- $replicas := int .Values.controller.replicaCount }}
-{{- if or (lt $replicas 0) (gt $replicas 1) }}
+{{- $controllerEnabled := eq (include "kubocd.controller.enabled" .) "true" }}
+{{- $metricsEnabled := eq (include "kubocd.controller.metrics.enabled" .) "true" }}
+{{- $metricsSecured := eq (include "kubocd.controller.metrics.secured" .) "true" }}
+{{- $allowDNSLookups := eq (include "kubocd.controller.allowDNSLookups" .) "true" }}
+{{- $deployInControlPlane := eq (include "kubocd.controller.deployInControlPlane" .) "true" }}
+{{- $disableProbes := eq (include "kubocd.controller.disableProbes" .) "true" }}
+{{ if $controllerEnabled }}
+{{- $replicaRaw := printf "%v" .Values.controller.replicaCount }}
+{{- if not (regexMatch "^[01]$" $replicaRaw) }}
   {{- fail "controller.replicaCount must be 0 or 1 while the internal HTTP chart server is active. Set controller.replicaCount to 1 (or 0 to scale down) until OCI chart artifacts replace the internal chart server." }}
 {{- end }}
+{{- $replicas := int $replicaRaw }}
 {{- $img := .Values.image | default dict }}
-{{- $metrics := .Values.controller.metrics | default dict }}
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -19,7 +25,7 @@ metadata:
     {{- toYaml . | nindent 4 }}
   {{- end }}
 spec:
-  replicas: {{ .Values.controller.replicaCount }}
+  replicas: {{ $replicas }}
   strategy:
     type: Recreate
     rollingUpdate: null
@@ -40,7 +46,7 @@ spec:
       imagePullSecrets:
         {{ toYaml . | nindent 8 }}
       {{- end }}
-      {{- if .Values.controller.deployInControlPlane }}
+      {{- if $deployInControlPlane }}
       tolerations:
         - key: "node-role.kubernetes.io/control-plane"
           operator: "Exists"
@@ -64,16 +70,16 @@ spec:
           command:
             - /kubocd-controller
           args:
-            - --leaderElect={{ gt (int .Values.controller.replicaCount) 1 }}
+            - --leaderElect={{ gt $replicas 1 }}
             - --healthProbeBindAddress=:8081
             - --rootDataFolder=/works
             - --helmRepoAdvAddr={{ include "kubocd.controller.helm-repository.serviceName" . }}.{{.Release.Namespace}}.svc
             - --helmRepoBindAddr=:9090
             - {{ printf "--logMode=%v" .Values.controller.logger.mode | quote }}
             - {{ printf "--logLevel=%v" .Values.controller.logger.level | quote }}
-            {{- if $metrics.enabled }}
+            {{- if $metricsEnabled }}
             - --metricsBindAddress=:8443
-              {{- if $metrics.secured }}
+              {{- if $metricsSecured }}
             - --metricsSecure=true
             - --metricsCertPath=/tmp/k8s-metrics-server/metrics-certs
               {{- else }}
@@ -82,7 +88,7 @@ spec:
             {{- else }}
             - --metricsBindAddress=0
             {{- end }}
-            {{- if .Values.controller.allowDNSLookups }}
+            {{- if $allowDNSLookups }}
             - --allowDNSLookups=true
             {{- end }}
             {{- $featureGates := .Values.controller.featureGates | default dict }}
@@ -116,7 +122,7 @@ spec:
             valueFrom:
               fieldRef:
                 fieldPath: metadata.namespace
-          {{- if not .Values.controller.disableProbes }}
+          {{- if not $disableProbes }}
           livenessProbe:
             httpGet:
               path: /healthz
@@ -141,7 +147,7 @@ spec:
           securityContext:
             {{- toYaml .Values.controller.containerSecurityContext | nindent 12 }}
           volumeMounts:
-            {{- if and $metrics.enabled $metrics.secured }}
+            {{- if and $metricsEnabled $metricsSecured }}
             - mountPath: /tmp/k8s-metrics-server/metrics-certs
               name: metrics-certs
               readOnly: true
@@ -162,7 +168,7 @@ spec:
       serviceAccountName: {{ include "kubocd.controller.serviceAccountName" . }}
       terminationGracePeriodSeconds: 10
       volumes:
-        {{- if and $metrics.enabled $metrics.secured }}
+        {{- if and $metricsEnabled $metricsSecured }}
         - name: metrics-certs
           secret:
             items:

@@ -280,9 +280,8 @@ func (r *ReleaseReconciler) deleteOtherChildren(op *releaseOperation) ([]string,
 		if !metav1.IsControlledBy(child, op.release) || !child.GetDeletionTimestamp().IsZero() {
 			continue
 		}
-		uid := child.GetUID()
 		op.logger.V(0).Info("Deleting child", "kind", childKind(child), "name", child.GetName())
-		if err := client.IgnoreNotFound(r.Delete(op.ctx, child, client.Preconditions{UID: &uid})); err != nil {
+		if err := client.IgnoreNotFound(r.Delete(op.ctx, child, deletePreconditions(child))); err != nil {
 			op.logger.Error(errors.New(apiError(err)), "Failed to delete child", "kind", childKind(child), "name", child.GetName())
 			if failed == nil {
 				failed = fmt.Errorf("could not delete the %s '%s' of the Release: %s", childKind(child), child.GetName(), apiError(err))

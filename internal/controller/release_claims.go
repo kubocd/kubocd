@@ -99,6 +99,11 @@ func (r *ReleaseReconciler) handleClaims(op *releaseOperation, parameters map[st
 	if err != nil {
 		return nil, nil, nil, NewReconcileError(err, true, "ClaimParameters")
 	}
+	if len(params) > MaxWatchedInputConnections-len(inputs) {
+		return nil, nil, nil, NewReconcileError(
+			fmt.Errorf("package inputs and claims exceed the maximum of %d entries", MaxWatchedInputConnections),
+			true, "InputTooLarge")
+	}
 	op.claimNames = make(map[string]struct{})
 	claimInputs := make([]*kubopackage.InputRendered, 0)
 	bindings := make([]RefBinding, 0)

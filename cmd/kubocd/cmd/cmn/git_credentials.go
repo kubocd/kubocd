@@ -196,9 +196,34 @@ func StripURLCredentials(rawURL string) string {
 	return rawURL
 }
 
+func hasMalformedGitUserinfo(rawURL string, u *url.URL) bool {
+	if u.User != nil {
+		_, hasPass := u.User.Password()
+		uCopy := *u
+		uCopy.User = nil
+		remaining := uCopy.String()
+		_, stillMalformed := stripMalformedUserinfo(remaining, &uCopy, true)
+		return stillMalformed || ((hasPass || !strings.EqualFold(u.Scheme, "ssh")) && strings.Contains(remaining, "@"))
+	}
+	_, isMalformed := stripMalformedUserinfo(rawURL, u, false)
+	return isMalformed
+}
+
 func stripURLCredentialsAndQuery(rawURL string) string {
+	hadSecretUserinfo := false
+	if rawU, rerr := url.Parse(rawURL); rerr == nil && rawU.User != nil {
+		_, hasPass := rawU.User.Password()
+		hadSecretUserinfo = hasPass || !strings.EqualFold(rawU.Scheme, "ssh")
+	}
 	stripped := StripURLCredentials(rawURL)
 	if u, err := url.Parse(stripped); err == nil && u.Scheme != "" {
+		if hadSecretUserinfo {
+			uCopy := *u
+			uCopy.User = nil
+			if strings.Contains(uCopy.String(), "@") {
+				return "<redacted-url>"
+			}
+		}
 		u.RawQuery, u.ForceQuery, u.Fragment, u.RawFragment = "", false, "", ""
 		return u.String()
 	}
@@ -394,9 +419,12 @@ func newGitCredentialPolicy(rawURL string) (*gitCredentialPolicy, error) {
 	}
 	lowerURL := strings.ToLower(rawURL)
 	if !strings.HasPrefix(lowerURL, gitHTTPS+"://") && !strings.HasPrefix(lowerURL, gitHTTP+"://") {
+		if err == nil && u.User != nil && hasMalformedGitUserinfo(rawURL, u) {
+			return nil, errors.New("invalid Git URL")
+		}
 		return policy, nil
 	}
-	if err != nil {
+	if err != nil || hasMalformedGitUserinfo(rawURL, u) {
 		return nil, errors.New("invalid Git URL")
 	}
 	origin, err := gitURLOrigin(u)
@@ -496,6 +524,7 @@ func (l *limitedReadCloser) Close() error {
 }
 
 func (p *gitCredentialPolicy) checkRedirect(req *http.Request, via []*http.Request) error {
+	req.Header.Del("Referer")
 	if _, err := gitURLOrigin(req.URL); err != nil {
 		return err
 	}
@@ -564,18 +593,14 @@ func (p *gitCredentialPolicy) redact(text string) string {
 			return raw
 		}
 		if u.User != nil {
-			_, hasPass := u.User.Password()
 			secrets = append(secrets, extractURLUserSecrets(u)...)
-			u.User = nil
-			remaining := u.String()
-			_, stillMalformed := stripMalformedUserinfo(remaining, u, true)
-			if stillMalformed || ((hasPass || !strings.EqualFold(u.Scheme, "ssh")) && strings.Contains(remaining, "@")) {
-				malformed = true
-				return raw
-			}
-		} else if _, isMalformed := stripMalformedUserinfo(raw, u, false); isMalformed {
+		}
+		if hasMalformedGitUserinfo(raw, u) {
 			malformed = true
 			return raw
+		}
+		if u.User != nil {
+			u.User = nil
 		}
 		// Strip query strings and fragments to prevent leaking URL query tokens,
 		// preserving only the fixed Git Smart HTTP discovery query when present alone.

@@ -1,4 +1,6 @@
-{{ if .Values.controller.enabled }}
+{{- $controllerEnabled := eq (include "kubocd.controller.enabled" .) "true" }}
+{{- $metricsEnabled := eq (include "kubocd.controller.metrics.enabled" .) "true" }}
+{{ if $controllerEnabled }}
 ---
 apiVersion: v1
 kind: Service
@@ -20,8 +22,7 @@ spec:
     {{- include "kubocd.controller.selectorLabels" . | nindent 6 }}
 
 
-{{- $metrics := .Values.controller.metrics | default dict }}
-{{ if $metrics.enabled }}
+{{ if $metricsEnabled }}
 ---
 apiVersion: v1
 kind: Service
