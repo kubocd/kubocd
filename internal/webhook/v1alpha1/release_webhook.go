@@ -62,8 +62,11 @@ func (v *ReleaseCustomValidator) ValidateUpdate(ctx context.Context, oldObj, rel
 
 // ValidateDelete refuses the deletion of a protected Release: by
 // spec.protected when set, or by the protection computed in its status for the
-// current generation otherwise. When spec.protected is unset, deletion is only
-// allowed once the controller has computed protection for the current generation
+// current generation otherwise. Once an initial DELETE has already been
+// admitted and metadata.deletionTimestamp is set, repeated DELETE requests on
+// the terminating Release remain idempotent unless spec.protected is true.
+// When spec.protected is unset on a live Release, deletion is only allowed
+// once the controller has computed protection for the current generation
 // (status.protectedGeneration == metadata.generation) and recorded
 // status.printProtected as "-".
 func (v *ReleaseCustomValidator) ValidateDelete(ctx context.Context, release *kubocdv1alpha1.Release) (admission.Warnings, error) {

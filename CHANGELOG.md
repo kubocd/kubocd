@@ -109,8 +109,14 @@
   already owned `OCIRepository` on denial (including before early reconciliation returns). Optional for enterprise
   catalog governance.
 - BREAKING: `Config.spec.packageRedirects` and the `imageRedirect` template function now share ASCII case-insensitive
-  registry host matching and strict OCI segment-boundary matching (`/`, `:`, or `@`) in all modes, and
-  `Release.spec.package.repository` and `tag` are unconditionally validated before redirect resolution. Partial host,
+  registry host matching (with bracketed IPv6 literals canonicalized to RFC 5952 form) and strict OCI segment-boundary
+  matching (`/`, `:`, or `@`) in all modes, and `Release.spec.package.repository` and `tag` are unconditionally
+  validated before redirect resolution. Unredirected `Release` package sources whose registry authority triggers
+  implicit plain-HTTP fallback in Flux (`localhost`, `*.localhost`, loopback addresses, RFC 1918 IPv4 literals, or
+  authorities containing `127.0.0.1` or `::1`) are rejected by default (and pre-existing owned `OCIRepository`
+  resources pointing to such unredirected authorities are suspended on upgrade) unless routed through a platform
+  `Config.spec.packageRedirects` rule or `--allowReleaseInsecureSource=true` is enabled, and explicit `:443` entries on
+  those hosts never fold into portless (`:80`-capable) references. Partial host,
   repository, or tag prefixes such as `ghcr.io` against `ghcr.io.evil.tld/...`, `ghcr.io/org` against
   `ghcr.io/org-evil/...`, or `repo:1.` without a full tag or trailing `:`, as well as unqualified single-segment image
   names without a registry `/`, are rejected or do not match. `imageRedirect` now supports `@sha256:` digests and IPv6

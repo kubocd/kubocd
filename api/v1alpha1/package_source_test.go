@@ -131,8 +131,25 @@ func TestLowercaseAndCanonicalizeOCIHost(t *testing.T) {
 	if got := CanonicalizeOCIHost("REG.LOCAL.:0443/org/pkg"); got != regLocalOrgPkg {
 		t.Fatalf("CanonicalizeOCIHost trailing dot + leading-zero port = %q, want reg.local/org/pkg", got)
 	}
-	if got := canonicalOCIHost(":443"); got != ":443" {
-		t.Fatalf("canonicalOCIHost(:443) = %q, want :443 (must not fold empty host)", got)
+	if got := CanonicalizeOCIHost(":443"); got != ":443" {
+		t.Fatalf("CanonicalizeOCIHost(:443) = %q, want :443 (must not fold empty host)", got)
+	}
+	// Bracketed IPv6 literals are canonicalized to RFC 5952 at normalization and emission.
+	for _, tc := range []struct {
+		in   string
+		want string
+	}{
+		{"[2001:DB8:0:0:2::1]/Org/Pkg", "[2001:db8::2:0:0:1]/Org/Pkg"},
+		{"[2001::1:0:0:0:5]:443/corp/pkg", "[2001:0:0:1::5]:443/corp/pkg"},
+		{"[2001:db8::127.0.0.1]/corp/pkg", "[2001:db8::7f00:1]/corp/pkg"},
+	} {
+		gotNorm, err := NormalizePackageSource(tc.in)
+		if err != nil || gotNorm != tc.want {
+			t.Fatalf("NormalizePackageSource(%q) = (%q, %v), want (%q, nil)", tc.in, gotNorm, err, tc.want)
+		}
+		if gotLower := LowercaseOCIHost("oci://" + tc.in + ":1.0"); gotLower != tc.want+":1.0" {
+			t.Fatalf("LowercaseOCIHost(%q) = %q, want %q", tc.in, gotLower, tc.want+":1.0")
+		}
 	}
 	// Plain HTTP (insecure=true) strips default port :80 and preserves explicit :443.
 	if got := CanonicalizeOCIHostForTransport("REG.LOCAL:443/org/pkg", true); got != "reg.local:443/org/pkg" {
@@ -315,5 +332,31 @@ func TestHasImplicitPlainHTTPInFluxAndPort443NonFolding(t *testing.T) {
 	}
 	if ok, _ := MatchOCIRedirectPrefix("10.20.30.40:0443/corp/pkg:1.0.0", rfc1918Allow443); !ok {
 		t.Fatal("MatchOCIRedirectPrefix rejected explicit :0443 match on RFC 1918 host")
+	}
+
+	// Raw non-canonical IPv6 spellings carrying "::1" or "127.0.0.1" (whose RFC 5952 form does not)
+	// trigger plain-HTTP fallback if already stored verbatim in etcd, so under insecure=false they
+	// must NEVER fold into strict-HTTPS RFC 5952 :443 or portless allowlist entries.
+	const strictIPv6Allow443 = "[2001:db8::2:0:0:1]:443/corp/"
+	for _, rawImplicit := range []string{
+		"[2001:db8:0:0:2::1]/corp/pkg",
+		"[2001:db8:0:0:2::1]:443/corp/pkg",
+		"[2001:db8::127.0.0.1]/corp/pkg",
+	} {
+		if MatchAllowedPackageSourceForTransport(rawImplicit, false, []string{strictIPv6Allow443}) {
+			t.Fatalf("raw implicit-HTTP IPv6 %q wrongly matched strict-HTTPS allowlist %q", rawImplicit, strictIPv6Allow443)
+		}
+	}
+	// Once normalized by NormalizePackageSource (as PopulateOciRepository always does before emission),
+	// the RFC 5952 form contains neither "::1" nor "127.0.0.1", is strict-HTTPS in Flux, and matches :443.
+	normStrictIPv6, err := NormalizePackageSource("[2001:db8:0:0:2::1]/corp/pkg")
+	if err != nil || normStrictIPv6 != "[2001:db8::2:0:0:1]/corp/pkg" {
+		t.Fatalf("NormalizePackageSource non-canonical IPv6 = (%q, %v)", normStrictIPv6, err)
+	}
+	if HasImplicitPlainHTTPInFlux(normStrictIPv6) {
+		t.Fatalf("RFC 5952 normalized %q should not be flagged as implicit plain HTTP", normStrictIPv6)
+	}
+	if !MatchAllowedPackageSourceForTransport(normStrictIPv6, false, []string{strictIPv6Allow443}) {
+		t.Fatalf("normalized strict-HTTPS IPv6 %q failed to match %q", normStrictIPv6, strictIPv6Allow443)
 	}
 }

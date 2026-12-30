@@ -706,4 +706,191 @@ func TestImplicitPlainHTTPFluxAuthoritiesBlockedAndSanitizedAcrossLifecycle(t *t
 			}
 		})
 	}
+
+	// 4. Non-canonical IPv6 "::1" spelling regression checks:
+	// (a) Pass-through redirect (NewPrefix == "") rewrites non-canonical "[2001:db8:0:0:2::1]" to
+	// RFC 5952 "[2001:db8::2:0:0:1]" so Flux never sees "::1" and strict-HTTPS :443 allowlist passes.
+	ipv6PassStore := configstore.New()
+	if err := ipv6PassStore.AddConfigs(&kv1alpha1.ConfigList{
+		Items: []kv1alpha1.Config{{
+			ObjectMeta: metav1.ObjectMeta{Name: "ipv6-pass"},
+			Spec: kv1alpha1.ConfigSpec{
+				AllowedPackageSources: []string{"[2001:db8::2:0:0:1]:443/corp/"},
+				PackageRedirects: []*kv1alpha1.PackageRedirectSpec{{
+					OldPrefix: "[2001:db8::2:0:0:1]/corp/",
+					NewPrefix: "",
+					OciAddOn: kv1alpha1.OciAddOn{
+						CertSecretRef: &fluxmeta.LocalObjectReference{Name: "corp-ca"},
+					},
+				}},
+			},
+		}},
+	}, "kubocd"); err != nil {
+		t.Fatal(err)
+	}
+	var passOut sourcev1.OCIRepository
+	if err := PopulateOciRepository(
+		&passOut,
+		makeRel("[2001:db8:0:0:2::1]/corp/app", false, false),
+		global.PackageContentMediaType,
+		sourcev1.OCILayerExtract,
+		ipv6PassStore,
+		OCIRepositoryOptions{AllowReleaseInsecureSource: false, RestrictPackageSources: true},
+	); err != nil {
+		t.Fatalf("pass-through IPv6 redirect failed after RFC 5952 normalization: %v", err)
+	}
+	if passOut.Spec.URL != "oci://[2001:db8::2:0:0:1]/corp/app" {
+		t.Fatalf("pass-through IPv6 redirect emitted non-canonical URL %q", passOut.Spec.URL)
+	}
+
+	// (b) Pre-existing / drifted OCIRepository in etcd storing raw "oci://[2001:db8:0:0:2::1]/corp/app"
+	// (which triggers "::1" plain-HTTP fallback in Flux) must NOT be exempted by a redirect targeting
+	// strict-HTTPS "[2001:db8::2:0:0:1]:443/corp/" or permitted by "[2001:db8::2:0:0:1]:443/corp/" during early-exit sanitization.
+	ipv6RedirStore := configstore.New()
+	if err := ipv6RedirStore.AddConfigs(&kv1alpha1.ConfigList{
+		Items: []kv1alpha1.Config{{
+			ObjectMeta: metav1.ObjectMeta{Name: "ipv6-redir"},
+			Spec: kv1alpha1.ConfigSpec{
+				AllowedPackageSources: []string{"[2001:db8::2:0:0:1]:443/corp/"},
+				PackageRedirects: []*kv1alpha1.PackageRedirectSpec{{
+					OldPrefix: "quay.io/corp/",
+					NewPrefix: "[2001:db8::2:0:0:1]:443/corp/",
+					OciAddOn: kv1alpha1.OciAddOn{
+						Provider:      "aws",
+						CertSecretRef: &fluxmeta.LocalObjectReference{Name: "corp-ca"},
+					},
+				}},
+			},
+		}},
+	}, "kubocd"); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name string
+		rel  *kv1alpha1.Release
+		opts OCIRepositoryOptions
+	}{
+		{
+			name: "redirected-early-exit-release-with-drifted-raw-ipv6-oci",
+			rel: func() *kv1alpha1.Release {
+				r := makeRel("quay.io/corp/app", false, false)
+				r.Spec.Package.Interval = kv1alpha1.Duration{Duration: -time.Second}
+				return r
+			}(),
+			opts: OCIRepositoryOptions{
+				AllowReleaseInsecureSource: false,
+				RestrictPackageSources:     true,
+				ExecutionIdentity:          "tenant-deployer",
+			},
+		},
+		{
+			name: "allowlist-only-early-exit-release-with-raw-ipv6-oci",
+			rel: func() *kv1alpha1.Release {
+				r := makeRel("[2001:db8:0:0:2::1]/corp/app", false, false)
+				r.Spec.Package.Interval = kv1alpha1.Duration{Duration: -time.Second}
+				return r
+			}(),
+			opts: OCIRepositoryOptions{
+				AllowReleaseInsecureSource: true,
+				RestrictPackageSources:     true,
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			isCtrl := true
+			drifted := &sourcev1.OCIRepository{
+				ObjectMeta: metav1.ObjectMeta{
+					Namespace:       "apps",
+					Name:            ociName,
+					UID:             types.UID("uid-oci-drifted-ipv6"),
+					ResourceVersion: "9",
+					OwnerReferences: []metav1.OwnerReference{{
+						APIVersion: kv1alpha1.GroupVersion.String(),
+						Kind:       "Release",
+						Name:       tc.rel.Name,
+						UID:        tc.rel.UID,
+						Controller: &isCtrl,
+					}},
+				},
+				Spec: sourcev1.OCIRepositorySpec{
+					URL:           "oci://[2001:db8:0:0:2::1]/corp/app",
+					Reference:     &sourcev1.OCIRepositoryRef{Tag: "1.0.0"},
+					Provider:      "aws",
+					CertSecretRef: &fluxmeta.LocalObjectReference{Name: "corp-ca"},
+					Insecure:      false,
+					Suspend:       false,
+				},
+			}
+			cl := fake.NewClientBuilder().
+				WithScheme(scheme).
+				WithObjects(tc.rel, drifted).
+				WithStatusSubresource(tc.rel, drifted).
+				Build()
+			rec := &ReleaseReconciler{
+				Client:               cl,
+				APIReader:            cl,
+				ConfigStore:          ipv6RedirStore,
+				RoleStore:            rolestore.New(ipv6RedirStore, logr.Discard()),
+				EventRecorder:        record.NewFakeRecorder(16),
+				Logger:               logr.Discard(),
+				OCIRepositoryOptions: tc.opts,
+			}
+			_, _ = rec.Reconcile(
+				context.Background(),
+				ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "apps", Name: "demo"}},
+			)
+			after := &sourcev1.OCIRepository{}
+			if err := cl.Get(context.Background(), types.NamespacedName{Namespace: "apps", Name: ociName}, after); err != nil {
+				t.Fatal(err)
+			}
+			if !after.Spec.Suspend || after.Spec.CertSecretRef != nil {
+				t.Fatalf("%s: raw implicit-HTTP IPv6 OCIRepository escaped sanitization: %+v", tc.name, after.Spec)
+			}
+		})
+	}
+
+	// (c) On normal or Suspended reconciles that reach handleOciRepository, a drifted raw IPv6 URL in
+	// etcd is atomically rewritten in place to canonical RFC 5952 form without "::1".
+	suspRel := makeRel("quay.io/corp/app", true, false)
+	isCtrl := true
+	driftedSusp := &sourcev1.OCIRepository{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace:       "apps",
+			Name:            ociName,
+			UID:             types.UID("uid-oci-drifted-susp"),
+			ResourceVersion: "9",
+			OwnerReferences: []metav1.OwnerReference{{
+				APIVersion: kv1alpha1.GroupVersion.String(),
+				Kind:       "Release",
+				Name:       suspRel.Name,
+				UID:        suspRel.UID,
+				Controller: &isCtrl,
+			}},
+		},
+		Spec: sourcev1.OCIRepositorySpec{
+			URL:       "oci://[2001:db8:0:0:2::1]/corp/app",
+			Reference: &sourcev1.OCIRepositoryRef{Tag: "1.0.0"},
+		},
+	}
+	clSusp := fake.NewClientBuilder().WithScheme(scheme).WithObjects(suspRel, driftedSusp).WithStatusSubresource(suspRel, driftedSusp).Build()
+	recSusp := &ReleaseReconciler{
+		Client:        clSusp,
+		APIReader:     clSusp,
+		ConfigStore:   ipv6RedirStore,
+		RoleStore:     rolestore.New(ipv6RedirStore, logr.Discard()),
+		EventRecorder: record.NewFakeRecorder(16),
+		Logger:        logr.Discard(),
+		OCIRepositoryOptions: OCIRepositoryOptions{
+			AllowReleaseInsecureSource: false,
+			RestrictPackageSources:     true,
+		},
+	}
+	_, _ = recSusp.Reconcile(context.Background(), ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "apps", Name: "demo"}})
+	afterSusp := &sourcev1.OCIRepository{}
+	if err := clSusp.Get(context.Background(), types.NamespacedName{Namespace: "apps", Name: ociName}, afterSusp); err != nil {
+		t.Fatal(err)
+	}
+	if afterSusp.Spec.URL != "oci://[2001:db8::2:0:0:1]:443/corp/app" || strings.Contains(afterSusp.Spec.URL, "::1") {
+		t.Fatalf("handleOciRepository did not rewrite drifted IPv6 URL to canonical RFC 5952: %q", afterSusp.Spec.URL)
+	}
 }

@@ -326,21 +326,27 @@ KuboCD supports two explicit operating modes controlled by `--executionIdentity`
   on an OCI repository or tag segment boundary (`/` anywhere, `:` after the repository path, or exact `repo:tag`
   equality once a tag `:` is already present in `oldPrefix`), preventing look-alike hosts, ports, sibling repository
   names, or partial tag prefixes without a trailing `:` from inheriting administrative redirect settings or cloud
-  workload identity providers.
+  workload identity providers. Because an empty `oldPrefix: ""` acts as a catch-all redirect matching every package
+  source, platform administrators should only set `oldPrefix: ""` when redirecting all traffic to a dedicated mirror
+  (`newPrefix != ""`).
+- In all deployment modes (regardless of `--restrictPackageSources`), registry authorities for which Flux
+  (`google/go-containerregistry`) enables implicit plain-HTTP fallback even when `spec.insecure` is `false`
+  (`localhost`, `*.localhost`, loopback addresses, RFC 1918 IPv4 literals, and authorities containing `127.0.0.1` or
+  `::1`) are rejected and suspended on unredirected Releases unless `--allowReleaseInsecureSource` is enabled. Bracketed
+  IPv6 registry hosts are canonicalized to RFC 5952 form before emission, and explicit `:443` entries on implicit-HTTP
+  authorities never fold into portless (`:80`-capable) or raw non-canonical implicit-HTTP references during redirect or
+  allowlist matching.
 - With `--restrictPackageSources` (chart value `controller.security.restrictPackageSources: true`, also available in
   `kubocd render --restrictPackageSources`), a Release may use a package only when the URL of the `OCIRepository` that
   KuboCD generates for it, without the `oci://` scheme, matches an entry of `Config.spec.allowedPackageSources`. An
   entry is either an exact OCI repository or a prefix ending in `/`, written as an ASCII `host[:port][/path]` without
   scheme (at most `256` entries). Entries and URLs containing `://`, `..`, `//`, `@`, `\`, `?`, `#`, whitespace,
   non-ASCII characters, a leading `/`, or `:` in the repository path are rejected at both CRD admission and runtime, and
-  the registry host is compared in lowercase. An exact entry such as `ghcr.io/org` never matches `ghcr.io/org-evil/pkg`.
+  the registry host is compared in lowercase (with bracketed IPv6 literals canonicalized to RFC 5952). An exact entry
+  such as `ghcr.io/org` never matches `ghcr.io/org-evil/pkg`.
 - The allowlist fails closed. With the flag on and an empty list, every package source is denied. A denied Release never
   gets a new or updated `OCIRepository`, and an `OCIRepository` it already owns is suspended so Flux `source-controller`
-  stops pulling it. Registry authorities for which Flux (`google/go-containerregistry`) enables implicit plain-HTTP
-  fallback even when `spec.insecure` is `false` (`localhost`, `*.localhost`, loopback addresses, RFC 1918 IPv4 literals,
-  and authorities containing `127.0.0.1` or `::1`) are rejected and suspended on unredirected Releases unless
-  `--allowReleaseInsecureSource` is enabled, and explicit `:443` entries on those hosts never fold into portless
-  (`:80`-capable) references during redirect or allowlist matching.
+  stops pulling it.
 - When `--restrictPackageSources=true` is enabled, unredirected `Release.spec.package.certSecretRef` and
   `proxySecretRef` are rejected so tenants cannot route an allowlisted OCI hostname through a tenant-controlled TLS CA
   or MITM proxy. Any custom TLS CA or proxy required for a restricted source must be configured by platform

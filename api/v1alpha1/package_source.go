@@ -24,7 +24,8 @@ import (
 
 // NormalizePackageSource validates an OCI package repository path or prefix
 // entry (without scheme, tag, digest, query, or whitespace) and returns it
-// with its registry host lowercased.
+// with its registry host lowercased and any bracketed IPv6 literal canonicalized
+// to RFC 5952 form.
 func NormalizePackageSource(raw string) (string, error) {
 	if raw == "" {
 		return "", fmt.Errorf("entry must not be empty")
@@ -61,11 +62,11 @@ func NormalizePackageSource(raw string) (string, error) {
 			}
 		}
 	}
-	lowerHost := lowercaseASCII(host)
+	normHost := normalizeEmittedOCIHost(host)
 	if !hasSlash {
-		return lowerHost, nil
+		return normHost, nil
 	}
-	return lowerHost + "/" + rest, nil
+	return normHost + "/" + rest, nil
 }
 
 // ValidateAllowedPackageSources validates every entry in an allowedPackageSources list.
@@ -163,11 +164,25 @@ func normalizeCanonicalOCIPort(port, defaultPort string) (string, bool) {
 	return trimmed, false
 }
 
-// canonicalOCIHostWithDefaultPort lowercases the ASCII registry host, canonicalizes
-// bracketed IPv6 literals, strips defaultPort when specified (e.g. "443" for HTTPS or
-// "80" for plain HTTP, including leading zeros), and strips a single trailing DNS root
+func normalizeEmittedOCIHost(hostPort string) string {
+	h := lowercaseASCII(hostPort)
+	if strings.HasPrefix(h, "[") {
+		if closeIdx := strings.IndexByte(h, ']'); closeIdx > 1 {
+			if addr, err := netip.ParseAddr(h[1:closeIdx]); err == nil && addr.Is6() && addr.Zone() == "" {
+				return "[" + addr.String() + "]" + h[closeIdx+1:]
+			}
+		}
+	}
+	return h
+}
+
+// canonicalOCIHostWithOptions lowercases the ASCII registry host, canonicalizes
+// bracketed IPv6 literals (preserving raw implicit-HTTP IPv6 spellings when
+// preserveRawImplicitIPv6 is true and their RFC 5952 form would hide "::1" or
+// "127.0.0.1"), strips defaultPort when specified (e.g. "443" for HTTPS or "80"
+// for plain HTTP, including leading zeros), and strips a single trailing DNS root
 // dot on non-IPv4 hostnames.
-func canonicalOCIHostWithDefaultPort(hostPort, defaultPort string) string {
+func canonicalOCIHostWithOptions(hostPort, defaultPort string, preserveRawImplicitIPv6 bool) string {
 	h := lowercaseASCII(hostPort)
 	if strings.HasPrefix(h, "[") {
 		closeIdx := strings.IndexByte(h, ']')
@@ -176,7 +191,12 @@ func canonicalOCIHostWithDefaultPort(hostPort, defaultPort string) string {
 		}
 		host := h[:closeIdx+1]
 		if addr, err := netip.ParseAddr(h[1:closeIdx]); err == nil && addr.Is6() && addr.Zone() == "" {
-			host = "[" + addr.String() + "]"
+			rfc5952 := "[" + addr.String() + "]"
+			if !preserveRawImplicitIPv6 ||
+				!hasImplicitPlainHTTPInFluxSingleHost(host) ||
+				hasImplicitPlainHTTPInFluxSingleHost(rfc5952) {
+				host = rfc5952
+			}
 		}
 		rem := h[closeIdx+1:]
 		if !strings.HasPrefix(rem, ":") {
@@ -208,14 +228,14 @@ func canonicalOCIHostWithDefaultPort(hostPort, defaultPort string) string {
 	return host
 }
 
-func canonicalOCIHost(hostPort string) string {
-	return canonicalOCIHostWithDefaultPort(hostPort, "443")
+func canonicalOCIHostWithDefaultPort(hostPort, defaultPort string) string {
+	return canonicalOCIHostWithOptions(hostPort, defaultPort, false)
 }
 
-func canonicalizeOCIHostWithDefaultPort(raw, defaultPort string) string {
+func canonicalizeOCIHostWithOptions(raw, defaultPort string, preserveRawImplicitIPv6 bool) string {
 	stripped := StripOCIScheme(raw)
 	host, rest, hasSlash := strings.Cut(stripped, "/")
-	canonHost := canonicalOCIHostWithDefaultPort(host, defaultPort)
+	canonHost := canonicalOCIHostWithOptions(host, defaultPort, preserveRawImplicitIPv6)
 	if !hasSlash {
 		return canonHost
 	}
@@ -223,16 +243,17 @@ func canonicalizeOCIHostWithDefaultPort(raw, defaultPort string) string {
 }
 
 // LowercaseOCIHost returns raw (after stripping any leading "oci://") with its
-// registry host ASCII-lowercased while preserving explicit ports, path, tag, and
-// digest case for emitted OCIRepository URLs.
+// registry host ASCII-lowercased and any bracketed IPv6 literal canonicalized to
+// RFC 5952 form while preserving explicit ports, path, tag, and digest case for
+// emitted OCIRepository URLs.
 func LowercaseOCIHost(raw string) string {
 	stripped := StripOCIScheme(raw)
 	host, rest, hasSlash := strings.Cut(stripped, "/")
-	lowerHost := lowercaseASCII(host)
+	normHost := normalizeEmittedOCIHost(host)
 	if !hasSlash {
-		return lowerHost
+		return normHost
 	}
-	return lowerHost + "/" + rest
+	return normHost + "/" + rest
 }
 
 func extractOCIHostOnly(authority string) string {
@@ -244,6 +265,32 @@ func extractOCIHostOnly(authority string) string {
 	}
 	host, _, _ := strings.Cut(authority, ":")
 	return host
+}
+
+func hasImplicitPlainHTTPInFluxSingleHost(lowerHostPort string) bool {
+	if lowerHostPort == "" {
+		return false
+	}
+	if strings.Contains(lowerHostPort, "127.0.0.1") || strings.Contains(lowerHostPort, "::1") {
+		return true
+	}
+	hostOnly := extractOCIHostOnly(lowerHostPort)
+	if strings.HasSuffix(hostOnly, ".") && len(hostOnly) > 1 && !strings.HasSuffix(hostOnly, "..") {
+		trimmed := hostOnly[:len(hostOnly)-1]
+		if _, err := netip.ParseAddr(trimmed); err != nil {
+			hostOnly = trimmed
+		}
+	}
+	if hostOnly == "localhost" || strings.HasSuffix(hostOnly, ".localhost") {
+		return true
+	}
+	if addr, err := netip.ParseAddr(hostOnly); err == nil {
+		unmapped := addr.Unmap()
+		if unmapped.IsLoopback() || (unmapped.Is4() && unmapped.IsPrivate()) {
+			return true
+		}
+	}
+	return false
 }
 
 // HasImplicitPlainHTTPInFlux reports whether raw's registry authority causes
@@ -262,23 +309,11 @@ func hasImplicitPlainHTTPInFluxHost(hostPort string) bool {
 		return false
 	}
 	lower := lowercaseASCII(hostPort)
-	canon := canonicalOCIHostWithDefaultPort(lower, "")
-	for _, candidate := range []string{lower, canon} {
-		if strings.Contains(candidate, "127.0.0.1") || strings.Contains(candidate, "::1") {
-			return true
-		}
-		hostOnly := extractOCIHostOnly(candidate)
-		if hostOnly == "localhost" || strings.HasSuffix(hostOnly, ".localhost") {
-			return true
-		}
-		if addr, err := netip.ParseAddr(hostOnly); err == nil {
-			unmapped := addr.Unmap()
-			if unmapped.IsLoopback() || (unmapped.Is4() && unmapped.IsPrivate()) {
-				return true
-			}
-		}
+	if hasImplicitPlainHTTPInFluxSingleHost(lower) {
+		return true
 	}
-	return false
+	emitted := normalizeEmittedOCIHost(lower)
+	return emitted != lower && hasImplicitPlainHTTPInFluxSingleHost(emitted)
 }
 
 func defaultPortForOCIHost(hostPort string, insecure bool) string {
@@ -293,8 +328,8 @@ func defaultPortForOCIHost(hostPort string, insecure bool) string {
 
 // CanonicalizeOCIHost returns raw (after stripping any leading "oci://") with its
 // registry host canonicalized for HTTPS policy comparisons (ASCII lowercased, IPv6
-// canonicalized, default :443 stripped on strict-HTTPS hosts, and trailing DNS dot
-// stripped) while preserving path, tag, and digest case.
+// canonicalized when transport-equivalent, default :443 stripped on strict-HTTPS
+// hosts, and trailing DNS dot stripped) while preserving path, tag, and digest case.
 func CanonicalizeOCIHost(raw string) string {
 	return CanonicalizeOCIHostForTransport(raw, false)
 }
@@ -303,11 +338,12 @@ func CanonicalizeOCIHost(raw string) string {
 // with its registry host canonicalized for the effective transport: stripping default
 // port :80 when insecure (plain HTTP), stripping :443 when secure (HTTPS) on hosts
 // that do not trigger implicit plain-HTTP fallback in Flux, and preserving explicit
-// :443 on implicit-HTTP hosts so portless (:80-capable) references never fold into :443.
+// :443 and raw non-canonical implicit-HTTP IPv6 spellings so plain-HTTP-capable
+// references never fold into strict-HTTPS references.
 func CanonicalizeOCIHostForTransport(raw string, insecure bool) string {
 	stripped := StripOCIScheme(raw)
 	host, _, _ := strings.Cut(stripped, "/")
-	return canonicalizeOCIHostWithDefaultPort(raw, defaultPortForOCIHost(host, insecure))
+	return canonicalizeOCIHostWithOptions(raw, defaultPortForOCIHost(host, insecure), !insecure)
 }
 
 func lowercaseASCII(s string) string {
@@ -445,8 +481,9 @@ func ApplyOCIRedirectPrefix(oldPrefix, newPrefix, suffix string) (string, error)
 	}
 	out := LowercaseOCIHost(joined)
 	outHost, _, _ := strings.Cut(out, "/")
-	if outHost != lowercaseASCII(newHost) {
-		return "", fmt.Errorf("redirected OCI reference changed registry host from %q to %q", lowercaseASCII(newHost), outHost)
+	expectedHost := normalizeEmittedOCIHost(newHost)
+	if outHost != expectedHost {
+		return "", fmt.Errorf("redirected OCI reference changed registry host from %q to %q", expectedHost, outHost)
 	}
 	return out, nil
 }
@@ -466,11 +503,10 @@ func MatchAllowedPackageSourceForTransport(repository string, insecure bool, all
 	if len(allowed) == 0 {
 		return false
 	}
-	normRepo, err := NormalizePackageSource(repository)
-	if err != nil {
+	if _, err := NormalizePackageSource(repository); err != nil {
 		return false
 	}
-	canonRepo := CanonicalizeOCIHostForTransport(normRepo, insecure)
+	canonRepo := CanonicalizeOCIHostForTransport(repository, insecure)
 	for _, entry := range allowed {
 		normEntry, err := NormalizePackageSource(entry)
 		if err != nil {
