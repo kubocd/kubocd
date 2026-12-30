@@ -292,9 +292,12 @@ Follow these steps **in order** before upgrading `kubocd-ctrl` to `v0.6.0`:
      `/kubocd-controller` instead of `/kubocd`. If your values pin `image.tag` or a private mirror to a `<= v0.5.0`
      image, update the mirrored image and tag to `v0.6.0` during upgrade (`<= v0.5.0` images contain only `/kubocd`).
    - Prefer `helm upgrade --reset-then-reuse-values` over `--reuse-values` when upgrading from `<= v0.5.0`. While all
-     templates render safely under `--reuse-values`, reusing old values omits newly added `v0.6.0` keys such as
-     `networkPolicies.enabled: true` on `kubocd-wh` (unless `--set networkPolicies.enabled=true` is passed explicitly)
-     and retains any prior `podSecurityContext` or `metrics.secured` overrides.
+     templates render safely under `--reuse-values`, reusing old chart defaults carries forward `v0.5.0`'s
+     `controller.replicaCount: 2` (which triggers the `v0.6.0` single-replica guard unless `--set controller.replicaCount=1`
+     is also passed) and `controller.volumeSize.works: 100Mi` (pass `--set controller.volumeSize.works=200Mi` to adopt
+     the `120 MiB` published chart budget), omits newly added `v0.6.0` keys such as `networkPolicies.enabled: true` on
+     `kubocd-wh` (unless `--set networkPolicies.enabled=true` is passed explicitly), and retains any prior
+     `podSecurityContext` or `metrics.secured` overrides.
    - Pre-existing `Connection` objects lack `status.observedGeneration` prior to their first `v0.6.0` reconciliation, so
      consuming `Release`s briefly enter `WAIT_ICNX` until `ConnectionReconciler` rewrites `status.observedGeneration`.
 8. **Delete the removed CRDs** once zero legacy objects remain (note that any `Connection` previously referencing a

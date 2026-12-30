@@ -75,6 +75,9 @@ func (v *ReleaseCustomValidator) ValidateDelete(ctx context.Context, release *ku
 		}
 		return nil, nil
 	}
+	if !release.DeletionTimestamp.IsZero() {
+		return nil, nil
+	}
 	if release.Status.PrintProtected == "" {
 		return nil, fmt.Errorf("release %s may be protected by its package, and the controller has not computed its "+
 			"protection yet: set spec.protected to false to delete it anyway", release.GetName())

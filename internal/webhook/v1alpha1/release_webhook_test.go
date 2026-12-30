@@ -235,4 +235,54 @@ var _ = Describe("Release webhook", func() {
 		Expect(k8sClient.Delete(ctx, release)).To(Succeed())
 		Expect(apierrors.IsNotFound(k8sClient.Get(ctx, key, typed))).To(BeTrue())
 	})
+
+	It("admits repeated DELETE on an already-terminating Release unless spec.protected is true", func() {
+		release := &kubocdv1alpha1.Release{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:       "idempotent-del",
+				Namespace:  "default",
+				Finalizers: []string{"kubocd.kubotal.io/finalizer"},
+			},
+			Spec: kubocdv1alpha1.ReleaseSpec{
+				Package: kubocdv1alpha1.PackageSourceSpec{Repository: "registry.example/packages/demo", Tag: "0.1.0"},
+			},
+		}
+		Expect(k8sClient.Create(ctx, release)).To(Succeed())
+		key := types.NamespacedName{Namespace: "default", Name: "idempotent-del"}
+		Expect(k8sClient.Get(ctx, key, release)).To(Succeed())
+		gen1 := release.Generation
+		release.Status = kubocdv1alpha1.ReleaseStatus{
+			ObservedGeneration:        gen1,
+			ProtectedGeneration:       gen1,
+			Protected:                 false,
+			PrintProtected:            "-",
+			HelmReleaseStates:         map[string]kubocdv1alpha1.HelmReleaseState{},
+			Dependencies:              []string{},
+			Roles:                     []string{},
+			WatchedInputConnections:   []kubocdv1alpha1.InputConnectionReference{},
+			EffectiveInputConnections: []kubocdv1alpha1.InputConnectionReference{},
+		}
+		Expect(k8sClient.Status().Update(ctx, release)).To(Succeed())
+
+		// First DELETE sets DeletionTimestamp and bumps Generation because of the finalizer.
+		Expect(k8sClient.Delete(ctx, release)).To(Succeed())
+		Expect(k8sClient.Get(ctx, key, release)).To(Succeed())
+		Expect(release.DeletionTimestamp.IsZero()).To(BeFalse())
+
+		// Second DELETE on the already-terminating Release must succeed idempotently.
+		Expect(k8sClient.Delete(ctx, release)).To(Succeed())
+
+		// Even while terminating, explicit spec.protected: true still refuses a new DELETE.
+		now := metav1.Now()
+		_, err := (&ReleaseCustomValidator{logger: logr.Discard()}).ValidateDelete(ctx, &kubocdv1alpha1.Release{
+			ObjectMeta: metav1.ObjectMeta{Name: "idempotent-del", DeletionTimestamp: &now, Generation: 2},
+			Spec:       kubocdv1alpha1.ReleaseSpec{Protected: protection(true)},
+		})
+		Expect(err).To(MatchError(ContainSubstring("is protected")))
+
+		// Clean up finalizer.
+		release.Finalizers = nil
+		Expect(k8sClient.Update(ctx, release)).To(Succeed())
+		Expect(apierrors.IsNotFound(k8sClient.Get(ctx, key, release))).To(BeTrue())
+	})
 })

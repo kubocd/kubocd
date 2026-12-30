@@ -50,6 +50,18 @@ func (*releaseInsecureSourceError) Error() string {
 // errReleaseInsecureSource is the sentinel for Release-controlled HTTP transport without a redirect.
 var errReleaseInsecureSource = &releaseInsecureSourceError{}
 
+// releaseImplicitInsecureSourceError identifies an unredirected Release OCI registry
+// authority for which Flux enables implicit plain-HTTP fallback even when insecure is false.
+type releaseImplicitInsecureSourceError struct{}
+
+// Error returns the fixed policy diagnostic without leaking repository data.
+func (*releaseImplicitInsecureSourceError) Error() string {
+	return "OCI package registry uses implicit plain-HTTP fallback in Flux and is not allowed without a matching packageRedirect or --allowReleaseInsecureSource"
+}
+
+// errReleaseImplicitInsecureSource is the sentinel for unredirected implicit-HTTP registry hosts.
+var errReleaseImplicitInsecureSource = &releaseImplicitInsecureSourceError{}
+
 // packageSourceNotAllowedError identifies an OCI package source rejected by allowedPackageSources.
 type packageSourceNotAllowedError struct{}
 
@@ -104,6 +116,8 @@ func ociRepositoryPolicyError(err error) ReconcileError {
 		return NewReconcileError(invalidSrc, true, "InvalidPackageSource")
 	case errors.Is(err, errReleaseInsecureSource):
 		return NewReconcileError(errReleaseInsecureSource, true, "ReleaseInsecureSource")
+	case errors.Is(err, errReleaseImplicitInsecureSource):
+		return NewReconcileError(errReleaseImplicitInsecureSource, true, "ReleaseInsecureSource")
 	case errors.Is(err, errReleaseProviderNotAllowed):
 		return NewReconcileError(errReleaseProviderNotAllowed, true, "ReleaseProviderNotAllowed")
 	case errors.Is(err, errReleaseCustomTransportNotAllowed):
@@ -281,6 +295,9 @@ func PopulateOciRepository(
 		if release.Spec.Package.Insecure && !options.AllowReleaseInsecureSource {
 			return errReleaseInsecureSource
 		}
+		if kv1alpha1.HasImplicitPlainHTTPInFlux(normRepo) && !options.AllowReleaseInsecureSource {
+			return errReleaseImplicitInsecureSource
+		}
 		if options.ExecutionIdentity != "" && release.Spec.Package.Provider != "" && release.Spec.Package.Provider != sourcev1.GenericOCIProvider {
 			return errReleaseProviderNotAllowed
 		}
@@ -405,6 +422,48 @@ func (s ociSanitization) needed() bool {
 	return s.clearInsecure || s.clearCert || s.clearProxy || s.setSuspend
 }
 
+func isPopulatePolicyFailure(populateErr error) bool {
+	return errors.Is(populateErr, errPackageSourceNotAllowed) ||
+		errors.Is(populateErr, errReleaseProviderNotAllowed) ||
+		errors.Is(populateErr, errReleaseCustomTransportNotAllowed) ||
+		errors.Is(populateErr, errReleaseImplicitInsecureSource)
+}
+
+func shouldClearCustomTransportRef(
+	existingRef *fluxmeta.LocalObjectReference,
+	redirectSpec *kv1alpha1.PackageRedirectSpec,
+	redirectRef *fluxmeta.LocalObjectReference,
+	restrict bool,
+	populateErr error,
+) bool {
+	if existingRef == nil {
+		return false
+	}
+	if errors.Is(populateErr, errReleaseCustomTransportNotAllowed) {
+		return true
+	}
+	return restrict && (redirectSpec == nil || !localObjRefEqual(existingRef, redirectRef))
+}
+
+func isExistingSourceDisallowed(
+	opts OCIRepositoryOptions,
+	store configstore.ConfigStore,
+	existing *sourcev1.OCIRepository,
+	clearInsecure bool,
+) bool {
+	if !opts.RestrictPackageSources {
+		return false
+	}
+	if store == nil {
+		return true
+	}
+	repo := kv1alpha1.StripOCIScheme(existing.Spec.URL)
+	if !store.IsPackageSourceAllowedForTransport(repo, existing.Spec.Insecure) {
+		return true
+	}
+	return clearInsecure && !store.IsPackageSourceAllowedForTransport(repo, existing.Spec.Insecure && !clearInsecure)
+}
+
 func evaluateOciSanitization(
 	opts OCIRepositoryOptions,
 	store configstore.ConfigStore,
@@ -423,22 +482,26 @@ func evaluateOciSanitization(
 		existing.Spec.Provider != "" && existing.Spec.Provider != sourcev1.GenericOCIProvider &&
 		(redirectSpec == nil || redirectSpec.Provider != existing.Spec.Provider)
 
-	effectiveInsecure := existing.Spec.Insecure && !clearInsecure
-	disallowedSource := opts.RestrictPackageSources &&
-		(store == nil ||
-			!store.IsPackageSourceAllowedForTransport(kv1alpha1.StripOCIScheme(existing.Spec.URL), existing.Spec.Insecure) ||
-			(clearInsecure && !store.IsPackageSourceAllowedForTransport(kv1alpha1.StripOCIScheme(existing.Spec.URL), effectiveInsecure)))
+	disallowedImplicitInsecure := !opts.AllowReleaseInsecureSource &&
+		redirectSpec == nil &&
+		kv1alpha1.HasImplicitPlainHTTPInFlux(kv1alpha1.StripOCIScheme(existing.Spec.URL))
 
-	clearCert := existing.Spec.CertSecretRef != nil && (errors.Is(populateErr, errReleaseCustomTransportNotAllowed) ||
-		(opts.RestrictPackageSources && (redirectSpec == nil || !localObjRefEqual(existing.Spec.CertSecretRef, redirectSpec.CertSecretRef))))
+	disallowedSource := isExistingSourceDisallowed(opts, store, existing, clearInsecure)
 
-	clearProxy := existing.Spec.ProxySecretRef != nil && (errors.Is(populateErr, errReleaseCustomTransportNotAllowed) ||
-		(opts.RestrictPackageSources && (redirectSpec == nil || !localObjRefEqual(existing.Spec.ProxySecretRef, redirectSpec.ProxySecretRef))))
+	var redirectCert, redirectProxy *fluxmeta.LocalObjectReference
+	if redirectSpec != nil {
+		redirectCert = redirectSpec.CertSecretRef
+		redirectProxy = redirectSpec.ProxySecretRef
+	}
+	clearCert := shouldClearCustomTransportRef(
+		existing.Spec.CertSecretRef, redirectSpec, redirectCert, opts.RestrictPackageSources, populateErr,
+	)
+	clearProxy := shouldClearCustomTransportRef(
+		existing.Spec.ProxySecretRef, redirectSpec, redirectProxy, opts.RestrictPackageSources, populateErr,
+	)
 
-	policyFailure := errors.Is(populateErr, errPackageSourceNotAllowed) ||
-		errors.Is(populateErr, errReleaseProviderNotAllowed) ||
-		errors.Is(populateErr, errReleaseCustomTransportNotAllowed) ||
-		disallowedProvider || disallowedSource || clearCert || clearProxy
+	policyFailure := isPopulatePolicyFailure(populateErr) ||
+		disallowedImplicitInsecure || disallowedProvider || disallowedSource || clearCert || clearProxy
 
 	return ociSanitization{
 		clearInsecure: clearInsecure,

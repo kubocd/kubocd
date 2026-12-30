@@ -59,7 +59,12 @@ import (
 
 */
 
-const chartIndexFileName = "index.yaml"
+const (
+	chartIndexFileName       = "index.yaml"
+	originalManifestFileName = "original.yaml"
+	groomedManifestFileName  = "groomed.yaml"
+	statusManifestFileName   = "status.yaml"
+)
 
 // maxPackageImageConfigBytes bounds custom --config blobs read into memory (1 MiB).
 const maxPackageImageConfigBytes = 1 << 20
@@ -219,17 +224,17 @@ func pack(pck string) error {
 		return err
 	}
 	// Generate the original.yaml file to be included in archive
-	err = assembly.WriteFile("original.yaml", misc.Any2Yaml(pckOriginal), 0o600)
+	err = assembly.WriteFile(originalManifestFileName, misc.Any2Yaml(pckOriginal), 0o600)
 	if err != nil {
 		return err
 	}
 	// Generate the groomed.yaml file to be included in archive
-	err = assembly.WriteFile("groomed.yaml", misc.Any2Yaml(pckGroomed), 0o600)
+	err = assembly.WriteFile(groomedManifestFileName, misc.Any2Yaml(pckGroomed), 0o600)
 	if err != nil {
 		return err
 	}
 	// Generate the status.yaml file to be included in archive
-	err = assembly.WriteFile("status.yaml", misc.Any2Yaml(status), 0o600)
+	err = assembly.WriteFile(statusManifestFileName, misc.Any2Yaml(status), 0o600)
 	if err != nil {
 		return err
 	}
@@ -275,7 +280,9 @@ func buildAssembly(assembly misc.RootedDir, archives []cmn.ArchiveInfo) (err err
 	defer func() { err = errors.Join(err, gw.Close()) }()
 	tw := tar.NewWriter(gw)
 	defer func() { err = errors.Join(err, tw.Close()) }()
-	for _, name := range []string{"original.yaml", "groomed.yaml", chartIndexFileName, "status.yaml"} {
+	for _, name := range []string{
+		originalManifestFileName, groomedManifestFileName, chartIndexFileName, statusManifestFileName,
+	} {
 		if err := tgz.AddToArchiveAt(tw, assembly, name, name); err != nil {
 			return err
 		}
@@ -334,12 +341,14 @@ func warnIfPackageExceedsControllerDefaults(assembly misc.RootedDir, archives []
 	}
 	var totalContent int64
 	entries := 0
-	for _, name := range []string{"original.yaml", "groomed.yaml", chartIndexFileName, "status.yaml"} {
+	for _, name := range []string{
+		originalManifestFileName, groomedManifestFileName, chartIndexFileName, statusManifestFileName,
+	} {
 		if f, err := assembly.OpenRegular(name); err == nil {
 			if info, statErr := f.Stat(); statErr == nil {
 				totalContent += info.Size()
 				entries++
-				if (name == "original.yaml" || name == "status.yaml") && info.Size() > defaults.ManifestSize {
+				if (name == originalManifestFileName || name == statusManifestFileName) && info.Size() > defaults.ManifestSize {
 					_, _ = fmt.Fprintf(warnOut,
 						"WARNING: package manifest %s is %d bytes, exceeding controller default "+
 							"--maxPackageManifestSize (%d bytes)\n",

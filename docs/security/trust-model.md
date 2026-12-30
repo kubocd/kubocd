@@ -235,7 +235,9 @@ KuboCD supports two explicit operating modes controlled by `--executionIdentity`
 - `kubocd-wh` remains a stateless `DELETE`-only validating webhook (protecting `Release` and `Context` deletion without
   blocking `CREATE`/`UPDATE` operations or finalizer cleanup). For `Release` resources with `spec.protected` unset,
   `ValidateDelete` requires `status.observedGeneration == metadata.generation`,
-  `status.protectedGeneration == metadata.generation`, and `status.printProtected == "-"`. If a tenant sets
+  `status.protectedGeneration == metadata.generation`, and `status.printProtected == "-"` on the initial delete
+  admission (and admits repeated `DELETE` requests idempotently once `metadata.deletionTimestamp` is already set). If a
+  tenant sets
   `spec.protected: true` (or points a `Release` at an unloadable package before protection calculation completes), an
   administrator decommissioning the namespace can patch `spec.protected: false` on the blocking resource before
   deleting it.
@@ -263,7 +265,7 @@ KuboCD supports two explicit operating modes controlled by `--executionIdentity`
   keeps zero `pods`, `endpoints`, or `endpointslices` RBAC everywhere.
 - **Closed JSON Schema compilation**: Every schema compiles through a single constructor backed by a closed loader (zero
   network or file access). Local `$ref` values starting with `#/` resolve with the same JSON Reference semantics as the
-  validator (including percent-encoded pointers such as `#/definitions/%61`), within `1024` expansions and `10000`
+  validator (including canonical percent-encoded pointers such as `#/definitions/a%20b`), within `1024` expansions and `10000`
   expanded nodes. Cyclic references (including `$ref: "#"`), external `$ref`, `$recursiveRef`, `$dynamicRef`, unknown
   `$schema` URIs, and `$id`/`id` values that could re-anchor a reference are rejected. KuboCD markers (`x-kubocd-*`,
   `connectionRef`, `claim`) are not allowed on or under a `$ref`-bearing schema object or inside a referenced subtree.
@@ -334,7 +336,11 @@ KuboCD supports two explicit operating modes controlled by `--executionIdentity`
   the registry host is compared in lowercase. An exact entry such as `ghcr.io/org` never matches `ghcr.io/org-evil/pkg`.
 - The allowlist fails closed. With the flag on and an empty list, every package source is denied. A denied Release never
   gets a new or updated `OCIRepository`, and an `OCIRepository` it already owns is suspended so Flux `source-controller`
-  stops pulling it.
+  stops pulling it. Registry authorities for which Flux (`google/go-containerregistry`) enables implicit plain-HTTP
+  fallback even when `spec.insecure` is `false` (`localhost`, `*.localhost`, loopback addresses, RFC 1918 IPv4 literals,
+  and authorities containing `127.0.0.1` or `::1`) are rejected and suspended on unredirected Releases unless
+  `--allowReleaseInsecureSource` is enabled, and explicit `:443` entries on those hosts never fold into portless
+  (`:80`-capable) references during redirect or allowlist matching.
 - When `--restrictPackageSources=true` is enabled, unredirected `Release.spec.package.certSecretRef` and
   `proxySecretRef` are rejected so tenants cannot route an allowlisted OCI hostname through a tenant-controlled TLS CA
   or MITM proxy. Any custom TLS CA or proxy required for a restricted source must be configured by platform

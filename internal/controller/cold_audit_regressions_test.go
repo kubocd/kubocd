@@ -525,3 +525,185 @@ func TestBuildVerifiedChartIndexMultiChartHeadroomAnd255ByteFilename(t *testing.
 		t.Fatal("6-chart package exceeding 4x cumulative Entries limit unexpectedly succeeded")
 	}
 }
+
+func TestImplicitPlainHTTPFluxAuthoritiesBlockedAndSanitizedAcrossLifecycle(t *testing.T) {
+	scheme := runtime.NewScheme()
+	if err := kv1alpha1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	if err := sourcev1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	if err := fluxv2.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+
+	makeRel := func(repo string, suspended bool, deleting bool) *kv1alpha1.Release {
+		rel := &kv1alpha1.Release{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace:  "apps",
+				Name:       "demo",
+				UID:        types.UID("uid-implicit-http"),
+				Generation: 1,
+				Finalizers: []string{global.FinalizerName},
+			},
+			Spec: kv1alpha1.ReleaseSpec{
+				Suspended: suspended,
+				Package: kv1alpha1.PackageSourceSpec{
+					Repository: repo,
+					Tag:        "1.0.0",
+					Insecure:   false,
+					Interval:   kv1alpha1.Duration{Duration: time.Minute},
+				},
+			},
+		}
+		if deleting {
+			now := metav1.Now()
+			rel.DeletionTimestamp = &now
+		}
+		return rel
+	}
+
+	// 1. Pre-first-Ready / Create: unredirected implicit-HTTP hosts fail closed even with insecure=false.
+	for _, evilRepo := range []string{
+		"pkg.127.0.0.1.attacker.example/evil/pkg",
+		"10.96.0.50:8080/evil/pkg",
+		"[2001:db8::1]/evil/pkg",
+		"registry.localhost/evil/pkg",
+	} {
+		err := PopulateOciRepository(
+			&sourcev1.OCIRepository{},
+			makeRel(evilRepo, false, false),
+			global.PackageContentMediaType,
+			sourcev1.OCILayerExtract,
+			configstore.New(),
+			OCIRepositoryOptions{AllowReleaseInsecureSource: false},
+		)
+		if err == nil {
+			t.Fatalf("PopulateOciRepository accepted unredirected implicit-HTTP repo %q", evilRepo)
+		}
+		// Positive opt-in: --allowReleaseInsecureSource=true permits it explicitly.
+		if err := PopulateOciRepository(
+			&sourcev1.OCIRepository{},
+			makeRel(evilRepo, false, false),
+			global.PackageContentMediaType,
+			sourcev1.OCILayerExtract,
+			configstore.New(),
+			OCIRepositoryOptions{AllowReleaseInsecureSource: true},
+		); err != nil {
+			t.Fatalf("PopulateOciRepository rejected %q under AllowReleaseInsecureSource=true: %v", evilRepo, err)
+		}
+	}
+
+	// 2. Positive: admin packageRedirect to an internal RFC 1918 registry remains permitted!
+	redirStore := configstore.New()
+	if err := redirStore.AddConfigs(&kv1alpha1.ConfigList{
+		Items: []kv1alpha1.Config{{
+			ObjectMeta: metav1.ObjectMeta{Name: "platform"},
+			Spec: kv1alpha1.ConfigSpec{
+				AllowedPackageSources: []string{"10.20.30.40:443/corp/"},
+				PackageRedirects: []*kv1alpha1.PackageRedirectSpec{{
+					OldPrefix: "quay.io/corp/",
+					NewPrefix: "10.20.30.40:443/corp/",
+					OciAddOn: kv1alpha1.OciAddOn{
+						CertSecretRef: &fluxmeta.LocalObjectReference{Name: "corp-ca"},
+					},
+				}},
+			},
+		}},
+	}, "kubocd"); err != nil {
+		t.Fatal(err)
+	}
+	var outOCI sourcev1.OCIRepository
+	if err := PopulateOciRepository(
+		&outOCI,
+		makeRel("quay.io/corp/app", false, false),
+		global.PackageContentMediaType,
+		sourcev1.OCILayerExtract,
+		redirStore,
+		OCIRepositoryOptions{AllowReleaseInsecureSource: false, RestrictPackageSources: true},
+	); err != nil {
+		t.Fatalf("admin packageRedirect to 10.20.30.40:443/corp/ was wrongly rejected: %v", err)
+	}
+	if outOCI.Spec.URL != "oci://10.20.30.40:443/corp/app" {
+		t.Fatalf("redirected URL = %q, want oci://10.20.30.40:443/corp/app", outOCI.Spec.URL)
+	}
+
+	// Negative allowlist port-downgrade check: 10.20.30.40:443/corp/ must NOT allow portless 10.20.30.40/corp/app.
+	if err := PopulateOciRepository(
+		&sourcev1.OCIRepository{},
+		makeRel("10.20.30.40/corp/app", false, false),
+		global.PackageContentMediaType,
+		sourcev1.OCILayerExtract,
+		redirStore,
+		OCIRepositoryOptions{AllowReleaseInsecureSource: true, RestrictPackageSources: true},
+	); err == nil {
+		t.Fatal("10.20.30.40:443/corp/ allowlist wrongly permitted portless 10.20.30.40/corp/app (:80 fallback)")
+	}
+
+	// 3. Hot migration, Suspend, and Delete states: pre-existing OCIRepository with Insecure=false
+	// pointing at an implicit-HTTP authority is immediately suspended in etcd!
+	ociName := fmt.Sprintf(OciRepositoryNameFormat, "demo")
+	for _, state := range []struct {
+		name      string
+		suspended bool
+		deleting  bool
+	}{
+		{"normal-hot-migration", false, false},
+		{"suspended-release", true, false},
+		{"deleting-release", false, true},
+	} {
+		t.Run(state.name, func(t *testing.T) {
+			rel := makeRel("pkg.127.0.0.1.attacker.example/evil/pkg", state.suspended, state.deleting)
+			isCtrl := true
+			existing := &sourcev1.OCIRepository{
+				ObjectMeta: metav1.ObjectMeta{
+					Namespace:       "apps",
+					Name:            ociName,
+					UID:             types.UID("uid-oci-implicit"),
+					ResourceVersion: "5",
+					Finalizers:      []string{"finalizers.fluxcd.io"},
+					OwnerReferences: []metav1.OwnerReference{{
+						APIVersion: kv1alpha1.GroupVersion.String(),
+						Kind:       "Release",
+						Name:       rel.Name,
+						UID:        rel.UID,
+						Controller: &isCtrl,
+					}},
+				},
+				Spec: sourcev1.OCIRepositorySpec{
+					URL:       "oci://pkg.127.0.0.1.attacker.example/evil/pkg",
+					Reference: &sourcev1.OCIRepositoryRef{Tag: "1.0.0"},
+					Insecure:  false,
+					Suspend:   false,
+				},
+			}
+			emptyStore := configstore.New()
+			cl := fake.NewClientBuilder().
+				WithScheme(scheme).
+				WithObjects(rel, existing).
+				WithStatusSubresource(rel, existing).
+				Build()
+			rec := &ReleaseReconciler{
+				Client:               cl,
+				APIReader:            cl,
+				ConfigStore:          emptyStore,
+				RoleStore:            rolestore.New(emptyStore, logr.Discard()),
+				EventRecorder:        record.NewFakeRecorder(16),
+				Logger:               logr.Discard(),
+				OCIRepositoryOptions: OCIRepositoryOptions{AllowReleaseInsecureSource: false},
+			}
+			_, _ = rec.Reconcile(
+				context.Background(),
+				ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "apps", Name: "demo"}},
+			)
+			after := &sourcev1.OCIRepository{}
+			if err := cl.Get(context.Background(), types.NamespacedName{Namespace: "apps", Name: ociName}, after); err != nil {
+				t.Fatal(err)
+			}
+			if !after.Spec.Suspend {
+				t.Fatalf("%s: pre-existing implicit-HTTP OCIRepository was not suspended: %+v", state.name, after.Spec)
+			}
+		})
+	}
+}

@@ -64,7 +64,7 @@ func TestMatchOCIRedirectPrefix(t *testing.T) {
 		{"case-insensitive host without slash", "GHCR.IO/okdp/pkg:1.0", "ghcr.io", true, "/okdp/pkg:1.0"},
 		{"default port 443 canonicalized on ref", "QUAY.IO:443/kubocd/demo:0.1.0", quayPrefix, true, demoTag},
 		{"leading-zero port 0443 canonicalized on ref", "QUAY.IO:0443/kubocd/demo:0.1.0", quayPrefix, true, demoTag},
-		{"non-canonical ipv6 canonicalized on ref", "[2001:0db8::1]:0443/kubocd/demo:0.1.0", "[2001:db8::1]/kubocd/", true, demoTag},
+		{"non-canonical ipv6 canonicalized on ref", "[2001:0db8::2]:0443/kubocd/demo:0.1.0", "[2001:db8::2]/kubocd/", true, demoTag},
 		{"default port 443 canonicalized on prefix", "quay.io/kubocd/demo:0.1.0", "QUAY.IO:443/kubocd/", true, demoTag},
 		{"trailing dot canonicalized on DNS host", "quay.io./kubocd/demo:0.1.0", quayPrefix, true, demoTag},
 		{"trailing dot with port 443 canonicalized", "QUAY.IO.:443/kubocd/demo:0.1.0", quayPrefix, true, demoTag},
@@ -120,6 +120,7 @@ func TestNormalizePackageSourceRejectsDotSegments(t *testing.T) {
 }
 
 func TestLowercaseAndCanonicalizeOCIHost(t *testing.T) {
+	const regLocalOrgPkg = "reg.local/org/pkg"
 	// Emitted URLs must preserve explicit :443 (critical for insecure: true plain HTTP targets).
 	if got := LowercaseOCIHost("oci://REG.LOCAL:443/Org/Pkg:1.0"); got != "reg.local:443/Org/Pkg:1.0" {
 		t.Fatalf("LowercaseOCIHost stripped port or altered path: got %q", got)
@@ -127,7 +128,7 @@ func TestLowercaseAndCanonicalizeOCIHost(t *testing.T) {
 	if got := CanonicalizeOCIHost("oci://REG.LOCAL:443/Org/Pkg:1.0"); got != "reg.local/Org/Pkg:1.0" {
 		t.Fatalf("CanonicalizeOCIHost = %q, want reg.local/Org/Pkg:1.0", got)
 	}
-	if got := CanonicalizeOCIHost("REG.LOCAL.:0443/org/pkg"); got != "reg.local/org/pkg" {
+	if got := CanonicalizeOCIHost("REG.LOCAL.:0443/org/pkg"); got != regLocalOrgPkg {
 		t.Fatalf("CanonicalizeOCIHost trailing dot + leading-zero port = %q, want reg.local/org/pkg", got)
 	}
 	if got := canonicalOCIHost(":443"); got != ":443" {
@@ -137,7 +138,7 @@ func TestLowercaseAndCanonicalizeOCIHost(t *testing.T) {
 	if got := CanonicalizeOCIHostForTransport("REG.LOCAL:443/org/pkg", true); got != "reg.local:443/org/pkg" {
 		t.Fatalf("CanonicalizeOCIHostForTransport(:443, insecure=true) = %q, want reg.local:443/org/pkg", got)
 	}
-	if got := CanonicalizeOCIHostForTransport("REG.LOCAL.:080/org/pkg", true); got != "reg.local/org/pkg" {
+	if got := CanonicalizeOCIHostForTransport("REG.LOCAL.:080/org/pkg", true); got != regLocalOrgPkg {
 		t.Fatalf("CanonicalizeOCIHostForTransport(:080, insecure=true) = %q, want reg.local/org/pkg", got)
 	}
 	if got := CanonicalizeOCIHostForTransport("REG.LOCAL:80/org/pkg", false); got != "reg.local:80/org/pkg" {
@@ -148,16 +149,16 @@ func TestLowercaseAndCanonicalizeOCIHost(t *testing.T) {
 		allow443 = "reg.local:443/org/"
 		allow80  = "reg.local:80/org/"
 	)
-	if MatchAllowedPackageSourceForTransport("reg.local/org/pkg", true, []string{allow443}) {
+	if MatchAllowedPackageSourceForTransport(regLocalOrgPkg, true, []string{allow443}) {
 		t.Fatal("reg.local:443/org/ wrongly matched plain-HTTP reg.local/org/pkg")
 	}
-	if !MatchAllowedPackageSourceForTransport("reg.local/org/pkg", false, []string{allow443}) {
+	if !MatchAllowedPackageSourceForTransport(regLocalOrgPkg, false, []string{allow443}) {
 		t.Fatal("reg.local:443/org/ should match HTTPS reg.local/org/pkg")
 	}
-	if MatchAllowedPackageSourceForTransport("reg.local/org/pkg", false, []string{allow80}) {
+	if MatchAllowedPackageSourceForTransport(regLocalOrgPkg, false, []string{allow80}) {
 		t.Fatal("reg.local:80/org/ wrongly matched HTTPS reg.local/org/pkg")
 	}
-	if !MatchAllowedPackageSourceForTransport("reg.local/org/pkg", true, []string{allow80}) {
+	if !MatchAllowedPackageSourceForTransport(regLocalOrgPkg, true, []string{allow80}) {
 		t.Fatal("reg.local:80/org/ should match plain-HTTP reg.local/org/pkg")
 	}
 	if !MatchAllowedPackageSourceForTransport("reg.local:443/org/pkg", true, []string{allow443}) {
@@ -248,5 +249,71 @@ func TestApplyOCIRedirectPrefixAuthorityAndSlashes(t *testing.T) {
 					tc.oldPrefix, tc.newPrefix, suffix, got, err, tc.want)
 			}
 		})
+	}
+}
+
+func TestHasImplicitPlainHTTPInFluxAndPort443NonFolding(t *testing.T) {
+	implicitHTTP := []string{
+		"127.0.0.1:5000/org/pkg",
+		"127.0.0.2/org/pkg",
+		"pkg.127.0.0.1.attacker.example/evil/pkg",
+		"PKG.127.0.0.1.ATTACKER.EXAMPLE:443/evil/pkg",
+		"10.96.0.50:8080/evil/pkg",
+		"172.16.5.4/org/pkg",
+		"192.168.1.10:443/org/pkg",
+		"[::1]:5000/org/pkg",
+		"[2001:db8::1]/org/pkg",
+		"[2001:db8:0:0:0:0:0:1]:443/org/pkg",
+		"[2001:db8::100]/org/pkg",
+		"[::ffff:10.0.0.1]:5000/org/pkg",
+		"localhost/org/pkg",
+		"localhost:5001/org/pkg",
+		"registry.localhost/org/pkg",
+		"REGISTRY.LOCALHOST.:5000/org/pkg",
+	}
+	for _, ref := range implicitHTTP {
+		if !HasImplicitPlainHTTPInFlux(ref) {
+			t.Errorf("HasImplicitPlainHTTPInFlux(%q) = false, want true", ref)
+		}
+	}
+
+	strictHTTPS := []string{
+		"quay.io/okdp/sandbox",
+		"ghcr.io/kubocd/packages/demo",
+		"reg.local/team/pkg",
+		"reg.local:443/team/pkg",
+		"harbor.corp.internal:8443/team/app",
+		"8.8.8.8/org/pkg",
+		"[2001:db8::2]/org/pkg",
+		"[2001:db8::2]:443/org/pkg",
+	}
+	for _, ref := range strictHTTPS {
+		if HasImplicitPlainHTTPInFlux(ref) {
+			t.Errorf("HasImplicitPlainHTTPInFlux(%q) = true, want false", ref)
+		}
+	}
+
+	// Explicit :443 on implicit-HTTP hosts must NEVER fold into portless (:80-capable) refs.
+	const (
+		rfc1918Allow443 = "10.20.30.40:443/corp/"
+		ipv6Allow443    = "[2001:db8::1]:443/corp/"
+	)
+	if MatchAllowedPackageSourceForTransport("10.20.30.40/corp/pkg", false, []string{rfc1918Allow443}) {
+		t.Fatal("10.20.30.40:443/corp/ wrongly matched portless 10.20.30.40/corp/pkg")
+	}
+	if !MatchAllowedPackageSourceForTransport("10.20.30.40:443/corp/pkg", false, []string{rfc1918Allow443}) {
+		t.Fatal("10.20.30.40:443/corp/ should match explicit 10.20.30.40:443/corp/pkg")
+	}
+	if MatchAllowedPackageSourceForTransport("[2001:db8::1]/corp/pkg", false, []string{ipv6Allow443}) {
+		t.Fatal("[2001:db8::1]:443/corp/ wrongly matched portless [2001:db8::1]/corp/pkg")
+	}
+	if !MatchAllowedPackageSourceForTransport("[2001:0db8::1]:0443/corp/pkg", false, []string{ipv6Allow443}) {
+		t.Fatal("[2001:db8::1]:443/corp/ should match canonicalized [2001:0db8::1]:0443/corp/pkg")
+	}
+	if ok, _ := MatchOCIRedirectPrefix("10.20.30.40/corp/pkg:1.0.0", rfc1918Allow443); ok {
+		t.Fatal("MatchOCIRedirectPrefix folded :443 on RFC 1918 host into portless reference")
+	}
+	if ok, _ := MatchOCIRedirectPrefix("10.20.30.40:0443/corp/pkg:1.0.0", rfc1918Allow443); !ok {
+		t.Fatal("MatchOCIRedirectPrefix rejected explicit :0443 match on RFC 1918 host")
 	}
 }
