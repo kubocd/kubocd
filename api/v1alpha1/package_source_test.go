@@ -142,8 +142,9 @@ func TestLowercaseAndCanonicalizeOCIHost(t *testing.T) {
 		{"[2001:DB8:0:0:2::1]/Org/Pkg", "[2001:db8::2:0:0:1]/Org/Pkg"},
 		{"[2001::1:0:0:0:5]:443/corp/pkg", "[2001:0:0:1::5]:443/corp/pkg"},
 		{"[2001:db8::127.0.0.1]/corp/pkg", "[2001:db8::7f00:1]/corp/pkg"},
-		// Expanded IPv6 without "::1" must NOT be compressed into "[2001:db8::1]" (which would trigger Flux HTTP fallback).
+		// Expanded IPv6 without "::1" must NOT be compressed into "[2001:db8::1]" or "[::1]" (which would trigger Flux HTTP fallback).
 		{"[2001:DB8:0:0:0:0:0:1]/mirror/pkg", "[2001:db8:0:0:0:0:0:1]/mirror/pkg"},
+		{"[0:0:0:0:0:0:0:1]:5000/mirror/pkg", "[0:0:0:0:0:0:0:1]:5000/mirror/pkg"},
 		// Hex IPv4-mapped IPv6 must NOT emit dotted "[::ffff:192.168.1.1]" (rejected by distribution/reference).
 		{"[::FFFF:C0A8:0101]/corp/pkg", "[::ffff:c0a8:0101]/corp/pkg"},
 	} {
@@ -373,5 +374,12 @@ func TestHasImplicitPlainHTTPInFluxAndPort443NonFolding(t *testing.T) {
 	// Admin oldPrefix written in non-canonical IPv6 with :443 normalizes before redirect matching.
 	if ok, suffix := MatchOCIRedirectPrefix("[2001:db8::2:0:0:1]/corp/app:1.0.0", "[2001:db8:0:0:2::1]:443/corp/"); !ok || suffix != "app:1.0.0" {
 		t.Fatalf("MatchOCIRedirectPrefix non-canonical :443 oldPrefix = (%v, %q), want (true, app:1.0.0)", ok, suffix)
+	}
+	// Anchored strict-HTTPS expanded IPv6 oldPrefix must NOT match a tenant "::1" reference under insecure=false.
+	if ok, _ := MatchOCIRedirectPrefix("[2001:db8::1]/corp/app:1.0.0", "[2001:db8:0:0:0:0:0:1]/corp/"); ok {
+		t.Fatal("MatchOCIRedirectPrefix folded strict-HTTPS expanded IPv6 oldPrefix into tenant ::1 reference")
+	}
+	if ok, suffix := MatchOCIRedirectPrefix("[2001:db8:0:0:0:0:0:1]/corp/app:1.0.0", "[2001:db8:0:0:0:0:0:1]/corp/"); !ok || suffix != "app:1.0.0" {
+		t.Fatalf("MatchOCIRedirectPrefix rejected matching strict-HTTPS expanded IPv6 reference: (%v, %q)", ok, suffix)
 	}
 }

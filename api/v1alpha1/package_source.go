@@ -164,6 +164,10 @@ func normalizeCanonicalOCIPort(port, defaultPort string) (string, bool) {
 	return trimmed, false
 }
 
+func hasFluxIPv6PlainHTTPMarker(lowerBracket string) bool {
+	return strings.Contains(lowerBracket, "::1") || strings.Contains(lowerBracket, "127.0.0.1")
+}
+
 // normalizeEmittedOCIHost lowercases an OCI registry host[:port] and rewrites
 // zone-less non-4in6 bracketed IPv6 literals to RFC 5952 canonical form when
 // doing so does not introduce an implicit plain-HTTP marker ("::1" or "127.0.0.1")
@@ -175,7 +179,7 @@ func normalizeEmittedOCIHost(hostPort string) string {
 			rawBracket := h[:closeIdx+1]
 			if addr, err := netip.ParseAddr(h[1:closeIdx]); err == nil && addr.Is6() && addr.Zone() == "" && !addr.Is4In6() {
 				rfc5952 := "[" + addr.String() + "]"
-				if hasImplicitPlainHTTPInFluxHost(rawBracket) || !hasImplicitPlainHTTPInFluxHost(rfc5952) {
+				if hasFluxIPv6PlainHTTPMarker(rawBracket) || !hasFluxIPv6PlainHTTPMarker(rfc5952) {
 					return rfc5952 + h[closeIdx+1:]
 				}
 			}
@@ -186,10 +190,10 @@ func normalizeEmittedOCIHost(hostPort string) string {
 
 // canonicalOCIHostWithOptions lowercases the ASCII registry host, canonicalizes
 // zone-less non-4in6 bracketed IPv6 literals when doing so preserves Flux's
-// transport class (or unconditionally when preserveTransportClass is false),
-// strips defaultPort when specified (e.g. "443" for HTTPS or "80" for plain
-// HTTP, including leading zeros), and strips a single trailing DNS root dot on
-// non-IPv4 hostnames.
+// plain-HTTP marker state (or unconditionally when preserveTransportClass is
+// false), strips defaultPort when specified (e.g. "443" for HTTPS or "80" for
+// plain HTTP, including leading zeros), and strips a single trailing DNS root
+// dot on non-IPv4 hostnames.
 func canonicalOCIHostWithOptions(hostPort, defaultPort string, preserveTransportClass bool) string {
 	h := lowercaseASCII(hostPort)
 	if strings.HasPrefix(h, "[") {
@@ -201,7 +205,7 @@ func canonicalOCIHostWithOptions(hostPort, defaultPort string, preserveTransport
 		if addr, err := netip.ParseAddr(h[1:closeIdx]); err == nil && addr.Is6() && addr.Zone() == "" && !addr.Is4In6() {
 			rfc5952 := "[" + addr.String() + "]"
 			if !preserveTransportClass ||
-				hasImplicitPlainHTTPInFluxHost(host) == hasImplicitPlainHTTPInFluxHost(rfc5952) {
+				hasFluxIPv6PlainHTTPMarker(host) == hasFluxIPv6PlainHTTPMarker(rfc5952) {
 				host = rfc5952
 			}
 		}
@@ -233,10 +237,6 @@ func canonicalOCIHostWithOptions(hostPort, defaultPort string, preserveTransport
 		return host + ":" + port
 	}
 	return host
-}
-
-func canonicalOCIHostWithDefaultPort(hostPort, defaultPort string) string {
-	return canonicalOCIHostWithOptions(hostPort, defaultPort, false)
 }
 
 func canonicalizeOCIHostWithOptions(raw, defaultPort string, preserveRawImplicitIPv6 bool) string {
@@ -389,7 +389,7 @@ func MatchOCIRedirectPrefixForTransport(ref, oldPrefix string, insecure bool) (m
 	} else if hasImplicitPlainHTTPInFluxHost(normPrefixHost) || hasImplicitPlainHTTPInFluxHost(normRefHost) {
 		defaultPort = ""
 	}
-	if canonicalOCIHostWithDefaultPort(normRefHost, defaultPort) != canonicalOCIHostWithDefaultPort(normPrefixHost, defaultPort) {
+	if canonicalOCIHostWithOptions(normRefHost, defaultPort, !insecure) != canonicalOCIHostWithOptions(normPrefixHost, defaultPort, !insecure) {
 		return false, ""
 	}
 	if hasSlash {

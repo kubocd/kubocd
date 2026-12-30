@@ -906,6 +906,10 @@ func TestNonCanonicalIPv6TransportClassInvariants(t *testing.T) {
 						NewPrefix: "[2001:db8:0:0:0:0:0:1]/mirror/",
 					},
 					{
+						OldPrefix: "[2001:db8:0:0:0:0:0:1]/anchored/",
+						NewPrefix: "",
+					},
+					{
 						OldPrefix: "",
 						NewPrefix: "",
 					},
@@ -914,6 +918,27 @@ func TestNonCanonicalIPv6TransportClassInvariants(t *testing.T) {
 		}},
 	}, "kubocd"); err != nil {
 		t.Fatal(err)
+	}
+	if err := PopulateOciRepository(
+		&sourcev1.OCIRepository{},
+		makeRel("[2001:db8::1]/anchored/app", false, false),
+		global.PackageContentMediaType,
+		sourcev1.OCILayerExtract,
+		catchAllStore,
+		OCIRepositoryOptions{AllowReleaseInsecureSource: false},
+	); err == nil {
+		t.Fatal("anchored expanded strict-HTTPS pass-through redirect wrongly accepted tenant ::1 reference")
+	}
+	var anchoredStrictOut sourcev1.OCIRepository
+	if err := PopulateOciRepository(
+		&anchoredStrictOut,
+		makeRel("[2001:db8:0:0:0:0:0:1]/anchored/app", false, false),
+		global.PackageContentMediaType,
+		sourcev1.OCILayerExtract,
+		catchAllStore,
+		OCIRepositoryOptions{AllowReleaseInsecureSource: false},
+	); err != nil || anchoredStrictOut.Spec.URL != "oci://[2001:db8:0:0:0:0:0:1]/anchored/app" {
+		t.Fatalf("anchored expanded strict-HTTPS pass-through redirect failed on matching strict input: (%q, %v)", anchoredStrictOut.Spec.URL, err)
 	}
 	if err := PopulateOciRepository(
 		&sourcev1.OCIRepository{},
