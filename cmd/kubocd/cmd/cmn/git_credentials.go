@@ -41,13 +41,14 @@ import (
 )
 
 const (
-	gitHTTP              = "http"
-	gitHTTPS             = "https"
-	gitCredentialsTLS    = "Git credentials require HTTPS"
-	gitCredentialsOrigin = "Git credentials cannot be sent to a different origin"
-	gitDowngrade         = "Git HTTPS-to-HTTP redirect is not allowed"
-	gitCloneTimeout      = 5 * time.Minute
-	maxGitResponseBytes  = 256 << 20 // 256 MiB
+	gitHTTP                = "http"
+	gitHTTPS               = "https"
+	gitCredentialsTLS      = "Git credentials require HTTPS"
+	gitCredentialsOrigin   = "Git credentials cannot be sent to a different origin"
+	gitDowngrade           = "Git HTTPS-to-HTTP redirect is not allowed"
+	gitCloneTimeout        = 5 * time.Minute
+	maxGitResponseBytes    = 256 << 20 // 256 MiB
+	redactedURLPlaceholder = "<redacted-url>"
 )
 
 func hasMalformedAuthorityHost(u *url.URL) bool {
@@ -157,6 +158,8 @@ func stripMalformedUserinfo(rawURL string, u *url.URL, hadUser bool) (string, bo
 
 // StripURLCredentials removes embedded credentials from rawURL. For ssh:// URLs,
 // a non-secret login username (such as git@) is preserved while any password is removed.
+// When secret userinfo is paired with another '@' that cannot be separated unambiguously
+// from the host or path, it fails closed to "<redacted-url>".
 func StripURLCredentials(rawURL string) string {
 	if rawURL == "" {
 		return rawURL
@@ -164,14 +167,20 @@ func StripURLCredentials(rawURL string) string {
 	u, err := url.Parse(rawURL)
 	if err == nil && u.Scheme != "" {
 		if u.User != nil {
+			_, hasPass := u.User.Password()
+			isSSH := strings.EqualFold(u.Scheme, "ssh")
+			hadSecretUserinfo := hasPass || !isSSH
 			sshUser := ""
-			if strings.EqualFold(u.Scheme, "ssh") {
+			if isSSH {
 				sshUser = u.User.Username()
 			}
 			u.User = nil
 			cleaned := u.String()
 			if stripped, ok := stripMalformedUserinfo(cleaned, u, true); ok {
 				cleaned = stripped
+			}
+			if hadSecretUserinfo && strings.Contains(cleaned, "@") {
+				return redactedURLPlaceholder
 			}
 			if sshUser != "" {
 				if su, serr := url.Parse(cleaned); serr == nil && su.Scheme != "" && su.Host != "" {
@@ -210,20 +219,11 @@ func hasMalformedGitUserinfo(rawURL string, u *url.URL) bool {
 }
 
 func stripURLCredentialsAndQuery(rawURL string) string {
-	hadSecretUserinfo := false
-	if rawU, rerr := url.Parse(rawURL); rerr == nil && rawU.User != nil {
-		_, hasPass := rawU.User.Password()
-		hadSecretUserinfo = hasPass || !strings.EqualFold(rawU.Scheme, "ssh")
-	}
 	stripped := StripURLCredentials(rawURL)
+	if stripped == redactedURLPlaceholder {
+		return stripped
+	}
 	if u, err := url.Parse(stripped); err == nil && u.Scheme != "" {
-		if hadSecretUserinfo {
-			uCopy := *u
-			uCopy.User = nil
-			if strings.Contains(uCopy.String(), "@") {
-				return "<redacted-url>"
-			}
-		}
 		u.RawQuery, u.ForceQuery, u.Fragment, u.RawFragment = "", false, "", ""
 		return u.String()
 	}

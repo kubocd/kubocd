@@ -717,3 +717,87 @@ func TestContextObservedGenerationBlocksStaleCrossNamespaceReads(t *testing.T) {
 		t.Fatalf("child Context status mismatch after parent reconcile: %+v", gotChild.Status)
 	}
 }
+
+func TestMergedContextEnforcesSingleDocumentNodeCapBeforeReady(t *testing.T) {
+	scheme := runtime.NewScheme()
+	if err := kv1alpha1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	makeArrayPayload := func(key string, count int) *apiextensionsv1.JSON {
+		var b strings.Builder
+		b.WriteString(`{"`)
+		b.WriteString(key)
+		b.WriteString(`":[`)
+		for i := range count {
+			if i > 0 {
+				b.WriteByte(',')
+			}
+			b.WriteByte('1')
+		}
+		b.WriteString(`]}`)
+		return &apiextensionsv1.JSON{Raw: []byte(b.String())}
+	}
+
+	const (
+		parent30kName    = "parent-30k"
+		childOverlapName = "child-overlap"
+	)
+	parent := &kv1alpha1.Context{
+		ObjectMeta: metav1.ObjectMeta{Namespace: sourceOwnerNamespace, Name: parent30kName, Generation: 1},
+		Spec:       kv1alpha1.ContextSpec{Context: makeArrayPayload("a", 30000)},
+		Status:     kv1alpha1.ContextStatus{Phase: kv1alpha1.ContextPhaseReady, ObservedGeneration: 1},
+	}
+	// Disjoint 25k + 30k = 55k merged nodes (> MaxCRDJSONNodes=50k, < MaxMergedContextNodes=100k).
+	childOver := &kv1alpha1.Context{
+		ObjectMeta: metav1.ObjectMeta{Namespace: sourceOwnerNamespace, Name: "child-over", Generation: 1},
+		Spec: kv1alpha1.ContextSpec{
+			Parents: []kv1alpha1.NamespacedName{{Name: parent30kName}},
+			Context: makeArrayPayload("b", 25000),
+		},
+	}
+	// Overlapping key "a": cumulative input = 60k (<= 100k), merged output = 30k (<= 50k) -> READY and readable.
+	childOverlap := &kv1alpha1.Context{
+		ObjectMeta: metav1.ObjectMeta{Namespace: sourceOwnerNamespace, Name: childOverlapName, Generation: 1},
+		Spec: kv1alpha1.ContextSpec{
+			Parents: []kv1alpha1.NamespacedName{{Name: parent30kName}},
+			Context: makeArrayPayload("a", 30000),
+		},
+	}
+	cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(parent, childOver, childOverlap).WithStatusSubresource(&kv1alpha1.Context{}).Build()
+	recorder := record.NewFakeRecorder(16)
+	rec := &ContextReconciler{Client: cl, EventRecorder: recorder, Logger: logr.Discard()}
+
+	// Disjoint merged Context exceeding MaxCRDJSONNodes must fail fatally instead of publishing an unreadable READY Context.
+	overKey := types.NamespacedName{Namespace: sourceOwnerNamespace, Name: "child-over"}
+	if _, err := rec.Reconcile(context.Background(), ctrl.Request{NamespacedName: overKey}); err != nil {
+		t.Fatalf("expected fatal non-retrying ContextTooLarge error, got %v", err)
+	}
+	gotOver := &kv1alpha1.Context{}
+	if err := cl.Get(context.Background(), overKey, gotOver); err != nil {
+		t.Fatal(err)
+	}
+	if gotOver.Status.Phase != kv1alpha1.ContextPhaseError || gotOver.Status.Context != nil {
+		t.Fatalf("merged Context > MaxCRDJSONNodes must be ERROR with nil status.context, got phase=%q", gotOver.Status.Phase)
+	}
+
+	// Overlapping merged Context staying <= MaxCRDJSONNodes becomes READY and ComputeContext reads it cleanly.
+	overlapKey := types.NamespacedName{Namespace: sourceOwnerNamespace, Name: childOverlapName}
+	if _, err := rec.Reconcile(context.Background(), ctrl.Request{NamespacedName: overlapKey}); err != nil {
+		t.Fatalf("overlapping Context reconcile failed: %v", err)
+	}
+	gotOverlap := &kv1alpha1.Context{}
+	if err := cl.Get(context.Background(), overlapKey, gotOverlap); err != nil {
+		t.Fatal(err)
+	}
+	if !gotOverlap.IsReady() || gotOverlap.Status.Context == nil {
+		t.Fatalf("expected overlapping Context READY, got %+v", gotOverlap.Status)
+	}
+	rel := &kv1alpha1.Release{
+		ObjectMeta: metav1.ObjectMeta{Namespace: sourceOwnerNamespace, Name: "reader"},
+		Spec:       kv1alpha1.ReleaseSpec{Contexts: []kv1alpha1.NamespacedName{{Name: childOverlapName}}},
+	}
+	merged, _, rerr := ComputeContext(context.Background(), cl, rel, configstore.New(), nil)
+	if rerr != nil || len(merged["a"].([]interface{})) != 30000 {
+		t.Fatalf("ComputeContext failed on READY overlapping Context: rerr=%v", rerr)
+	}
+}

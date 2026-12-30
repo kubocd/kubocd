@@ -17,7 +17,9 @@ limitations under the License.
 package configstore_test
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"sort"
 	"strings"
 	"sync"
@@ -31,6 +33,7 @@ import (
 	fluxmeta "github.com/fluxcd/pkg/apis/meta"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
 const (
@@ -659,5 +662,101 @@ func TestGetPackageRedirectMatchesCaseInsensitiveHost(t *testing.T) {
 				t.Fatalf("GetPackageRedirect(%q) lost redirect addon fields: %+v", tc.oldURL, spec)
 			}
 		})
+	}
+}
+
+type blockingConfigReader struct {
+	mu          sync.Mutex
+	current     *v1alpha1.ConfigList
+	listErr     error
+	firstCalled chan struct{}
+	release     chan struct{}
+	calls       atomic.Int32
+}
+
+func (r *blockingConfigReader) Get(context.Context, client.ObjectKey, client.Object, ...client.GetOption) error {
+	return errors.New("not implemented")
+}
+
+func (r *blockingConfigReader) List(_ context.Context, list client.ObjectList, _ ...client.ListOption) error {
+	callNum := r.calls.Add(1)
+	if callNum == 1 && r.firstCalled != nil {
+		close(r.firstCalled)
+		<-r.release
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.listErr != nil {
+		return r.listErr
+	}
+	out := list.(*v1alpha1.ConfigList)
+	r.current.DeepCopyInto(out)
+	return nil
+}
+
+func TestSyncFromSerializesListAndPublish(t *testing.T) {
+	store := configstore.New()
+	reader := &blockingConfigReader{
+		current:     configsA(),
+		firstCalled: make(chan struct{}),
+		release:     make(chan struct{}),
+	}
+
+	// Caller 1 starts SyncFrom while cache holds configsA.
+	errCh1 := make(chan error, 1)
+	go func() {
+		_, err := store.SyncFrom(context.Background(), reader, defaultNamespace)
+		errCh1 <- err
+	}()
+	<-reader.firstCalled
+
+	// While caller 1 holds the lock inside List, caller 2 (ConfigReconciler) queues up
+	// after the cache advances to configsB.
+	reader.mu.Lock()
+	reader.current = configsB()
+	reader.mu.Unlock()
+
+	errCh2 := make(chan error, 1)
+	go func() {
+		_, err := store.SyncFrom(context.Background(), reader, defaultNamespace)
+		errCh2 <- err
+	}()
+	// Give caller 2 time to block on addMutex before releasing caller 1.
+	time.Sleep(20 * time.Millisecond)
+	close(reader.release)
+
+	if err := <-errCh1; err != nil {
+		t.Fatalf("caller 1 SyncFrom failed: %v", err)
+	}
+	if err := <-errCh2; err != nil {
+		t.Fatalf("caller 2 SyncFrom failed: %v", err)
+	}
+
+	// Both callers observed serialized snapshots so the final state MUST be configsB,
+	// never overwritten by stale configsA.
+	wantB := answers(t, loadedStore(t, configsB()))
+	got := answers(t, store)
+	for _, r := range readers {
+		if got[r.name] != wantB[r.name] {
+			t.Fatalf("after concurrent SyncFrom, %s = %s, want configsB %s", r.name, got[r.name], wantB[r.name])
+		}
+	}
+
+	// Identical SyncFrom does not bump Version and reports changed=false.
+	prevVer := store.Version()
+	changed, err := store.SyncFrom(context.Background(), reader, defaultNamespace)
+	if err != nil {
+		t.Fatalf("no-op SyncFrom failed: %v", err)
+	}
+	if changed || store.Version() != prevVer {
+		t.Fatalf("identical SyncFrom reported changed=%v version=%d (want false, %d)", changed, store.Version(), prevVer)
+	}
+
+	// List errors are wrapped with ErrConfigList while preserving existing state.
+	reader.mu.Lock()
+	reader.listErr = errors.New("apiserver timeout")
+	reader.mu.Unlock()
+	if _, err := store.SyncFrom(context.Background(), reader, defaultNamespace); !errors.Is(err, configstore.ErrConfigList) {
+		t.Fatalf("expected ErrConfigList on reader.List failure, got %v", err)
 	}
 }

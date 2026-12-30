@@ -28,6 +28,7 @@ import (
 	"kubocd/internal/misc"
 	"log/slog"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"path"
@@ -58,23 +59,44 @@ var errInsecureHelmRepoCredentials = errors.New(
 		"use --allowInsecureCredentials to allow authentication over HTTP",
 )
 
-func hasStrayAtOutsideUserinfo(u *url.URL) bool {
+func hasAmbiguousAtOutsideUserinfo(u *url.URL) bool {
+	if u == nil {
+		return false
+	}
 	clone := *u
 	clone.User = nil
-	return strings.Contains(clone.String(), "@")
+	if !strings.Contains(clone.String(), "@") {
+		return false
+	}
+	// Any '@' outside userinfo when userinfo is also present is ambiguous
+	// (e.g. https://user:p@ss.word/w@charts.example.invalid/index.yaml).
+	if u.User != nil {
+		return true
+	}
+	// Allow '@' in the path of credential-free URLs whose host is a dotted domain or IP literal;
+	// reject '@' in opaque data, host, query, fragment, or empty-path URLs.
+	if u.Opaque != "" || u.Path == "" || strings.Contains(u.Host, "@") ||
+		strings.Contains(u.RawQuery, "@") ||
+		strings.Contains(u.Fragment, "@") || strings.Contains(u.RawFragment, "@") {
+		return true
+	}
+	host := u.Hostname()
+	if host == "" {
+		return true
+	}
+	if _, err := netip.ParseAddr(host); err == nil {
+		return false
+	}
+	return !strings.Contains(host, ".")
 }
 
 func redactURL(raw string) string {
 	u, err := url.Parse(raw)
-	if err != nil || u.Scheme == "" || u.Host == "" || hasStrayAtOutsideUserinfo(u) {
+	if err != nil || u.Scheme == "" || u.Host == "" || hasAmbiguousAtOutsideUserinfo(u) {
 		return "<redacted-url>"
 	}
 	u.User, u.RawQuery, u.ForceQuery, u.Fragment, u.RawFragment = nil, "", false, "", ""
-	out := u.String()
-	if strings.Contains(out, "@") {
-		return "<redacted-url>"
-	}
-	return out
+	return u.String()
 }
 
 type helmRepoCredentials struct {
@@ -87,7 +109,7 @@ type helmRepoCredentials struct {
 
 func sanitizeHelmRepoURL(raw string, allowInsecure bool) (string, *helmRepoCredentials, error) {
 	u, err := url.Parse(raw)
-	if err != nil || u.Scheme == "" || (u.Host == "" && u.Opaque == "") || hasStrayAtOutsideUserinfo(u) {
+	if err != nil || u.Scheme == "" || (u.Host == "" && u.Opaque == "") || hasAmbiguousAtOutsideUserinfo(u) {
 		return "", nil, errors.New("invalid helmRepository URL")
 	}
 	u.Fragment, u.RawFragment = "", ""
@@ -129,7 +151,7 @@ func (g *boundedHTTPGetter) Get(href string, _ ...getter.Option) (*bytes.Buffer,
 	ctx, cancel := context.WithTimeout(context.Background(), g.timeout)
 	defer cancel()
 	parsedHref, err := url.Parse(href)
-	if err != nil || hasStrayAtOutsideUserinfo(parsedHref) {
+	if err != nil || hasAmbiguousAtOutsideUserinfo(parsedHref) {
 		return nil, errors.New("failed to prepare request for <redacted-url>")
 	}
 	if parsedHref.User != nil {

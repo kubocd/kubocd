@@ -273,13 +273,20 @@ func (f *PackageFetcher) extractionError(ctx context.Context, err error) error {
 	return fmt.Errorf("the package archive is invalid: %w", err)
 }
 
+// ManifestSizes separates a manifest's on-disk byte size from its decoded
+// in-memory cache weight (which accounts for YAML alias expansion).
+type ManifestSizes struct {
+	RawBytes    int64
+	CacheWeight int64
+}
+
 // LoadFile decodes the YAML file name of folder into target, as
 // misc.LoadYaml does, once its size is checked against the manifest limit. It
-// returns the bytes it read.
-func (f *PackageFetcher) LoadFile(folder string, name string, target interface{}) (int64, error) {
+// returns both the raw on-disk bytes and decoded cache weight.
+func (f *PackageFetcher) LoadFile(folder string, name string, target interface{}) (ManifestSizes, error) {
 	file, err := os.Open(filepath.Join(folder, name))
 	if err != nil {
-		return 0, err
+		return ManifestSizes{}, err
 	}
 	defer func() { _ = file.Close() }()
 	return decodeManifest(file, f.limits.ManifestSize, target)
@@ -287,14 +294,15 @@ func (f *PackageFetcher) LoadFile(folder string, name string, target interface{}
 
 // decodeManifest reads a manifest, one byte past limit at most, enforces limit
 // on both raw and alias-expanded YAML bytes, and decodes it into target. It
-// returns max(rawBytes, decodedBytes) for accurate cache weight accounting.
-func decodeManifest(manifest io.Reader, limit int64, target interface{}) (int64, error) {
+// returns RawBytes (for on-disk quota accounting) separately from CacheWeight
+// (max(rawBytes, decodedBytes) for in-memory PackageCache accounting).
+func decodeManifest(manifest io.Reader, limit int64, target interface{}) (ManifestSizes, error) {
 	content, err := io.ReadAll(io.LimitReader(manifest, limit+1))
 	if err != nil {
-		return 0, err
+		return ManifestSizes{}, err
 	}
 	if int64(len(content)) > limit {
-		return 0, packageLimitf("the file is more than the limit of %d bytes", limit)
+		return ManifestSizes{}, packageLimitf("the file is more than the limit of %d bytes", limit)
 	}
 	decodeLimit := 0
 	if limit > 0 {
@@ -303,9 +311,13 @@ func decodeManifest(manifest io.Reader, limit int64, target interface{}) (int64,
 	stats, err := misc.YamlDecodeWithLimit(string(content), target, decodeLimit)
 	if err != nil {
 		if errors.Is(err, misc.ErrYAMLTooManyNodes) && limit > 0 {
-			return 0, packageLimitf("the decoded manifest exceeds the limit of %d bytes", limit)
+			return ManifestSizes{}, packageLimitf("the decoded manifest exceeds the limit of %d bytes", limit)
 		}
-		return 0, err
+		return ManifestSizes{}, err
 	}
-	return max(int64(len(content)), int64(stats.DecodedBytes)), nil
+	rawBytes := int64(len(content))
+	return ManifestSizes{
+		RawBytes:    rawBytes,
+		CacheWeight: max(rawBytes, int64(stats.DecodedBytes)),
+	}, nil
 }

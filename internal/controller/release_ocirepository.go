@@ -305,7 +305,7 @@ func PopulateOciRepository(
 	}
 	if options.RestrictPackageSources {
 		finalRepo := strings.TrimPrefix(candidate.URL, "oci://")
-		if configStore == nil || !configStore.IsPackageSourceAllowed(finalRepo) {
+		if configStore == nil || !configStore.IsPackageSourceAllowedForTransport(finalRepo, candidate.Insecure) {
 			return errPackageSourceNotAllowed
 		}
 	}
@@ -369,12 +369,13 @@ func redirectAppliesToExisting(
 		return nil
 	}
 	existingRepo := kv1alpha1.StripOCIScheme(existing.Spec.URL)
-	if existing.Spec.Insecure || redirectSpec.Insecure {
-		// Under plain HTTP, explicit :443 and default port 80 are distinct endpoints.
-		if kv1alpha1.LowercaseOCIHost(existingRepo) != kv1alpha1.LowercaseOCIHost(normRedirectRepo) {
+	if existing.Spec.Insecure != redirectSpec.Insecure {
+		// Mismatched HTTP vs HTTPS transports cannot elide default ports (:80 vs :443).
+		if kv1alpha1.CanonicalizeOCIHostNoDefaultPort(existingRepo) != kv1alpha1.CanonicalizeOCIHostNoDefaultPort(normRedirectRepo) {
 			return nil
 		}
-	} else if kv1alpha1.CanonicalizeOCIHost(existingRepo) != kv1alpha1.CanonicalizeOCIHost(normRedirectRepo) {
+	} else if kv1alpha1.CanonicalizeOCIHostForTransport(existingRepo, existing.Spec.Insecure) !=
+		kv1alpha1.CanonicalizeOCIHostForTransport(normRedirectRepo, redirectSpec.Insecure) {
 		return nil
 	}
 	if existing.Spec.Reference == nil ||
@@ -420,8 +421,11 @@ func evaluateOciSanitization(
 		existing.Spec.Provider != "" && existing.Spec.Provider != sourcev1.GenericOCIProvider &&
 		(redirectSpec == nil || redirectSpec.Provider != existing.Spec.Provider)
 
+	effectiveInsecure := existing.Spec.Insecure && !clearInsecure
 	disallowedSource := opts.RestrictPackageSources &&
-		(store == nil || !store.IsPackageSourceAllowed(kv1alpha1.StripOCIScheme(existing.Spec.URL)))
+		(store == nil ||
+			!store.IsPackageSourceAllowedForTransport(kv1alpha1.StripOCIScheme(existing.Spec.URL), existing.Spec.Insecure) ||
+			(clearInsecure && !store.IsPackageSourceAllowedForTransport(kv1alpha1.StripOCIScheme(existing.Spec.URL), effectiveInsecure)))
 
 	clearCert := existing.Spec.CertSecretRef != nil && (errors.Is(populateErr, errReleaseCustomTransportNotAllowed) ||
 		(opts.RestrictPackageSources && (redirectSpec == nil || !localObjRefEqual(existing.Spec.CertSecretRef, redirectSpec.CertSecretRef))))

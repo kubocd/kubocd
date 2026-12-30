@@ -399,14 +399,58 @@ func (s *Schema) walkValidateCombinators(
 			}
 		}
 	}
-	for _, single := range []string{"not", "if", "then", "else"} {
-		if sub, exists := sch[single]; exists {
-			if err := s.walkValidateSchema(sub, doc, depth+1, pathBytes, state, ancestors); err != nil {
-				return err
+	if sub, exists := sch["not"]; exists {
+		if err := s.walkValidateSchema(sub, doc, depth+1, pathBytes, state, ancestors); err != nil {
+			return err
+		}
+	}
+	if ifSub, hasIf := sch["if"]; hasIf {
+		if err := s.walkValidateSchema(ifSub, doc, depth+1, pathBytes, state, ancestors); err != nil {
+			return err
+		}
+		evalThen, evalElse := true, true
+		if cond, isConst := s.staticBoolCondition(ifSub); isConst {
+			evalThen = cond
+			evalElse = !cond
+		}
+		if evalThen {
+			if sub, exists := sch["then"]; exists {
+				if err := s.walkValidateSchema(sub, doc, depth+1, pathBytes, state, ancestors); err != nil {
+					return err
+				}
+			}
+		}
+		if evalElse {
+			if sub, exists := sch["else"]; exists {
+				if err := s.walkValidateSchema(sub, doc, depth+1, pathBytes, state, ancestors); err != nil {
+					return err
+				}
 			}
 		}
 	}
 	return nil
+}
+
+func (s *Schema) staticBoolCondition(node interface{}) (bool, bool) {
+	for range MaxSchemaDepth + 1 {
+		if b, isBool := node.(bool); isBool {
+			return b, true
+		}
+		m, isMap := node.(map[string]interface{})
+		if !isMap || len(m) != 1 {
+			return false, false
+		}
+		refStr, isStr := m["$ref"].(string)
+		if !isStr {
+			return false, false
+		}
+		target, found := s.refTargets[refStr]
+		if !found {
+			return false, false
+		}
+		node = target
+	}
+	return false, false
 }
 
 func (s *Schema) walkValidateDependencies(

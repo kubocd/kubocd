@@ -87,14 +87,23 @@ func (s *gatedPublications) release() {
 	}
 }
 
-func (s *gatedPublications) AddConfigs(list *kubocdv1alpha1.ConfigList, namespace string) error {
+func (s *gatedPublications) waitGate() {
 	s.mu.Lock()
 	gate := s.gate
 	s.mu.Unlock()
 	if gate != nil {
 		<-gate
 	}
+}
+
+func (s *gatedPublications) AddConfigs(list *kubocdv1alpha1.ConfigList, namespace string) error {
+	s.waitGate()
 	return s.ConfigStore.AddConfigs(list, namespace)
+}
+
+func (s *gatedPublications) SyncFrom(ctx context.Context, reader client.Reader, namespace string) (bool, error) {
+	s.waitGate()
+	return s.ConfigStore.SyncFrom(ctx, reader, namespace)
 }
 
 // versionRecorder records, at each reconciliation of a Release, the version

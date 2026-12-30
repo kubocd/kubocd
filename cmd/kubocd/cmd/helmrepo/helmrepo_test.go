@@ -295,6 +295,11 @@ func TestMultiAtMalformedHelmRepoURLs(t *testing.T) {
 		"https://ci:p@secret#99@charts.example.com/repo",
 		"https://ci:p@secret?99@charts.example.com/repo",
 		"https://ci:p@ss/w0rd@charts.example.com/repo",
+		"https://user:p@ss.word/w@charts.example.invalid/index.yaml",
+		"https://user:pass@charts.example.invalid/packages/app@1.0.0/demo.tgz",
+		"https://user:123/sec@charts.example.invalid/index.yaml",
+		"https://token#sec@charts.example.invalid/index.yaml",
+		"https://charts.example.invalid?token=a@b",
 	} {
 		if got := redactURL(bad); got != "<redacted-url>" {
 			t.Errorf("redactURL(%q) = %q, want <redacted-url>", bad, got)
@@ -303,8 +308,39 @@ func TestMultiAtMalformedHelmRepoURLs(t *testing.T) {
 			t.Errorf("sanitizeHelmRepoURL(%q) succeeded with %q, want error", bad, clean)
 		}
 		_, err := gMulti.Get(bad)
-		if err == nil || strings.Contains(err.Error(), "secret") || strings.Contains(err.Error(), "w0rd") {
+		if err == nil || strings.Contains(err.Error(), "secret") ||
+			strings.Contains(err.Error(), "w0rd") || strings.Contains(err.Error(), "ss.word") {
 			t.Errorf("boundedHTTPGetter.Get(%q) = %v, want sanitized rejection", bad, err)
 		}
+	}
+
+	// Legitimate credential-free URLs with '@' in the path are allowed and preserved.
+	for _, safe := range []string{
+		"https://charts.example.invalid/packages/app@1.0.0/demo.tgz",
+		"https://charts.example.invalid:8443/packages/app@1.0.0/demo.tgz",
+		"http://127.0.0.1:8080/packages/app@1.0.0/demo.tgz",
+		"http://[::1]:8080/packages/app@1.0.0/demo.tgz",
+	} {
+		if got := redactURL(safe); got != safe {
+			t.Errorf("redactURL(%q) = %q, want preserved URL", safe, got)
+		}
+		clean, creds, err := sanitizeHelmRepoURL(safe, true)
+		if err != nil || clean != safe || creds != nil {
+			t.Errorf("sanitizeHelmRepoURL(%q) = (%q, %+v, %v), want (%q, nil, nil)", safe, clean, creds, err, safe)
+		}
+	}
+
+	// Live fetch of a credential-free chart URL containing '@' in its path succeeds.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/packages/app@1.0.0/demo.tgz" {
+			http.NotFound(w, r)
+			return
+		}
+		_, _ = w.Write([]byte("chart-bytes"))
+	}))
+	defer srv.Close()
+	buf, err := gMulti.Get(srv.URL + "/packages/app@1.0.0/demo.tgz")
+	if err != nil || buf.String() != "chart-bytes" {
+		t.Fatalf("boundedHTTPGetter.Get(@ in path) = (%q, %v), want chart-bytes", buf, err)
 	}
 }

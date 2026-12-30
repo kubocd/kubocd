@@ -1494,3 +1494,79 @@ func TestNumericAndAssertionErrorFanoutBounded(t *testing.T) {
 		t.Fatal("expected small failing numbers to report invalid result")
 	}
 }
+
+func TestStaticBoolIfSkipsUnreachableBranchRegexBudget(t *testing.T) {
+	const draft07 = "http://json-schema.org/draft-07/schema#"
+	// Build a heavy-enough pattern (~360 compiled insts, < 600 cap) so running it against a 30 KiB string
+	// exceeds maxValidatePatternWork (8 MiB) when reachable, while remaining well within compile caps.
+	heavyPat := "^" + strings.Repeat("(?:ab|cd)", 60) + "$"
+	heavySub := map[string]interface{}{"type": "string", "pattern": heavyPat}
+	longStr := strings.Repeat("ab", 15000)
+
+	// 1. if: false skips unreachable then branch.
+	schIfFalse, err := CompileSchema(map[string]interface{}{
+		"$schema": draft07,
+		"if":      false,
+		"then":    heavySub,
+		"else":    map[string]interface{}{"type": "string"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res, err := schIfFalse.Validate(longStr); err != nil || !res.Valid() {
+		t.Fatalf("if:false should skip unreachable then regex budget, got res=%v err=%v", res, err)
+	}
+
+	// 2. if: true skips unreachable else branch.
+	schIfTrue, err := CompileSchema(map[string]interface{}{
+		"$schema": draft07,
+		"if":      true,
+		"then":    map[string]interface{}{"type": "string"},
+		"else":    heavySub,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res, err := schIfTrue.Validate(longStr); err != nil || !res.Valid() {
+		t.Fatalf("if:true should skip unreachable else regex budget, got res=%v err=%v", res, err)
+	}
+
+	// 3. Missing if skips both then and else.
+	schNoIf, err := CompileSchema(map[string]interface{}{
+		"$schema": draft07,
+		"type":    "string",
+		"then":    heavySub,
+		"else":    heavySub,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res, err := schNoIf.Validate(longStr); err != nil || !res.Valid() {
+		t.Fatalf("missing if should skip then/else regex budget, got res=%v err=%v", res, err)
+	}
+
+	// 4. Reachable branches (if: true -> then; if: false -> else) MUST still enforce the regex budget.
+	schReachableThen, err := CompileSchema(map[string]interface{}{
+		"$schema": draft07,
+		"if":      true,
+		"then":    heavySub,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := schReachableThen.Validate(longStr); err == nil {
+		t.Fatal("expected reachable if:true -> then heavy regex to exceed validation pattern budget")
+	}
+
+	schReachableElse, err := CompileSchema(map[string]interface{}{
+		"$schema": draft07,
+		"if":      false,
+		"else":    heavySub,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := schReachableElse.Validate(longStr); err == nil {
+		t.Fatal("expected reachable if:false -> else heavy regex to exceed validation pattern budget")
+	}
+}

@@ -633,8 +633,9 @@ func bindMathFuncs(base, funcs template.FuncMap, check func(name string, args ..
 			return orig(a, rest...), nil
 		}
 	}
-	// Replace sprig's shopspring/decimal divf and mulf with constant-time IEEE-754
-	// float64 arithmetic to avoid arbitrary-precision big.Int exponent blowups.
+	// Evaluate divf and mulf with O(1) bounded floating-point decimal arithmetic
+	// (34 significant digits, capped exponent) to preserve Sprig's decimal semantics
+	// without shopspring/decimal big.Int exponent blowups, rejecting non-finite results.
 	funcs["divf"] = func(a interface{}, rest ...interface{}) (float64, error) {
 		if len(rest) >= maxMathArgs {
 			return 0, &limitError{msg: fmt.Sprintf("divf: exceeds the maximum of %d arguments", maxMathArgs)}
@@ -645,11 +646,21 @@ func bindMathFuncs(base, funcs template.FuncMap, check func(name string, args ..
 		if err := check("divf", rest...); err != nil {
 			return 0, err
 		}
-		res := origFloat64(a)
-		for _, x := range rest {
-			res /= origFloat64(x)
+		acc, err := boundedDecimalFromFloat("divf", origFloat64(a))
+		if err != nil {
+			return 0, err
 		}
-		return res, nil
+		for _, x := range rest {
+			bx, err := boundedDecimalFromFloat("divf", origFloat64(x))
+			if err != nil {
+				return 0, err
+			}
+			acc, err = divBoundedDecimal("divf", acc, bx)
+			if err != nil {
+				return 0, err
+			}
+		}
+		return acc.toFloat64("divf")
 	}
 	funcs["mulf"] = func(a interface{}, rest ...interface{}) (float64, error) {
 		if len(rest) >= maxMathArgs {
@@ -661,11 +672,21 @@ func bindMathFuncs(base, funcs template.FuncMap, check func(name string, args ..
 		if err := check("mulf", rest...); err != nil {
 			return 0, err
 		}
-		res := origFloat64(a)
-		for _, x := range rest {
-			res *= origFloat64(x)
+		acc, err := boundedDecimalFromFloat("mulf", origFloat64(a))
+		if err != nil {
+			return 0, err
 		}
-		return res, nil
+		for _, x := range rest {
+			bx, err := boundedDecimalFromFloat("mulf", origFloat64(x))
+			if err != nil {
+				return 0, err
+			}
+			acc, err = mulBoundedDecimal("mulf", acc, bx)
+			if err != nil {
+				return 0, err
+			}
+		}
+		return acc.toFloat64("mulf")
 	}
 }
 

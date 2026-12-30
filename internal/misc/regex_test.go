@@ -1,0 +1,71 @@
+/*
+Copyright 2026 Kubotal
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package misc
+
+import (
+	"errors"
+	"strings"
+	"testing"
+)
+
+func TestValidateBoundedRegexScopedFoldCaseFlags(t *testing.T) {
+	// Scoped (?i:...) must not leak fold-case onto subsequent non-folded ranges.
+	allowed := []string{
+		`(?i:api)[一-龥]`,
+		`(?i)a(?-i)[一-龥]`,
+		`(?i:a(?-i:[一-龥]))`,
+		`((?i)a)[一-龥]`,
+		`[(?i)][一-龥]`,
+		`\Q(?i)\E[一-龥]`,
+		`(?i-i)[一-龥]`,
+	}
+	for _, pat := range allowed {
+		if _, err := ValidateBoundedRegexMetrics("test", pat, DefaultMaxRegexPatternLen, DefaultMaxRegexProgInst); err != nil {
+			t.Errorf("ValidateBoundedRegexMetrics(%q) unexpectedly failed: %v", pat, err)
+		}
+	}
+
+	// Active fold-case ranges exceeding DefaultMaxRegexFoldedClassRunes must remain rejected.
+	rejected := []string{
+		`(?i)[一-龥]`,
+		`(?i:[一-龥])`,
+		`(?i:a(?-i:b)[一-龥])`,
+		`(?i)(a(?-i)b)[一-龥]`,
+		`(?im)[一-龥]`,
+	}
+	for _, pat := range rejected {
+		if _, err := ValidateBoundedRegexMetrics("test", pat, DefaultMaxRegexPatternLen, DefaultMaxRegexProgInst); !errors.Is(err, ErrRegexLimit) {
+			t.Errorf("ValidateBoundedRegexMetrics(%q) = %v, want ErrRegexLimit", pat, err)
+		}
+	}
+}
+
+func TestValidateSafePathSegmentUnified(t *testing.T) {
+	for _, ok := range []string{"demo", "app-1", "1.0.0", "1.2.3-rc.1+build.4", "a_b"} {
+		if err := ValidateSafePathSegment(ok); err != nil {
+			t.Errorf("ValidateSafePathSegment(%q) failed: %v", ok, err)
+		}
+	}
+	for _, bad := range []string{
+		"", ".", "..", ".hidden", "-demo", "a..b", "a/b", `a\b`, "a:b", "a b", "a\nb",
+		"nonascii-\u00e9", strings.Repeat("a", MaxSafePathSegmentLen+1),
+	} {
+		if err := ValidateSafePathSegment(bad); err == nil {
+			t.Errorf("ValidateSafePathSegment(%q) unexpectedly succeeded", bad)
+		}
+	}
+}

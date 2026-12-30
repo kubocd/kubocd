@@ -186,3 +186,24 @@ func FlattenNamespacedNames(nsa []kv1alpha1.NamespacedName) string {
 	}
 	return strings.Join(ctxs, ",")
 }
+
+// MaxSafePathSegmentLen bounds single-segment chart, version, and module path components.
+const MaxSafePathSegmentLen = 128
+
+// ValidateSafePathSegment enforces a single printable ASCII path segment used across
+// CLI packaging, package extraction, and controller chart publishing (no empty values,
+// length above MaxSafePathSegmentLen, leading '.' or '-', any '..' sequence, control or
+// non-ASCII bytes, or path/drive separators).
+func ValidateSafePathSegment(value string) error {
+	if value == "" || len(value) > MaxSafePathSegmentLen ||
+		strings.HasPrefix(value, ".") || strings.HasPrefix(value, "-") || strings.Contains(value, "..") {
+		return errors.New("must stay a single safe path segment")
+	}
+	for i := 0; i < len(value); i++ {
+		c := value[i]
+		if c <= 0x20 || c >= 0x7f || c == '/' || c == '\\' || c == ':' {
+			return errors.New("contains disallowed path segment character")
+		}
+	}
+	return nil
+}

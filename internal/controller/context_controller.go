@@ -183,6 +183,11 @@ func (r *ContextReconciler) reconcile2(ctx context.Context, req ctrl.Request, lo
 				fmt.Errorf("%w: merged status context exceeds %d bytes", errContextTooLarge, MaxContextStatusBytes),
 				true, reasonContextTooLarge))
 		}
+		if _, err := misc.CountJSONBounds(ba, MaxCRDJSONDepth, MaxCRDJSONNodes); err != nil {
+			return r.reportError(op, NewReconcileError(
+				fmt.Errorf("%w: merged status context %w", errContextTooLarge, err),
+				true, reasonContextTooLarge))
+		}
 		kcontext.Status.Context = &apiextensionsv1.JSON{
 			Raw: ba,
 		}

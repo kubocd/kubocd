@@ -109,16 +109,15 @@ func (r *ReleaseReconciler) seedConfigStoreOnce(ctx context.Context) error {
 	if r.configStoreSeeded {
 		return nil
 	}
-	configs := &kv1alpha1.ConfigList{}
-	if err := r.List(ctx, configs, client.InNamespace(r.MyPodNamespace)); err != nil {
-		return fmt.Errorf("could not sync config store from Config cache: %s", apiError(err))
-	}
-	prevVersion := r.ConfigStore.Version()
-	if err := r.ConfigStore.AddConfigs(configs, r.MyPodNamespace); err != nil {
+	changed, err := r.ConfigStore.SyncFrom(ctx, r.Client, r.MyPodNamespace)
+	if err != nil {
+		if errors.Is(err, configstore.ErrConfigList) {
+			return fmt.Errorf("could not sync config store from Config cache: %s", apiError(err))
+		}
 		return err
 	}
 	r.configStoreSeeded = true
-	if r.ConfigPublished != nil && r.ConfigStore.Version() != prevVersion {
+	if r.ConfigPublished != nil && changed {
 		select {
 		case r.ConfigPublished <- event.GenericEvent{Object: &kv1alpha1.Config{
 			ObjectMeta: metav1.ObjectMeta{Namespace: r.MyPodNamespace, Name: "resync"}}}:
@@ -589,12 +588,12 @@ func (r *ReleaseReconciler) reconcile2(ctx context.Context, req ctrl.Request, lo
 			}
 		} else {
 			pck := &kubopackage.Package{}
-			originalSize, err := r.Fetcher.LoadFile(metaFolder, "original.yaml", pck)
+			originalSizes, err := r.Fetcher.LoadFile(metaFolder, "original.yaml", pck)
 			if err != nil {
 				return r.reportError(op, NewReconcileError(fmt.Errorf("error while parsing package original.yaml file: %w", err), true, "OCIImage"), forceUpdate)
 			}
 			status := &kubopackage.Status{}
-			statusSize, err := r.Fetcher.LoadFile(metaFolder, "status.yaml", status)
+			statusSizes, err := r.Fetcher.LoadFile(metaFolder, "status.yaml", status)
 			if err != nil {
 				return r.reportError(op, NewReconcileError(fmt.Errorf("error while parsing status.yaml file: %w", err), true, "OCIImage"), forceUpdate)
 			}
@@ -605,7 +604,7 @@ func (r *ReleaseReconciler) reconcile2(ctx context.Context, req ctrl.Request, lo
 			}
 			// A package loaded while the Configs changed can hold two configurations
 			if r.PackageCache != nil && r.ConfigStore.Version() == configVersion {
-				r.PackageCache.Set(packageKey, op.pckContainer, op.pckContainer.CacheWeight(originalSize+statusSize))
+				r.PackageCache.Set(packageKey, op.pckContainer, op.pckContainer.CacheWeight(originalSizes.CacheWeight+statusSizes.CacheWeight))
 			}
 		}
 	}

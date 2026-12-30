@@ -412,30 +412,55 @@ func matchPOSIXClass(s string) int {
 	return 0
 }
 
-// hasInlineFoldCase reports a conservative superset of patterns that enable
-// inline case-folding (?i). Scanning without context skipping prevents any
-// character-class or quoting parser differential from hiding an active (?i).
-func hasInlineFoldCase(pattern string) bool {
-	for i := 0; i+2 < len(pattern); i++ {
-		if pattern[i] != '(' || pattern[i+1] != '?' {
-			continue
-		}
-		negated := false
-		for j := i + 2; j < len(pattern); j++ {
-			switch pattern[j] {
-			case 'i':
-				if !negated {
-					return true
-				}
-			case 'm', 's', 'U':
-			case '-':
-				negated = true
-			default:
-				j = len(pattern)
+// parseInlineGroupOpen inspects an opening '(' at index i outside character classes
+// and returns the next scan index, whether to push a group scope onto flagStack,
+// the active FoldCase flag for the pushed or updated scope, and whether the directive
+// updates the current scope in place (e.g. (?i) or (?-i)).
+func parseInlineGroupOpen(pattern string, i int, currentFolded bool) (nextIdx int, push bool, newFolded bool, updateTop bool) {
+	if i+1 >= len(pattern) || pattern[i+1] != '?' {
+		return i + 1, true, currentFolded, false
+	}
+	setI, clearI, negated, sawFlag := false, false, false, false
+	for j := i + 2; j < len(pattern); j++ {
+		switch pattern[j] {
+		case 'i':
+			sawFlag = true
+			if !negated {
+				setI, clearI = true, false
+			} else {
+				clearI, setI = true, false
 			}
+		case 'm', 's', 'U':
+			sawFlag = true
+		case '-':
+			if negated {
+				return i + 1, true, currentFolded || setI, false
+			}
+			negated = true
+		case ')':
+			if !sawFlag {
+				return i + 1, true, currentFolded, false
+			}
+			next := currentFolded
+			if setI {
+				next = true
+			} else if clearI {
+				next = false
+			}
+			return j + 1, false, next, true
+		case ':':
+			child := currentFolded
+			if setI {
+				child = true
+			} else if clearI {
+				child = false
+			}
+			return j + 1, true, child, false
+		default:
+			return i + 1, true, currentFolded || setI, false
 		}
 	}
-	return false
+	return i + 1, true, currentFolded || setI, false
 }
 
 func parseRegexClassAtom(pattern string, i int) (rune, int, bool) {
@@ -575,73 +600,120 @@ func isPerlClassEscape(b byte) bool {
 	return b == 'd' || b == 'D' || b == 's' || b == 'S' || b == 'w' || b == 'W'
 }
 
+type regexClassScan struct {
+	foldedRunes        int
+	classEscapes       int
+	foldedClassEscapes int
+	foldedUnicodeClass int
+}
+
+func (res *regexClassScan) recordClassEscape(folded bool) {
+	if folded {
+		res.foldedClassEscapes++
+	} else {
+		res.classEscapes++
+	}
+}
+
+func (res *regexClassScan) recordBackslashToken(b byte, folded bool) {
+	if isPerlClassEscape(b) {
+		res.recordClassEscape(folded)
+	} else if folded && (b == 'p' || b == 'P') {
+		res.foldedUnicodeClass++
+	}
+}
+
+func scanRegexBracketClass(name, pattern string, start int, folded bool, maxRunes int, res *regexClassScan) (int, error) {
+	i := start + 1
+	if i < len(pattern) && pattern[i] == '^' {
+		i++
+	}
+	first := true
+	for i < len(pattern) {
+		if !first && pattern[i] == ']' {
+			return i + 1, nil
+		}
+		first = false
+		if n := matchPOSIXClass(pattern[i:]); n > 0 {
+			res.recordClassEscape(folded)
+			i += n
+			continue
+		}
+		if pattern[i] == '\\' && i+1 < len(pattern) {
+			res.recordBackslashToken(pattern[i+1], folded)
+		}
+		lo, nextIdx, ok := parseRegexClassAtom(pattern, i)
+		i = nextIdx
+		if !ok || i+1 >= len(pattern) || pattern[i] != '-' || pattern[i+1] == ']' {
+			continue
+		}
+		hi, afterHi, hiOK := parseRegexClassAtom(pattern, i+1)
+		if !hiOK {
+			i++
+			continue
+		}
+		i = afterHi
+		if folded && hi >= lo && hi >= 0x0041 {
+			span := int(hi-lo) + 1
+			if span > maxRunes-res.foldedRunes {
+				return i, fmt.Errorf(
+					"%w: %s: case-folded character class range exceeds the maximum of %d runes",
+					ErrRegexLimit, name, maxRunes,
+				)
+			}
+			res.foldedRunes += span
+		}
+	}
+	return i, nil
+}
+
 // scanRegexClassParseCost validates case-folded character-class range spans and
 // counts pre-simplification class expansion work (explicit folded ranges plus
-// Perl/POSIX class escapes) that syntax.Parse executes before cleanClass or
-// Simplify collapses the NFA.
-func scanRegexClassParseCost(name, pattern string, folded bool, maxRunes int) (foldedRunes, classEscapes int, err error) {
+// Perl/POSIX/Unicode class escapes) while tracking scoped (?i:...) / (?i) / (?-i)
+// group flags according to Go regexp/syntax Perl scoping rules.
+func scanRegexClassParseCost(name, pattern string, maxRunes int) (regexClassScan, error) {
+	var res regexClassScan
+	flagStack := []bool{false}
 	for i := 0; i < len(pattern); {
-		if pattern[i] == '\\' {
+		folded := flagStack[len(flagStack)-1]
+		switch pattern[i] {
+		case '\\':
 			if i+1 < len(pattern) && pattern[i+1] == 'Q' {
 				end := strings.Index(pattern[i+2:], `\E`)
 				if end < 0 {
-					return foldedRunes, classEscapes, nil
+					return res, nil
 				}
 				i += 2 + end + 2
 				continue
 			}
-			if i+1 < len(pattern) && isPerlClassEscape(pattern[i+1]) {
-				classEscapes++
+			if i+1 < len(pattern) {
+				res.recordBackslashToken(pattern[i+1], folded)
 			}
 			i += 2
-			continue
-		}
-		if pattern[i] != '[' {
-			i++
-			continue
-		}
-		i++
-		if i < len(pattern) && pattern[i] == '^' {
-			i++
-		}
-		first := true
-		for i < len(pattern) {
-			if !first && pattern[i] == ']' {
-				i++
-				break
+		case '(':
+			nextIdx, push, newFolded, updateTop := parseInlineGroupOpen(pattern, i, folded)
+			if updateTop {
+				flagStack[len(flagStack)-1] = newFolded
+			} else if push {
+				flagStack = append(flagStack, newFolded)
 			}
-			first = false
-			if n := matchPOSIXClass(pattern[i:]); n > 0 {
-				classEscapes++
-				i += n
-				continue
-			}
-			if pattern[i] == '\\' && i+1 < len(pattern) && isPerlClassEscape(pattern[i+1]) {
-				classEscapes++
-			}
-			lo, nextIdx, ok := parseRegexClassAtom(pattern, i)
 			i = nextIdx
-			if ok && i+1 < len(pattern) && pattern[i] == '-' && pattern[i+1] != ']' {
-				hi, afterHi, hiOK := parseRegexClassAtom(pattern, i+1)
-				if hiOK {
-					i = afterHi
-					if folded && hi >= lo && hi >= 0x0041 {
-						span := int(hi-lo) + 1
-						if span > maxRunes-foldedRunes {
-							return 0, 0, fmt.Errorf(
-								"%w: %s: case-folded character class range exceeds the maximum of %d runes",
-								ErrRegexLimit, name, maxRunes,
-							)
-						}
-						foldedRunes += span
-					}
-				} else {
-					i++
-				}
+		case ')':
+			if len(flagStack) > 1 {
+				flagStack = flagStack[:len(flagStack)-1]
 			}
+			i++
+		case '[':
+			var err error
+			i, err = scanRegexBracketClass(name, pattern, i, folded, maxRunes, &res)
+			if err != nil {
+				return regexClassScan{}, err
+			}
+		default:
+			i++
 		}
 	}
-	return foldedRunes, classEscapes, nil
+	return res, nil
 }
 
 // ValidateBoundedRegexMetrics parses and validates pattern with regexp/syntax,
@@ -656,22 +728,21 @@ func ValidateBoundedRegexMetrics(name, pattern string, maxLen, maxInst int) (Reg
 	if unicodeClasses > DefaultMaxRegexUnicodeClasses {
 		return RegexMetrics{}, fmt.Errorf("%w: %s: pattern exceeds the maximum of %d Unicode property classes", ErrRegexLimit, name, DefaultMaxRegexUnicodeClasses)
 	}
-	folded := hasInlineFoldCase(pattern)
-	foldedRunes, classEscapes, err := scanRegexClassParseCost(name, pattern, folded, DefaultMaxRegexFoldedClassRunes)
+	scan, err := scanRegexClassParseCost(name, pattern, DefaultMaxRegexFoldedClassRunes)
 	if err != nil {
 		return RegexMetrics{}, err
 	}
-	if classEscapes > DefaultMaxRegexClassEscapes {
+	totalClassEscapes := scan.classEscapes + scan.foldedClassEscapes
+	if totalClassEscapes > DefaultMaxRegexClassEscapes {
 		return RegexMetrics{}, fmt.Errorf(
 			"%w: %s: pattern exceeds the maximum of %d character-class escapes",
 			ErrRegexLimit, name, DefaultMaxRegexClassEscapes,
 		)
 	}
-	unicodeWeight, escapeWeight := 1024, 8
-	if folded {
-		unicodeWeight, escapeWeight = 2048, 64
-	}
-	parseCost := unicodeClasses*unicodeWeight + foldedRunes + classEscapes*escapeWeight + len(pattern)/4
+	foldedUnicode := min(scan.foldedUnicodeClass, unicodeClasses)
+	unfoldedUnicode := unicodeClasses - foldedUnicode
+	parseCost := unfoldedUnicode*1024 + foldedUnicode*2048 +
+		scan.foldedRunes + scan.classEscapes*8 + scan.foldedClassEscapes*64 + len(pattern)/4
 	if parseCost > DefaultMaxRegexParseCost {
 		return RegexMetrics{}, fmt.Errorf(
 			"%w: %s: pattern exceeds the maximum parse complexity of %d",

@@ -134,14 +134,47 @@ func provisionerPreview(ctx context.Context, reader client.Reader, namespace str
 	return values, placeholders, nil
 }
 
+func stripTopLevelCompleteness(schema map[string]interface{}, depth int) map[string]interface{} {
+	partial := maps.Clone(schema)
+	delete(partial, "required")
+	delete(partial, "minProperties")
+	if deps, ok := partial["dependencies"].(map[string]interface{}); ok {
+		kept := make(map[string]interface{}, len(deps))
+		for k, v := range deps {
+			if _, isPropList := v.([]interface{}); !isPropList {
+				kept[k] = v
+			}
+		}
+		if len(kept) == 0 {
+			delete(partial, "dependencies")
+		} else {
+			partial["dependencies"] = kept
+		}
+	}
+	if depth < kuboschema.MaxSchemaDepth {
+		if allOf, ok := partial["allOf"].([]interface{}); ok {
+			cloned := make([]interface{}, len(allOf))
+			for i, item := range allOf {
+				if sub, isMap := item.(map[string]interface{}); isMap {
+					cloned[i] = stripTopLevelCompleteness(sub, depth+1)
+				} else {
+					cloned[i] = item
+				}
+			}
+			partial["allOf"] = cloned
+		}
+	}
+	return partial
+}
+
 func validateAnnouncedValues(announced, schema map[string]interface{}, provisioner, contract string) error {
 	if len(announced) == 0 || schema == nil {
 		return nil
 	}
 	// Validate announced properties against the contract schema without top-level
-	// required fields (which the provisioner populates per claim at bind time).
-	partialSchema := maps.Clone(schema)
-	delete(partialSchema, "required")
+	// whole-object completeness constraints (required, minProperties, property-list
+	// dependencies) that are only satisfied once per-claim fields and defaults merge.
+	partialSchema := stripTopLevelCompleteness(schema, 0)
 	compiled, err := kuboschema.CompileSchema(partialSchema)
 	if err != nil {
 		return fmt.Errorf("contract '%s' schema validation failed: %w", contract, err)

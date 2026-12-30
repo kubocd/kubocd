@@ -714,15 +714,11 @@ func (c *configStoreSyncRunnable) Start(ctx context.Context) error {
 	if !c.cache.WaitForCacheSync(ctx) {
 		return nil
 	}
-	configs := &kubocdv1alpha1.ConfigList{}
-	if err := c.reader.List(ctx, configs, client.InNamespace(c.myPodNamespace)); err != nil {
+	changed, err := c.configStore.SyncFrom(ctx, c.reader, c.myPodNamespace)
+	if err != nil {
 		return fmt.Errorf("sync config store from Config cache: %w", err)
 	}
-	prevVersion := c.configStore.Version()
-	if err := c.configStore.AddConfigs(configs, c.myPodNamespace); err != nil {
-		return err
-	}
-	if c.published != nil && c.configStore.Version() != prevVersion {
+	if c.published != nil && changed {
 		c.logger.V(0).Info("Resynchronized ConfigStore after cache sync / leader election")
 		select {
 		case c.published <- event.GenericEvent{Object: &kubocdv1alpha1.Config{

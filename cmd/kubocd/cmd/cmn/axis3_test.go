@@ -103,21 +103,23 @@ func TestStripURLCredentialsPreservesSSHUsernameAndStripsSecrets(t *testing.T) {
 		safeVersionChart = "https://charts.example.invalid/packages/app@1.0.0/demo.tgz"
 		safePortChart    = "https://charts.example.invalid:8443/packages/app@1.0.0/demo.tgz"
 		badPortRepo      = "https://git.test:bad/repo.git"
+		multiAtDottedSSH = "ssh://git:p@ss.word/w@github.com/org/repo.git"
 	)
 	cases := map[string]string{
 		cleanSSHRepo: cleanSSHRepo,
 		safeSSHRepo:  safeSSHRepo,
-		"ssh://git:topsecret@github.com:22/org/repo.git":              "ssh://git@github.com:22/org/repo.git",
-		"https://user:secret-token@github.com/org/repo.git":           cleanHTTPSRepo,
-		"https://ghp_tokenonly@github.com/org/repo.git":               cleanHTTPSRepo,
-		"https://user:sec?ret@charts.example.invalid/index.yaml":      cleanChartIndex,
-		"https://token#secret@charts.example.invalid/index.yaml":      cleanChartIndex,
-		"https://user:p/w@charts.example.invalid/index.yaml":          cleanChartIndex,
-		"https://user:123/sec@github.com/org/repo.git":                cleanHTTPSRepo,
-		"https://user:123/sec?ret@charts.example.invalid/index.yaml":  cleanChartIndex,
-		"https://user:123/sec#frag@charts.example.invalid/index.yaml": cleanChartIndex,
-		"https://user:p@ss/w@github.com/org/repo.git?email=dev@example.test": cleanHTTPSRepo +
-			"?email=dev@example.test",
+		"ssh://git:topsecret@github.com:22/org/repo.git":                     "ssh://git@github.com:22/org/repo.git",
+		"https://user:secret-token@github.com/org/repo.git":                  cleanHTTPSRepo,
+		"https://ghp_tokenonly@github.com/org/repo.git":                      cleanHTTPSRepo,
+		"https://user:sec?ret@charts.example.invalid/index.yaml":             cleanChartIndex,
+		"https://token#secret@charts.example.invalid/index.yaml":             cleanChartIndex,
+		"https://user:p/w@charts.example.invalid/index.yaml":                 cleanChartIndex,
+		"https://user:123/sec@github.com/org/repo.git":                       cleanHTTPSRepo,
+		"https://user:123/sec?ret@charts.example.invalid/index.yaml":         cleanChartIndex,
+		"https://user:123/sec#frag@charts.example.invalid/index.yaml":        cleanChartIndex,
+		"https://user:p@ss/w@github.com/org/repo.git?email=dev@example.test": redactedURLPlaceholder,
+		"https://user:p@ss.word/w@charts.example.invalid/index.yaml":         redactedURLPlaceholder,
+		multiAtDottedSSH: redactedURLPlaceholder,
 		"https://user:p@SECRET?foo@github.com/org/repo.git":                    cleanHTTPSRepo,
 		"ssh://git:p@SECRET/w@github.com/org/repo.git":                         cleanSSHRepo,
 		"https://ghp_SECRET?a=b@github.com":                                    cleanGitHubHost,
@@ -129,7 +131,7 @@ func TestStripURLCredentialsPreservesSSHUsernameAndStripsSecrets(t *testing.T) {
 		"https://ghp_SECRET?foo@git.test:bad/repo.git":                         badPortRepo,
 		"https://ghp_SECRET#sec@git.test:bad/repo.git":                         badPortRepo,
 		"https://user:123/sec@git.test:bad/repo.git":                           badPortRepo,
-		"https://user:pass@charts.example.invalid/packages/app@1.0.0/demo.tgz": safeVersionChart,
+		"https://user:pass@charts.example.invalid/packages/app@1.0.0/demo.tgz": redactedURLPlaceholder,
 		safeTeamRepo:     safeTeamRepo,
 		safeVersionChart: safeVersionChart,
 		safePortChart:    safePortChart,
@@ -358,5 +360,16 @@ func TestUpdateChartDependenciesSeedsIsolatedRegistryAndDockerConfigs(t *testing
 	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
 	if err := updateChartDependencies(t.TempDir()); err != nil {
 		t.Fatalf("updateChartDependencies did not seed isolated registry/docker auth configs: %v", err)
+	}
+}
+
+func TestUnifiedChartAndPathSegmentValidation(t *testing.T) {
+	for _, bad := range []string{".hidden", "-demo", "..", "a..b", "a/b"} {
+		if err := validateChartArchiveSegment("name", bad); err == nil {
+			t.Errorf("validateChartArchiveSegment(%q) unexpectedly succeeded", bad)
+		}
+		if err := validateSafePathSegment("chart", bad); err == nil || !strings.Contains(err.Error(), "trusted parent") {
+			t.Errorf("validateSafePathSegment(%q) = %v, want error mentioning trusted parent", bad, err)
+		}
 	}
 }

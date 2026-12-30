@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"maps"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"slices"
@@ -1867,6 +1868,125 @@ func TestChartsStrictBooleanSecurityToggles(t *testing.T) {
 			}); err == nil {
 				t.Fatalf("expected controller.replicaCount=%v to fail rendering", bad)
 			}
+		}
+	})
+}
+
+func TestMakefileInjectChartImageDigestGuards(t *testing.T) {
+	if _, err := exec.LookPath("make"); err != nil {
+		t.Skip("make not available in PATH")
+	}
+	repoRoot, err := filepath.Abs(filepath.Join("..", ".."))
+	if err != nil {
+		t.Fatal(err)
+	}
+	makefilePath := filepath.Join(repoRoot, "Makefile")
+	digest := "sha256:" + strings.Repeat("b", 64)
+	const (
+		reg        = "registry.local"
+		appVersion = "v0.6.0"
+		sentinel   = "SENTINEL_AFTER_INJECT"
+	)
+
+	runInject := func(t *testing.T, valuesYAML, metaOverride string) (string, string, error) {
+		t.Helper()
+		work := t.TempDir()
+		chartDir := filepath.Join(work, "chart")
+		tmpDir := filepath.Join(work, "tmp")
+		if err := os.MkdirAll(chartDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(tmpDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		valuesPath := filepath.Join(chartDir, "values.yaml")
+		if err := os.WriteFile(valuesPath, []byte(valuesYAML), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(tmpDir, "image.digest"), []byte(digest+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		meta := metaOverride
+		if meta == "" {
+			meta = fmt.Sprintf("IMG_REPO=%s/exec/kubocd\nAPP_VERSION=%s\nGIT_SHA=unknown\nDIGEST=%s\n", reg, appVersion, digest)
+		}
+		if err := os.WriteFile(filepath.Join(tmpDir, "image.digest.meta"), []byte(meta), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		harnessPath := filepath.Join(work, "harness.mk")
+		harness := "test-inject:\n" +
+			"\t@set -euo pipefail; \\\n" +
+			"\t$(call inject-chart-image-digest,$(CHART_DIR)); \\\n" +
+			"\techo " + sentinel + "\n"
+		if err := os.WriteFile(harnessPath, []byte(harness), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		cmd := exec.Command("make", "-s", "-f", makefilePath, "-f", harnessPath, "test-inject",
+			"REGISTRY="+reg, "REQUIRE_IMAGE_DIGEST=true", "CHART_DIR="+chartDir)
+		cmd.Dir = work
+		out, runErr := cmd.CombinedOutput()
+		after, readErr := os.ReadFile(valuesPath)
+		if readErr != nil {
+			t.Fatal(readErr)
+		}
+		return string(out), string(after), runErr
+	}
+
+	t.Run("single placeholder succeeds and injects digest", func(t *testing.T) {
+		in := "image:\n  repository: foo\n  digest: \"\"\n"
+		out, after, err := runInject(t, in, "")
+		if err != nil {
+			t.Fatalf("expected success, got err=%v output=%q", err, out)
+		}
+		if !strings.Contains(out, sentinel) {
+			t.Fatalf("expected sentinel after inject, got %q", out)
+		}
+		want := fmt.Sprintf("image:\n  repository: foo\n  digest: %q\n", digest)
+		if after != want {
+			t.Fatalf("values.yaml = %q, want %q", after, want)
+		}
+	})
+
+	t.Run("missing placeholder aborts before downstream commands", func(t *testing.T) {
+		in := "image:\n  repository: foo\n  tag: v0.6.0\n"
+		out, after, err := runInject(t, in, "")
+		if err == nil {
+			t.Fatalf("expected missing placeholder to abort under set -e, got success: %q", out)
+		}
+		if strings.Contains(out, sentinel) {
+			t.Fatalf("shell continued past failed awk inject: %q", out)
+		}
+		if !strings.Contains(out, "expected exactly one image.digest placeholder, replaced 0") {
+			t.Fatalf("unexpected error output: %q", out)
+		}
+		if after != in {
+			t.Fatalf("values.yaml was unexpectedly mutated: %q", after)
+		}
+	})
+
+	t.Run("duplicate placeholders abort before downstream commands", func(t *testing.T) {
+		in := "image:\n  digest: \"\"\n  digest: \"\"\n"
+		out, after, err := runInject(t, in, "")
+		if err == nil {
+			t.Fatalf("expected duplicate placeholders to abort under set -e, got success: %q", out)
+		}
+		if strings.Contains(out, sentinel) {
+			t.Fatalf("shell continued past failed awk inject: %q", out)
+		}
+		if !strings.Contains(out, "expected exactly one image.digest placeholder, replaced 2") {
+			t.Fatalf("unexpected error output: %q", out)
+		}
+		if after != in {
+			t.Fatalf("values.yaml was unexpectedly mutated: %q", after)
+		}
+	})
+
+	t.Run("mismatched metadata aborts before downstream commands", func(t *testing.T) {
+		in := "image:\n  digest: \"\"\n"
+		badMeta := fmt.Sprintf("IMG_REPO=%s/exec/kubocd\nAPP_VERSION=v9.9.9\nGIT_SHA=unknown\nDIGEST=%s\n", reg, digest)
+		out, after, err := runInject(t, in, badMeta)
+		if err == nil || strings.Contains(out, sentinel) || after != in {
+			t.Fatalf("expected metadata mismatch abort: err=%v out=%q after=%q", err, out, after)
 		}
 	})
 }

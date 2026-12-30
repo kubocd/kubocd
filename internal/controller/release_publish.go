@@ -53,7 +53,6 @@ import (
 )
 
 const (
-	maxChartSegmentLen     = 128
 	servedRevisionFileName = "served-revision.txt"
 	chartIndexAPIVersion   = "v1"
 	chartAPIVersionV1      = "v1"
@@ -268,20 +267,8 @@ func (idx *chartIndexFile) sortEntries() {
 }
 
 func validateChartFileSegment(field, value string) error {
-	if value == "" || len(value) > maxChartSegmentLen {
-		return fmt.Errorf("invalid chart %s length", field)
-	}
-	if value == "." || value == ".." || strings.HasPrefix(value, ".") || strings.HasPrefix(value, "-") {
-		return fmt.Errorf("invalid chart %s", field)
-	}
-	for i := 0; i < len(value); i++ {
-		c := value[i]
-		if c <= 0x20 || c >= 0x7f || c == '/' || c == '\\' || c == ':' {
-			return fmt.Errorf("invalid character in chart %s", field)
-		}
-	}
-	if strings.Contains(value, "..") {
-		return fmt.Errorf("invalid chart %s", field)
+	if err := misc.ValidateSafePathSegment(value); err != nil {
+		return fmt.Errorf("invalid chart %s: %w", field, err)
 	}
 	return nil
 }
@@ -341,12 +328,12 @@ func (r *ReleaseReconciler) stageAndPublishPackage(
 
 	// Validate package manifests and SetPackage BEFORE publishing anything or updating HelmRepository.
 	pck := &kubopackage.Package{}
-	originalSize, err := r.Fetcher.LoadFile(stageDir, "original.yaml", pck)
+	originalSizes, err := r.Fetcher.LoadFile(stageDir, "original.yaml", pck)
 	if err != nil {
 		return nil, 0, NewReconcileError(fmt.Errorf("error while parsing package original.yaml file: %w", err), true, "OCIImage")
 	}
 	status := &kubopackage.Status{}
-	statusSize, err := r.Fetcher.LoadFile(stageDir, "status.yaml", status)
+	statusSizes, err := r.Fetcher.LoadFile(stageDir, "status.yaml", status)
 	if err != nil {
 		return nil, 0, NewReconcileError(fmt.Errorf("error while parsing status.yaml file: %w", err), true, "OCIImage")
 	}
@@ -375,7 +362,8 @@ func (r *ReleaseReconciler) stageAndPublishPackage(
 	chartsAlreadyPublished := publishedChartsMatch(publishedDir, sortedFiles, indexBytes)
 
 	// Count both revision.txt and future served-revision.txt along with existing peak replacement bytes.
-	incomingMetaBytes := originalSize + statusSize + int64(len(revision))*2
+	// Bill only raw on-disk manifest bytes against ChartStorageLimit; decoded alias weight applies to PackageCache.
+	incomingMetaBytes := originalSizes.RawBytes + statusSizes.RawBytes + int64(len(revision))*2
 	if rerr := r.checkPublishedStorageBudget(
 		stageRoot, publishedDir, sortedFiles, indexBytes, incomingMetaBytes,
 	); rerr != nil {
@@ -392,7 +380,7 @@ func (r *ReleaseReconciler) stageAndPublishPackage(
 		return nil, 0, rerr
 	}
 
-	return pckContainer, originalSize + statusSize, nil
+	return pckContainer, originalSizes.CacheWeight + statusSizes.CacheWeight, nil
 }
 
 func collectExpectedCharts(

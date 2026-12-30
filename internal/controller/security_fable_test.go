@@ -846,12 +846,15 @@ func TestManifestAliasCacheWeightChartIndexBudgetAndRoleCaps(t *testing.T) {
 		"      oci: {repository: example.com/c, tag: '1.0.0'}\nextensions:\n  a: &x " + strings.Repeat("v", 2048) + "\n" +
 		"  list:\n" + strings.Repeat("    - *x\n", 40)
 	var pck kubopackage.Package
-	w, err := decodeManifest(strings.NewReader(aliasManifest), 1<<20, &pck)
+	sizes, err := decodeManifest(strings.NewReader(aliasManifest), 1<<20, &pck)
 	if err != nil {
 		t.Fatalf("valid bounded aliased manifest failed: %v", err)
 	}
-	if w < 80<<10 {
-		t.Fatalf("expected decodeManifest weight to reflect alias-expanded bytes (>=80 KiB), got %d", w)
+	if sizes.RawBytes != int64(len(aliasManifest)) {
+		t.Fatalf("expected decodeManifest RawBytes=%d, got %d", len(aliasManifest), sizes.RawBytes)
+	}
+	if sizes.CacheWeight < 80<<10 {
+		t.Fatalf("expected decodeManifest CacheWeight to reflect alias-expanded bytes (>=80 KiB), got %d", sizes.CacheWeight)
 	}
 	if _, err := decodeManifest(strings.NewReader(aliasManifest), 32<<10, &kubopackage.Package{}); !errors.Is(err, errPackageLimit) {
 		t.Fatalf("expected alias-expanded manifest > limit to fail with errPackageLimit, got %v", err)
@@ -1431,5 +1434,164 @@ func TestRenderTimeoutFatalityPolicy(t *testing.T) {
 	}
 	if !recWithDNS.isRenderErrorFatal(fmt.Errorf("wrap: %w", tmpl.ErrLimit)) {
 		t.Fatal("ErrLimit must remain fatal when AllowDNSLookups=true")
+	}
+}
+
+func TestOCIAllowlistRespectsHTTPvsHTTPSDefaultPorts(t *testing.T) {
+	store := configstore.New()
+	if err := store.AddConfigs(&kv1alpha1.ConfigList{
+		Items: []kv1alpha1.Config{{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "kubocd", Name: "cfg"},
+			Spec: kv1alpha1.ConfigSpec{
+				AllowedPackageSources: []string{"reg.local:443/org/"},
+			},
+		}},
+	}, "kubocd"); err != nil {
+		t.Fatal(err)
+	}
+
+	opts := OCIRepositoryOptions{
+		RestrictPackageSources:     true,
+		AllowReleaseInsecureSource: true,
+	}
+	relHTTP := &kv1alpha1.Release{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "demo"},
+		Spec: kv1alpha1.ReleaseSpec{
+			Package: kv1alpha1.PackageSourceSpec{
+				Repository: "reg.local/org/pkg",
+				Tag:        "1.0.0",
+				Insecure:   true,
+			},
+		},
+	}
+	if err := PopulateOciRepository(&sourcev1.OCIRepository{}, relHTTP, "application/vnd.oci.image.layer.v1.tar+gzip", "extract", store, opts); !errors.Is(err, errPackageSourceNotAllowed) {
+		t.Fatalf("PopulateOciRepository allowed plain-HTTP reg.local/org/pkg under reg.local:443/org/: err=%v", err)
+	}
+
+	relHTTPS := relHTTP.DeepCopy()
+	relHTTPS.Spec.Package.Insecure = false
+	if err := PopulateOciRepository(&sourcev1.OCIRepository{}, relHTTPS, "application/vnd.oci.image.layer.v1.tar+gzip", "extract", store, opts); err != nil {
+		t.Fatalf("PopulateOciRepository rejected HTTPS reg.local/org/pkg under reg.local:443/org/: %v", err)
+	}
+
+	// Existing OCIRepository over plain HTTP without explicit :443 must be suspended by sanitization.
+	existingHTTP := &sourcev1.OCIRepository{
+		Spec: sourcev1.OCIRepositorySpec{
+			URL:      "oci://reg.local/org/pkg",
+			Insecure: true,
+		},
+	}
+	act := evaluateOciSanitization(opts, store, existingHTTP, nil, nil)
+	if !act.setSuspend {
+		t.Fatalf("evaluateOciSanitization failed to suspend plain-HTTP existing OCIRepository under reg.local:443/org/: %+v", act)
+	}
+
+	// If allowlist only allows plain HTTP :80 and clearInsecure disables HTTP, sanitization must also suspend.
+	storeHTTPOnly := configstore.New()
+	if err := storeHTTPOnly.AddConfigs(&kv1alpha1.ConfigList{
+		Items: []kv1alpha1.Config{{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "kubocd", Name: "cfg"},
+			Spec: kv1alpha1.ConfigSpec{
+				AllowedPackageSources: []string{"reg.local:80/org/"},
+			},
+		}},
+	}, "kubocd"); err != nil {
+		t.Fatal(err)
+	}
+	actClear := evaluateOciSanitization(OCIRepositoryOptions{RestrictPackageSources: true, AllowReleaseInsecureSource: false},
+		storeHTTPOnly, existingHTTP, nil, errReleaseInsecureSource)
+	if !actClear.clearInsecure || !actClear.setSuspend {
+		t.Fatalf("expected clearInsecure + setSuspend when disabling HTTP switches port away from :80 allowlist, got %+v", actClear)
+	}
+}
+
+func TestStageAndPublishBillsRawDiskBytesNotDecodedCacheWeight(t *testing.T) {
+	makeTarGz := func(files map[string][]byte) []byte {
+		var buf bytes.Buffer
+		gz := gzip.NewWriter(&buf)
+		tw := tar.NewWriter(gz)
+		for name, data := range files {
+			if err := tw.WriteHeader(&tar.Header{Name: name, Mode: 0o600, Size: int64(len(data))}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := tw.Write(data); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := tw.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if err := gz.Close(); err != nil {
+			t.Fatal(err)
+		}
+		return buf.Bytes()
+	}
+	// Alias-expanded original.yaml: ~3 KiB raw on disk, >= 80 KiB decoded cache weight.
+	aliasManifest := "apiVersion: v1alpha1\nname: demo\ntag: 1.0.0\nmodules:\n  - name: main\n    source:\n" +
+		"      oci: {repository: example.com/c, tag: '1.0.0'}\nextensions:\n  a: &x " + strings.Repeat("v", 2048) + "\n" +
+		"  list:\n" + strings.Repeat("    - *x\n", 40)
+	chartTgz := makeTarGz(map[string][]byte{
+		"demo/Chart.yaml": []byte("apiVersion: v2\nname: demo\nversion: 1.0.0\n"),
+	})
+	pkgTar := makeTarGz(map[string][]byte{
+		"original.yaml":  []byte(aliasManifest),
+		"status.yaml":    []byte("chartByModule:\n  main:\n    name: demo\n    version: 1.0.0\n"),
+		"demo-1.0.0.tgz": chartTgz,
+	})
+	artDigest := fmt.Sprintf("sha256:%x", sha256.Sum256(pkgTar))
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write(pkgTar)
+	}))
+	defer srv.Close()
+
+	serverRoot := t.TempDir()
+	rev := "1.0.0@sha256:" + strings.Repeat("9", 64)
+	releaseHRDir := filepath.Join(serverRoot, "hr", "apps", "demo")
+	releaseMetaDir := filepath.Join(serverRoot, "meta", "apps", "demo")
+	publishedDir := filepath.Join(releaseHRDir, strings.Repeat("9", 64))
+
+	scheme := runtime.NewScheme()
+	if err := kv1alpha1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	if err := sourcev1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	rel := &kv1alpha1.Release{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "demo", UID: types.UID("uid-disk-vs-mem")},
+	}
+	cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(rel).Build()
+	rec := &ReleaseReconciler{
+		Client:                  cl,
+		APIReader:               cl,
+		ConfigStore:             configstore.New(),
+		Fetcher:                 NewPackageFetcher(DefaultPackageLimits, 0, ""),
+		ServerRoot:              serverRoot,
+		MaxServerPublishedBytes: 16 << 10, // Far below the ~80 KiB decoded cache weight, well above ~3 KiB raw disk bytes.
+	}
+	op := &releaseOperation{
+		ctx:                context.Background(),
+		logger:             logr.Discard(),
+		release:            rel,
+		helmRepositoryName: "demo",
+	}
+	art := &fluxmeta.Artifact{URL: srv.URL + "/pkg.tar.gz", Digest: artDigest}
+	cont, cacheWeight, rerr := rec.stageAndPublishPackage(op, art, rev, releaseHRDir, releaseMetaDir, publishedDir)
+	if rerr != nil {
+		t.Fatalf("stageAndPublishPackage wrongly rejected raw-small aliased manifest on disk quota: %v", rerr)
+	}
+	if cont == nil {
+		t.Fatal("expected non-nil PckContainer")
+	}
+	if cacheWeight < 80<<10 {
+		t.Fatalf("expected returned cache weight to retain alias-expanded weight (>=80 KiB), got %d", cacheWeight)
+	}
+
+	// Unified chart segment validation rejects both leading '.' and leading '-'.
+	for _, bad := range []string{".hidden", "-demo"} {
+		if err := validateChartFileSegment("name", bad); err == nil {
+			t.Errorf("validateChartFileSegment(%q) unexpectedly succeeded", bad)
+		}
 	}
 }

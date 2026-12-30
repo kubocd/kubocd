@@ -844,8 +844,8 @@ func TestAPackageManifestLoadsUpToTheLimitAndNoMore(t *testing.T) {
 			}
 			write(manifestOf(t, c.manifest, 4096))
 			target := c.target()
-			if size, err := fetcher.LoadFile(folder, name, target); err != nil || size != 4096 {
-				t.Fatalf("got %d bytes and the error %v, want the manifest of the limit loaded", size, err)
+			if sizes, err := fetcher.LoadFile(folder, name, target); err != nil || sizes.RawBytes != 4096 || sizes.CacheWeight < 4096 {
+				t.Fatalf("got %+v and the error %v, want the manifest of the limit loaded", sizes, err)
 			}
 			if reflect.ValueOf(target).Elem().IsZero() {
 				t.Fatalf("got nothing decoded from %s", name)

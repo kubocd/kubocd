@@ -132,4 +132,34 @@ func TestLowercaseAndCanonicalizeOCIHost(t *testing.T) {
 	if got := canonicalOCIHost(":443"); got != ":443" {
 		t.Fatalf("canonicalOCIHost(:443) = %q, want :443 (must not fold empty host)", got)
 	}
+	// Plain HTTP (insecure=true) strips default port :80 and preserves explicit :443.
+	if got := CanonicalizeOCIHostForTransport("REG.LOCAL:443/org/pkg", true); got != "reg.local:443/org/pkg" {
+		t.Fatalf("CanonicalizeOCIHostForTransport(:443, insecure=true) = %q, want reg.local:443/org/pkg", got)
+	}
+	if got := CanonicalizeOCIHostForTransport("REG.LOCAL.:080/org/pkg", true); got != "reg.local/org/pkg" {
+		t.Fatalf("CanonicalizeOCIHostForTransport(:080, insecure=true) = %q, want reg.local/org/pkg", got)
+	}
+	if got := CanonicalizeOCIHostForTransport("REG.LOCAL:80/org/pkg", false); got != "reg.local:80/org/pkg" {
+		t.Fatalf("CanonicalizeOCIHostForTransport(:80, insecure=false) = %q, want reg.local:80/org/pkg", got)
+	}
+	// Transport-aware allowlist matching: reg.local:443/org/ must NOT match plain HTTP reg.local/org/pkg.
+	const (
+		allow443 = "reg.local:443/org/"
+		allow80  = "reg.local:80/org/"
+	)
+	if MatchAllowedPackageSourceForTransport("reg.local/org/pkg", true, []string{allow443}) {
+		t.Fatal("reg.local:443/org/ wrongly matched plain-HTTP reg.local/org/pkg")
+	}
+	if !MatchAllowedPackageSourceForTransport("reg.local/org/pkg", false, []string{allow443}) {
+		t.Fatal("reg.local:443/org/ should match HTTPS reg.local/org/pkg")
+	}
+	if MatchAllowedPackageSourceForTransport("reg.local/org/pkg", false, []string{allow80}) {
+		t.Fatal("reg.local:80/org/ wrongly matched HTTPS reg.local/org/pkg")
+	}
+	if !MatchAllowedPackageSourceForTransport("reg.local/org/pkg", true, []string{allow80}) {
+		t.Fatal("reg.local:80/org/ should match plain-HTTP reg.local/org/pkg")
+	}
+	if !MatchAllowedPackageSourceForTransport("reg.local:443/org/pkg", true, []string{allow443}) {
+		t.Fatal("reg.local:443/org/ should match explicit plain-HTTP reg.local:443/org/pkg")
+	}
 }

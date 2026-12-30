@@ -32,11 +32,12 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/record"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 )
 
-// gatedStore holds each AddConfigs until the gate opens, and closes entered
+// gatedStore holds each publication until the gate opens, and closes entered
 // when the first one starts.
 type gatedStore struct {
 	configstore.ConfigStore
@@ -49,6 +50,12 @@ func (s *gatedStore) AddConfigs(list *kv1alpha1.ConfigList, namespace string) er
 	s.once.Do(func() { close(s.entered) })
 	<-s.gate
 	return s.ConfigStore.AddConfigs(list, namespace)
+}
+
+func (s *gatedStore) SyncFrom(ctx context.Context, reader client.Reader, namespace string) (bool, error) {
+	s.once.Do(func() { close(s.entered) })
+	<-s.gate
+	return s.ConfigStore.SyncFrom(ctx, reader, namespace)
 }
 
 // configReconcilerOf is the reconciler of the Configs of the namespace

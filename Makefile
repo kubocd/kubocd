@@ -314,8 +314,8 @@ define inject-chart-image-digest
 			in_image && /^[^[:space:]#]/ { in_image=0 } \
 			in_image && /^[[:space:]]+digest:[[:space:]]*""[[:space:]]*$$/ { sub("\"\"", "\"" d "\""); replaced++ } \
 			{ print } \
-			END { if (replaced != 1) { print "ERROR: expected exactly one image.digest placeholder, replaced " replaced > "/dev/stderr"; exit 1 } } \
-		' "$(1)/values.yaml" > "$(1)/values.yaml.tmp" && \
+			END { if (replaced != 1) { print "ERROR: expected exactly one image.digest placeholder, replaced " (replaced+0) > "/dev/stderr"; exit 1 } } \
+		' "$(1)/values.yaml" > "$(1)/values.yaml.tmp"; \
 		mv "$(1)/values.yaml.tmp" "$(1)/values.yaml"; \
 	fi
 endef
@@ -330,7 +330,7 @@ chart-ctrl: chart-ctrl-yaml ## Build and push controller helm chart (records dig
 	trap 'rm -rf "$$tmpdir"' EXIT; \
 	cp -R helm/kubocd-ctrl "$$tmpdir/"; \
 	$(call inject-chart-image-digest,$$tmpdir/kubocd-ctrl); \
-	(cd "$$tmpdir" && helm package -d "$$out_tmp" kubocd-ctrl && helm push "$$out_tmp/kubocd-ctrl-${HELM_VERSION}.tgz" oci://${HELM_DOCKER_REPO}) 2>&1 | tee tmp/chart-ctrl-push.log; \
+	(cd "$$tmpdir"; helm package -d "$$out_tmp" kubocd-ctrl; helm push "$$out_tmp/kubocd-ctrl-${HELM_VERSION}.tgz" oci://${HELM_DOCKER_REPO}) 2>&1 | tee tmp/chart-ctrl-push.log; \
 	awk '/^Digest:[[:space:]]*sha256:/ {print $$2}' tmp/chart-ctrl-push.log > tmp/chart-ctrl.digest; \
 	grep -Eq '^sha256:[0-9a-f]{64}$$' tmp/chart-ctrl.digest
 
@@ -363,7 +363,7 @@ chart-wh: chart-wh-yaml ## Build and push webhook helm chart (records digest in 
 	trap 'rm -rf "$$tmpdir"' EXIT; \
 	cp -R helm/kubocd-wh "$$tmpdir/"; \
 	$(call inject-chart-image-digest,$$tmpdir/kubocd-wh); \
-	(cd "$$tmpdir" && helm package -d "$$out_tmp" kubocd-wh && helm push "$$out_tmp/kubocd-wh-${HELM_VERSION}.tgz" oci://${HELM_DOCKER_REPO}) 2>&1 | tee tmp/chart-wh-push.log; \
+	(cd "$$tmpdir"; helm package -d "$$out_tmp" kubocd-wh; helm push "$$out_tmp/kubocd-wh-${HELM_VERSION}.tgz" oci://${HELM_DOCKER_REPO}) 2>&1 | tee tmp/chart-wh-push.log; \
 	awk '/^Digest:[[:space:]]*sha256:/ {print $$2}' tmp/chart-wh-push.log > tmp/chart-wh.digest; \
 	grep -Eq '^sha256:[0-9a-f]{64}$$' tmp/chart-wh.digest
 
@@ -381,7 +381,7 @@ verify-charts: ## Lint charts in a temporary directory and run typed Go RBAC and
 			"$$chart" "$(HELM_VERSION)" "$(APP_VERSION)" > "$$tmpdir/$$chart/Chart.yaml"; \
 	done; \
 	helm lint "$$tmpdir/kubocd-ctrl" "$$tmpdir/kubocd-wh"; \
-	go test -count=1 ./cmd/kubocd-controller -run '^Test(GeneratedControllerRBACMatchesChart|ControllerChartExactRBAC|WebhookChartCertificateAnnotationAndEmptyRBAC|ChartsBinaryEntrypointsAndImageDigest|ControllerChartSingleReplicaGuard|ControllerChartAutomountServiceAccountToken|WebhookChartAutomountServiceAccountToken|WebhookChartTwoStateNetworkPolicy|TheChartLetsOnlySourceControllerReachTheChartServer|ChartCRDsMatchConfigCRDBases|ChartsStrictBooleanSecurityToggles)$$'
+	go test -count=1 ./cmd/kubocd-controller -run '^Test(GeneratedControllerRBACMatchesChart|ControllerChartExactRBAC|WebhookChartCertificateAnnotationAndEmptyRBAC|ChartsBinaryEntrypointsAndImageDigest|MakefileInjectChartImageDigestGuards|ControllerChartSingleReplicaGuard|ControllerChartAutomountServiceAccountToken|WebhookChartAutomountServiceAccountToken|WebhookChartTwoStateNetworkPolicy|TheChartLetsOnlySourceControllerReachTheChartServer|ChartCRDsMatchConfigCRDBases|ChartsStrictBooleanSecurityToggles)$$'
 
 ##@ Security & Supply-Chain Gates
 

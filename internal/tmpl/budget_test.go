@@ -734,8 +734,43 @@ func TestTier2RegexWorkBudgetAndTickCharging(t *testing.T) {
 	})
 }
 
+func TestBoundedDecimalDivfMulf(t *testing.T) {
+	// Exact decimal semantics (no float64 binary rounding drift like 0.30000000000000004).
+	exactExpr := "{{ mulf 0.1 3 }}:{{ mulf 0.1 0.2 }}:{{ divf 0.3 0.1 }}:{{ divf 7 2 }}:{{ mulf 1.5 2 }}:{{ divf -7 2 }}:{{ mulf 1e-308 1e-308 }}"
+	ttExact, err := New("", exactExpr, "", ReleaseFunctions())
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := ttExact.RenderToText(map[string]interface{}{})
+	if err != nil {
+		t.Fatalf("exact bounded decimal divf/mulf failed: %v", err)
+	}
+	if out != "0.3:0.02:3:3.5:3:-3.5:0" {
+		t.Fatalf("got %q, want 0.3:0.02:3:3.5:3:-3.5:0", out)
+	}
+	// Division by zero and extreme overflows must fail fast and never return +Inf or NaN.
+	for _, badExpr := range []string{
+		"{{ divf 1 0 }}",
+		"{{ divf 0 0 }}",
+		"{{ divf 1e308 7e-308 7e-308 7e-308 }}",
+		"{{ mulf 1e308 1e308 }}",
+	} {
+		ttBad, err := New("", badExpr, "", ReleaseFunctions())
+		if err != nil {
+			t.Fatal(err)
+		}
+		start := time.Now()
+		if badOut, err := ttBad.RenderToText(map[string]interface{}{}); err == nil {
+			t.Fatalf("expected %q to fail on division-by-zero/non-finite result, got %q", badExpr, badOut)
+		}
+		if elapsed := time.Since(start); elapsed > 100*time.Millisecond {
+			t.Fatalf("bounded decimal %q took too long: %s", badExpr, elapsed)
+		}
+	}
+}
+
 func TestMathAndSingleActionFanoutHardening(t *testing.T) {
-	t.Run("Tier 1 rejects literal operand flood and evaluates divf/mulf in O(1) float64", func(t *testing.T) {
+	t.Run("Tier 1 rejects literal operand flood and >maxMathArgs divf", func(t *testing.T) {
 		flood := "{{ divf 1e308" + strings.Repeat(" 7e-308", maxReleaseOperands+1) + " }}"
 		if _, err := New("", flood, "", ReleaseFunctions()); err == nil || !errors.Is(err, ErrLimit) {
 			t.Fatalf("expected parse-time ErrLimit on Tier 1 literal operand flood, got %v", err)
@@ -747,22 +782,6 @@ func TestMathAndSingleActionFanoutHardening(t *testing.T) {
 		}
 		if _, err := ttMany.RenderToText(map[string]interface{}{}); err == nil || !errors.Is(err, ErrLimit) {
 			t.Fatalf("expected ErrLimit on >maxMathArgs divf, got %v", err)
-		}
-		extremeDivf := "{{ divf 1e308 7e-308 7e-308 7e-308 }}:{{ mulf 1e308 1e308 }}:{{ divf 7 2 }}:{{ mulf 1.5 2 }}"
-		ttExtreme, err := New("", extremeDivf, "", ReleaseFunctions())
-		if err != nil {
-			t.Fatal(err)
-		}
-		start := time.Now()
-		out, err := ttExtreme.RenderToText(map[string]interface{}{})
-		if err != nil {
-			t.Fatalf("extreme float64 divf/mulf failed: %v", err)
-		}
-		if out != "+Inf:+Inf:3.5:3" {
-			t.Fatalf("got %q, want +Inf:+Inf:3.5:3", out)
-		}
-		if elapsed := time.Since(start); elapsed > 100*time.Millisecond {
-			t.Fatalf("float64 divf/mulf took too long: %s", elapsed)
 		}
 	})
 

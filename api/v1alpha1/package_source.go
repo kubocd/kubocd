@@ -144,7 +144,7 @@ func StripOCIScheme(raw string) string {
 	return raw
 }
 
-func normalizeCanonicalOCIPort(port string) (string, bool) {
+func normalizeCanonicalOCIPort(port, defaultPort string) (string, bool) {
 	if port == "" {
 		return "", false
 	}
@@ -157,17 +157,17 @@ func normalizeCanonicalOCIPort(port string) (string, bool) {
 	if trimmed == "" {
 		return "0", false
 	}
-	if trimmed == "443" {
+	if defaultPort != "" && trimmed == defaultPort {
 		return "", true
 	}
 	return trimmed, false
 }
 
-// canonicalOCIHost lowercases the ASCII registry host, canonicalizes bracketed IPv6
-// literals, strips an explicit default HTTPS port (:443 or leading-zero :0443), and
-// strips a single trailing DNS root dot on non-IPv4 hostnames so host aliases like
-// "GHCR.IO:443", "ghcr.io.", and "[2001:0db8::1]" match their canonical form.
-func canonicalOCIHost(hostPort string) string {
+// canonicalOCIHostWithDefaultPort lowercases the ASCII registry host, canonicalizes
+// bracketed IPv6 literals, strips defaultPort when specified (e.g. "443" for HTTPS or
+// "80" for plain HTTP, including leading zeros), and strips a single trailing DNS root
+// dot on non-IPv4 hostnames.
+func canonicalOCIHostWithDefaultPort(hostPort, defaultPort string) string {
 	h := lowercaseASCII(hostPort)
 	if strings.HasPrefix(h, "[") {
 		closeIdx := strings.IndexByte(h, ']')
@@ -182,7 +182,7 @@ func canonicalOCIHost(hostPort string) string {
 		if !strings.HasPrefix(rem, ":") {
 			return host + rem
 		}
-		port, isDefault := normalizeCanonicalOCIPort(rem[1:])
+		port, isDefault := normalizeCanonicalOCIPort(rem[1:], defaultPort)
 		if isDefault {
 			return host
 		}
@@ -191,7 +191,7 @@ func canonicalOCIHost(hostPort string) string {
 	host, port, hasColon := strings.Cut(h, ":")
 	if hasColon && host != "" {
 		var isDefault bool
-		port, isDefault = normalizeCanonicalOCIPort(port)
+		port, isDefault = normalizeCanonicalOCIPort(port, defaultPort)
 		if isDefault {
 			hasColon = false
 		}
@@ -208,6 +208,20 @@ func canonicalOCIHost(hostPort string) string {
 	return host
 }
 
+func canonicalOCIHost(hostPort string) string {
+	return canonicalOCIHostWithDefaultPort(hostPort, "443")
+}
+
+func canonicalizeOCIHostWithDefaultPort(raw, defaultPort string) string {
+	stripped := StripOCIScheme(raw)
+	host, rest, hasSlash := strings.Cut(stripped, "/")
+	canonHost := canonicalOCIHostWithDefaultPort(host, defaultPort)
+	if !hasSlash {
+		return canonHost
+	}
+	return canonHost + "/" + rest
+}
+
 // LowercaseOCIHost returns raw (after stripping any leading "oci://") with its
 // registry host ASCII-lowercased while preserving explicit ports, path, tag, and
 // digest case for emitted OCIRepository URLs.
@@ -222,17 +236,29 @@ func LowercaseOCIHost(raw string) string {
 }
 
 // CanonicalizeOCIHost returns raw (after stripping any leading "oci://") with its
-// registry host canonicalized for policy comparisons (ASCII lowercased, IPv6
+// registry host canonicalized for HTTPS policy comparisons (ASCII lowercased, IPv6
 // canonicalized, default :443 and trailing DNS dot stripped) while preserving
 // path, tag, and digest case.
 func CanonicalizeOCIHost(raw string) string {
-	stripped := StripOCIScheme(raw)
-	host, rest, hasSlash := strings.Cut(stripped, "/")
-	canonHost := canonicalOCIHost(host)
-	if !hasSlash {
-		return canonHost
+	return CanonicalizeOCIHostForTransport(raw, false)
+}
+
+// CanonicalizeOCIHostForTransport returns raw (after stripping any leading "oci://")
+// with its registry host canonicalized for the effective transport: stripping default
+// port :80 when insecure (plain HTTP) or :443 when secure (HTTPS), while preserving
+// non-default ports, path, tag, and digest case.
+func CanonicalizeOCIHostForTransport(raw string, insecure bool) string {
+	if insecure {
+		return canonicalizeOCIHostWithDefaultPort(raw, "80")
 	}
-	return canonHost + "/" + rest
+	return canonicalizeOCIHostWithDefaultPort(raw, "443")
+}
+
+// CanonicalizeOCIHostNoDefaultPort returns raw (after stripping any leading "oci://")
+// with host casing, IPv6, leading-zero ports, and trailing DNS dot canonicalized without
+// eliding any explicit port number.
+func CanonicalizeOCIHostNoDefaultPort(raw string) string {
+	return canonicalizeOCIHostWithDefaultPort(raw, "")
 }
 
 func lowercaseASCII(s string) string {
@@ -319,10 +345,17 @@ func MatchOCIRedirectPrefix(ref, oldPrefix string) (matched bool, suffix string)
 }
 
 // MatchAllowedPackageSource reports whether repository (without "oci://") is
-// permitted by allowed. An empty allowlist denies all repositories (fail-closed).
+// permitted by allowed over HTTPS. An empty allowlist denies all repositories (fail-closed).
 // Entries ending with "/" match by prefix, and all other entries require an
 // exact match after canonicalizing the registry host.
 func MatchAllowedPackageSource(repository string, allowed []string) bool {
+	return MatchAllowedPackageSourceForTransport(repository, false, allowed)
+}
+
+// MatchAllowedPackageSourceForTransport reports whether repository (without "oci://")
+// is permitted by allowed for the effective transport (insecure=true for plain HTTP
+// where default port is 80, insecure=false for HTTPS where default port is 443).
+func MatchAllowedPackageSourceForTransport(repository string, insecure bool, allowed []string) bool {
 	if len(allowed) == 0 {
 		return false
 	}
@@ -330,13 +363,13 @@ func MatchAllowedPackageSource(repository string, allowed []string) bool {
 	if err != nil {
 		return false
 	}
-	canonRepo := CanonicalizeOCIHost(normRepo)
+	canonRepo := CanonicalizeOCIHostForTransport(normRepo, insecure)
 	for _, entry := range allowed {
 		normEntry, err := NormalizePackageSource(entry)
 		if err != nil {
 			continue
 		}
-		canonEntry := CanonicalizeOCIHost(normEntry)
+		canonEntry := CanonicalizeOCIHostForTransport(normEntry, insecure)
 		if strings.HasSuffix(canonEntry, "/") {
 			if strings.HasPrefix(canonRepo, canonEntry) {
 				return true

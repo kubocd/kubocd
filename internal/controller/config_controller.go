@@ -18,6 +18,7 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	kv1alpha1 "kubocd/api/v1alpha1"
 	"kubocd/internal/configstore"
@@ -64,17 +65,14 @@ func (r *ConfigReconciler) reconcile2(ctx context.Context, req ctrl.Request, log
 	if req.Namespace != r.MyPodNamespace {
 		return ctrl.Result{}, nil
 	}
-	configs := &kv1alpha1.ConfigList{}
-	err := r.List(ctx, configs, client.InNamespace(r.MyPodNamespace))
+	changed, err := r.ConfigStore.SyncFrom(ctx, r.Client, r.MyPodNamespace)
 	if err != nil {
-		return ctrl.Result{}, fmt.Errorf("could not list Configs: %s", apiError(err))
-	}
-	prevVersion := r.ConfigStore.Version()
-	err = r.ConfigStore.AddConfigs(configs, r.MyPodNamespace)
-	if err != nil {
+		if errors.Is(err, configstore.ErrConfigList) {
+			return ctrl.Result{}, fmt.Errorf("could not list Configs: %s", apiError(err))
+		}
 		return ctrl.Result{}, err
 	}
-	if r.Published != nil && r.ConfigStore.Version() != prevVersion {
+	if r.Published != nil && changed {
 		select {
 		case r.Published <- event.GenericEvent{Object: &kv1alpha1.Config{
 			ObjectMeta: metav1.ObjectMeta{Namespace: r.MyPodNamespace, Name: req.Name}}}:

@@ -204,4 +204,37 @@ func TestPreviewClaimsRejectsUntrustedUnreadyAmbiguousAndInvalidProvisioners(t *
 		!strings.Contains(err.Error(), "do not match contract") {
 		t.Fatalf("expected schema mismatch rejection for announced values, got %v", err)
 	}
+
+	// 5. Contracts with minProperties / required / property-list dependencies accept valid partial
+	// provisioner announcements while still rejecting property-level type mismatches.
+	strictContract := &kv1alpha1.ClusterContract{
+		ObjectMeta: metav1.ObjectMeta{Name: "s3-v1"},
+		Spec: kv1alpha1.ClusterContractSpec{
+			Schema: &apiextensionsv1.JSON{Raw: []byte(`{
+				"$schema": "http://json-schema.org/draft-07/schema#",
+				"type": "object",
+				"minProperties": 3,
+				"required": ["endpoint", "bucket", "secretRef"],
+				"dependencies": {"endpoint": ["secretRef"]},
+				"properties": {
+					"endpoint": {"type": "string"},
+					"bucket": {"type": "string"},
+					"secretRef": {"type": "string"}
+				}
+			}`)},
+		},
+	}
+	clStrict := fake.NewClientBuilder().WithScheme(scheme).WithObjects(strictContract, legit).Build()
+	gotStrict, err := PreviewClaims(context.Background(), clStrict, rel, previewDecls, params, nil, "kubocd-system")
+	if err != nil {
+		t.Fatalf("partial provisioner values failed against minProperties contract: %v", err)
+	}
+	if vals := gotStrict.Values["parameters.storage"].(map[string]interface{}); vals["endpoint"] != "https://real.internal" {
+		t.Fatalf("unexpected strict contract preview values: %v", vals)
+	}
+	clStrictBad := fake.NewClientBuilder().WithScheme(scheme).WithObjects(strictContract, badVal).Build()
+	if _, err := PreviewClaims(context.Background(), clStrictBad, rel, previewDecls, params, nil, "kubocd-system"); err == nil ||
+		!strings.Contains(err.Error(), "do not match contract") {
+		t.Fatalf("expected invalid property type to remain rejected under minProperties contract, got %v", err)
+	}
 }

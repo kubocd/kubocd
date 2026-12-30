@@ -18,6 +18,7 @@ package configstore
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"kubocd/api/v1alpha1"
 	"kubocd/internal/misc"
@@ -39,6 +40,7 @@ type Configuration interface {
 	IsTrustedRoleNamespace(namespace string) bool
 	GetTrustedRoleNamespaces() []string
 	IsPackageSourceAllowed(repository string) bool
+	IsPackageSourceAllowedForTransport(repository string, insecure bool) bool
 	GetPackageRedirect(oldUrl string) (packageRedirectSpec *v1alpha1.PackageRedirectSpec, newUrl string)
 	GetImageRedirects() []*v1alpha1.ImageRedirectSpec
 	GetDefaultContexts() []v1alpha1.NamespacedName
@@ -55,12 +57,19 @@ type Configuration interface {
 	Version() uint64
 }
 
+// ErrConfigList identifies a Config list error returned by ConfigStore.SyncFrom
+// as distinct from a Config validation or normalization error.
+var ErrConfigList = errors.New("list Configs")
+
 // ConfigStore holds the configuration that the Configs set. Its methods of
 // Configuration read, at each call, the configuration published last.
 type ConfigStore interface {
 	Configuration
 	Init(ctx context.Context, kubeClient client.Client, myPodNamespace string) error
 	AddConfigs(configs *v1alpha1.ConfigList, defaultNamespace string) error
+	// SyncFrom lists all Config objects in namespace from reader and publishes them
+	// atomically under the publication lock, returning whether the published version changed.
+	SyncFrom(ctx context.Context, reader client.Reader, namespace string) (bool, error)
 	// Current returns the configuration published last, which the later
 	// publications leave as it is.
 	Current() Configuration
@@ -118,6 +127,10 @@ func (c *configStore) GetTrustedRoleNamespaces() []string {
 
 func (c *configStore) IsPackageSourceAllowed(repository string) bool {
 	return c.current.Load().IsPackageSourceAllowed(repository)
+}
+
+func (c *configStore) IsPackageSourceAllowedForTransport(repository string, insecure bool) bool {
+	return c.current.Load().IsPackageSourceAllowedForTransport(repository, insecure)
 }
 
 func (c *configStore) GetPackageRedirect(oldUrl string) (packageRedirectSpec *v1alpha1.PackageRedirectSpec, newUrl string) {
@@ -181,7 +194,11 @@ func (cfg *configuration) GetTrustedRoleNamespaces() []string {
 }
 
 func (cfg *configuration) IsPackageSourceAllowed(repository string) bool {
-	return v1alpha1.MatchAllowedPackageSource(repository, cfg.allowedPackageSources)
+	return cfg.IsPackageSourceAllowedForTransport(repository, false)
+}
+
+func (cfg *configuration) IsPackageSourceAllowedForTransport(repository string, insecure bool) bool {
+	return v1alpha1.MatchAllowedPackageSourceForTransport(repository, insecure, cfg.allowedPackageSources)
 }
 
 // GetPackageRedirect returns the matching redirect specification and rewritten
@@ -224,17 +241,35 @@ func (cfg *configuration) GetDefaultNamespaceContexts() []string {
 func (c *configStore) AddConfigs(configList *v1alpha1.ConfigList, defaultNamespace string) error {
 	c.addMutex.Lock()
 	defer c.addMutex.Unlock()
+	_, err := c.addConfigsLocked(configList, defaultNamespace)
+	return err
+}
+
+func (c *configStore) addConfigsLocked(configList *v1alpha1.ConfigList, defaultNamespace string) (bool, error) {
 	cfg, err := newConfiguration(configList, defaultNamespace)
 	if err != nil {
-		return err
+		return false, err
 	}
 	prev := c.current.Load()
 	if prev.version > 0 && configurationsEqual(prev, cfg) {
-		return nil
+		return false, nil
 	}
 	cfg.version = prev.version + 1
 	c.current.Store(cfg)
-	return nil
+	return true, nil
+}
+
+// SyncFrom lists all Config objects in namespace from reader and publishes them
+// under addMutex so concurrent callers cannot overwrite a newer Config snapshot
+// with an older List result. It reports whether the published version advanced.
+func (c *configStore) SyncFrom(ctx context.Context, reader client.Reader, namespace string) (bool, error) {
+	c.addMutex.Lock()
+	defer c.addMutex.Unlock()
+	configs := &v1alpha1.ConfigList{}
+	if err := reader.List(ctx, configs, client.InNamespace(namespace)); err != nil {
+		return false, fmt.Errorf("%w: %w", ErrConfigList, err)
+	}
+	return c.addConfigsLocked(configs, namespace)
 }
 
 func configurationsEqual(a, b *configuration) bool {
@@ -420,12 +455,7 @@ func deepCopies[T interface{ DeepCopy() T }](items []T) []T {
 }
 
 func (c *configStore) Init(ctx context.Context, kubeClient client.Client, myPodNamespace string) error {
-	configs := &v1alpha1.ConfigList{}
-	err := kubeClient.List(ctx, configs, client.InNamespace(myPodNamespace))
-	if err != nil {
-		return err
-	}
-	err = c.AddConfigs(configs, myPodNamespace)
+	_, err := c.SyncFrom(ctx, kubeClient, myPodNamespace)
 	return err
 }
 

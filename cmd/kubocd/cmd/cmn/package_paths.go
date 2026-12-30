@@ -27,23 +27,13 @@ import (
 	"math"
 	"path/filepath"
 	"slices"
-	"strings"
 )
 
-const maxSafeSegmentLen = 128
-
 // validateSafePathSegment enforces a single printable ASCII path segment
-// (no slashes, control characters, ANSI escapes, or leading dots).
+// (no slashes, control characters, ANSI escapes, or leading dots or hyphens).
 func validateSafePathSegment(label, value string) error {
-	if value == "" || len(value) > maxSafeSegmentLen || value == "." || value == ".." ||
-		strings.HasPrefix(value, ".") || strings.Contains(value, "..") {
-		return fmt.Errorf("invalid %s name: must stay a single segment within its trusted parent", label)
-	}
-	for i := 0; i < len(value); i++ {
-		c := value[i]
-		if c <= 0x20 || c >= 0x7f || c == '/' || c == '\\' || c == ':' {
-			return fmt.Errorf("invalid character in %s name: must stay a single segment within its trusted parent", label)
-		}
+	if err := misc.ValidateSafePathSegment(value); err != nil {
+		return fmt.Errorf("invalid %s name: must stay a single segment within its trusted parent: %w", label, err)
 	}
 	return nil
 }

@@ -396,15 +396,8 @@ func extractChartInfoAt(source misc.RootedDir, name string, limits ...*archiveio
 }
 
 func validateChartArchiveSegment(field, value string) error {
-	if value == "" || len(value) > 128 || value == "." || value == ".." ||
-		strings.HasPrefix(value, "-") || strings.Contains(value, "..") {
-		return fmt.Errorf("invalid chart %s %q", field, value)
-	}
-	for i := 0; i < len(value); i++ {
-		c := value[i]
-		if c <= 0x20 || c >= 0x7f || c == '/' || c == '\\' || c == ':' {
-			return fmt.Errorf("invalid character in chart %s %q", field, value)
-		}
+	if err := misc.ValidateSafePathSegment(value); err != nil {
+		return fmt.Errorf("invalid chart %s %q: %w", field, value, err)
 	}
 	return nil
 }
