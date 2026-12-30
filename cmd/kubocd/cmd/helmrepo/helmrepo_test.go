@@ -290,6 +290,10 @@ func TestSanitizeHelmRepoURLQueryFragmentAndMalformedAt(t *testing.T) {
 }
 
 func TestMultiAtMalformedHelmRepoURLs(t *testing.T) {
+	const (
+		wantRedacted = "<redacted-url>"
+		chartVer     = "1.0.0"
+	)
 	gMulti := &boundedHTTPGetter{timeout: 5 * time.Second, maxBytes: 1024}
 	for _, bad := range []string{
 		"https://ci:p@secret#99@charts.example.com/repo",
@@ -301,8 +305,8 @@ func TestMultiAtMalformedHelmRepoURLs(t *testing.T) {
 		"https://token#sec@charts.example.invalid/index.yaml",
 		"https://charts.example.invalid?token=a@b",
 	} {
-		if got := redactURL(bad); got != "<redacted-url>" {
-			t.Errorf("redactURL(%q) = %q, want <redacted-url>", bad, got)
+		if got := redactURL(bad); got != wantRedacted {
+			t.Errorf("redactURL(%q) = %q, want %s", bad, got, wantRedacted)
 		}
 		if clean, _, err := sanitizeHelmRepoURL(bad, true); err == nil {
 			t.Errorf("sanitizeHelmRepoURL(%q) succeeded with %q, want error", bad, clean)
@@ -314,19 +318,43 @@ func TestMultiAtMalformedHelmRepoURLs(t *testing.T) {
 		}
 	}
 
-	// Legitimate credential-free URLs with '@' in the path are allowed and preserved.
+	// Malformed dotted-user URL with unencoded '/' in password must never echo password in redactURL.
+	if got := redactURL("https://john.doe:8443/Passw0rd@charts.example.com/index.yaml"); got != wantRedacted {
+		t.Errorf("redactURL(dotted-user malformed) = %q, want %s", got, wantRedacted)
+	}
+
+	// Legitimate credential-free URLs with '@' in the path are allowed for sanitize and fetch
+	// while redactURL remains fail-closed on '@' in diagnostic output.
 	for _, safe := range []string{
 		"https://charts.example.invalid/packages/app@1.0.0/demo.tgz",
 		"https://charts.example.invalid:8443/packages/app@1.0.0/demo.tgz",
 		"http://127.0.0.1:8080/packages/app@1.0.0/demo.tgz",
 		"http://[::1]:8080/packages/app@1.0.0/demo.tgz",
 	} {
-		if got := redactURL(safe); got != safe {
-			t.Errorf("redactURL(%q) = %q, want preserved URL", safe, got)
+		if got := redactURL(safe); got != wantRedacted {
+			t.Errorf("redactURL(%q) = %q, want %s", safe, got, wantRedacted)
 		}
 		clean, creds, err := sanitizeHelmRepoURL(safe, true)
 		if err != nil || clean != safe || creds != nil {
 			t.Errorf("sanitizeHelmRepoURL(%q) = (%q, %+v, %v), want (%q, nil, nil)", safe, clean, creds, err, safe)
+		}
+	}
+
+	// dumpChartAt rejects leading '.' or '-' chart names/versions consistently with ValidateSafePathSegment.
+	root, err := misc.OpenRootedDir(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = root.Root.Close() }()
+	for _, bad := range []Operation{
+		{Output: root.Path(), ChartName: ".hidden", ChartVersion: chartVer},
+		{Output: root.Path(), ChartName: "-demo", ChartVersion: chartVer},
+		{Output: root.Path(), ChartName: "demo", ChartVersion: ".1"},
+		{Output: root.Path(), ChartName: "demo", ChartVersion: "-1"},
+	} {
+		opCopy := bad
+		if err := dumpChartAt(root, "missing.tgz", &opCopy); err == nil || !strings.Contains(err.Error(), "trusted parent") {
+			t.Errorf("dumpChartAt(%+v) = %v, want trusted parent segment error", bad, err)
 		}
 	}
 

@@ -67,7 +67,8 @@ func stripAtCandidate(
 			break
 		}
 		candidate := prefix + rest[atIdx+1:]
-		if reparsed, err := url.Parse(candidate); err == nil && reparsed.Host != "" && reparsed.User == nil {
+		if reparsed, err := url.Parse(candidate); err == nil && reparsed.Host != "" && reparsed.User == nil &&
+			!strings.Contains(reparsed.Path, "@") {
 			if (!requirePath || reparsed.Path != "") && allow(atIdx, reparsed) {
 				return candidate, true
 			}
@@ -191,6 +192,9 @@ func StripURLCredentials(rawURL string) string {
 			return cleaned
 		}
 		if cleaned, ok := stripMalformedUserinfo(rawURL, u, false); ok {
+			if strings.Contains(cleaned, "@") {
+				return redactedURLPlaceholder
+			}
 			return cleaned
 		}
 		return rawURL

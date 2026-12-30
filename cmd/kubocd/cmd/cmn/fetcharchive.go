@@ -80,6 +80,9 @@ func FetchArchivesAt(printPrefix string, pck *kubopackage.Package, assembly, wor
 		if module == nil {
 			return nil, nil, fmt.Errorf("package contains a nil module")
 		}
+		if err := misc.ValidateSafePathSegment(module.Name); err != nil {
+			return nil, nil, fmt.Errorf("invalid module name %q: %w", module.Name, err)
+		}
 		fmt.Printf("%s--- Handling module '%s':\n", printPrefix, module.Name)
 		var archive string
 		var err error

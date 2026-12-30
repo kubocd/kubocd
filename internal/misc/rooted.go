@@ -267,6 +267,10 @@ func PrepareOutput(output, name string) (RootedDir, string, error) {
 	if output == "" {
 		return parent, "", nil
 	}
+	if err := ValidateSafePathSegment(name); err != nil {
+		_ = parent.Root.Close()
+		return RootedDir{}, "", fmt.Errorf("invalid output name: must stay a single segment within its trusted parent: %w", err)
+	}
 	child, err := PrepareDir(parent, name)
 	if err != nil {
 		_ = parent.Root.Close()

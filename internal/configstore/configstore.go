@@ -42,6 +42,7 @@ type Configuration interface {
 	IsPackageSourceAllowed(repository string) bool
 	IsPackageSourceAllowedForTransport(repository string, insecure bool) bool
 	GetPackageRedirect(oldUrl string) (packageRedirectSpec *v1alpha1.PackageRedirectSpec, newUrl string)
+	GetPackageRedirectForTransport(oldUrl string, insecure bool) (packageRedirectSpec *v1alpha1.PackageRedirectSpec, newUrl string)
 	GetImageRedirects() []*v1alpha1.ImageRedirectSpec
 	GetDefaultContexts() []v1alpha1.NamespacedName
 	ObjectMap() map[string]interface{} // Get a map to dump as yaml in debug
@@ -137,6 +138,10 @@ func (c *configStore) GetPackageRedirect(oldUrl string) (packageRedirectSpec *v1
 	return c.current.Load().GetPackageRedirect(oldUrl)
 }
 
+func (c *configStore) GetPackageRedirectForTransport(oldUrl string, insecure bool) (packageRedirectSpec *v1alpha1.PackageRedirectSpec, newUrl string) {
+	return c.current.Load().GetPackageRedirectForTransport(oldUrl, insecure)
+}
+
 func (c *configStore) GetImageRedirects() []*v1alpha1.ImageRedirectSpec {
 	return c.current.Load().GetImageRedirects()
 }
@@ -202,16 +207,32 @@ func (cfg *configuration) IsPackageSourceAllowedForTransport(repository string, 
 }
 
 // GetPackageRedirect returns the matching redirect specification and rewritten
-// OCI reference without scheme, lowercasing the registry host while preserving
-// repository path and tag casing.
+// OCI reference without scheme for HTTPS inputs.
 func (cfg *configuration) GetPackageRedirect(oldUrl string) (packageRedirectSpec *v1alpha1.PackageRedirectSpec, newUrl string) {
+	return cfg.GetPackageRedirectForTransport(oldUrl, false)
+}
+
+// GetPackageRedirectForTransport returns the matching redirect specification and
+// rewritten OCI reference without scheme, canonicalizing registry host ports for
+// the input transport (insecure=true uses default port :80, insecure=false uses :443).
+// When a redirect preserves the original URL (NewPrefix == "") across a transport
+// change (redirect.Insecure != insecure), the target transport must also match so
+// an explicit :443 or :80 port is never silently folded into the opposite protocol.
+func (cfg *configuration) GetPackageRedirectForTransport(oldUrl string, insecure bool) (packageRedirectSpec *v1alpha1.PackageRedirectSpec, newUrl string) {
 	for _, redirect := range cfg.packageRedirects {
-		if matched, suffix := v1alpha1.MatchOCIRedirectPrefix(oldUrl, redirect.OldPrefix); matched {
-			if redirect.NewPrefix == "" {
-				return redirect.DeepCopy(), v1alpha1.LowercaseOCIHost(oldUrl)
-			}
-			return redirect.DeepCopy(), v1alpha1.LowercaseOCIHost(redirect.NewPrefix + suffix)
+		matched, suffix := v1alpha1.MatchOCIRedirectPrefixForTransport(oldUrl, redirect.OldPrefix, insecure)
+		if !matched {
+			continue
 		}
+		if redirect.NewPrefix == "" {
+			if redirect.Insecure != insecure {
+				if targetMatched, _ := v1alpha1.MatchOCIRedirectPrefixForTransport(oldUrl, redirect.OldPrefix, redirect.Insecure); !targetMatched {
+					continue
+				}
+			}
+			return redirect.DeepCopy(), v1alpha1.LowercaseOCIHost(oldUrl)
+		}
+		return redirect.DeepCopy(), v1alpha1.LowercaseOCIHost(redirect.NewPrefix + suffix)
 	}
 	return nil, oldUrl
 }

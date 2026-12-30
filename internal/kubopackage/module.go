@@ -98,6 +98,9 @@ func (m *Module) groom(pck *Package, idx int, configStore configstore.ConfigStor
 	if m.Name == "" {
 		m.Name = fmt.Sprintf("module%02d", idx)
 	}
+	if err := misc.ValidateSafePathSegment(m.Name); err != nil {
+		return fmt.Errorf("invalid module name %q: %w", m.Name, err)
+	}
 	if m.Type == "" {
 		m.Type = global.HelmChartType
 		//return fmt.Errorf("module type is required")

@@ -620,6 +620,9 @@ func previewModulesAt(output, chartsDir misc.RootedDir, release *kapi.Release, p
 		if !rendered.ModuleRenderedByName[module.Name].Enabled {
 			continue
 		}
+		if err := misc.ValidateSafePathSegment(module.Name); err != nil {
+			return fmt.Errorf("invalid module name: must stay a single segment within its trusted parent: %w", err)
+		}
 		destination, err := misc.PrepareDir(modules, module.Name)
 		if err != nil {
 			return fmt.Errorf("could not ensure empty manifests folder: %w", err)

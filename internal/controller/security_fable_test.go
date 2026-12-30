@@ -1481,7 +1481,7 @@ func TestOCIAllowlistRespectsHTTPvsHTTPSDefaultPorts(t *testing.T) {
 			Insecure: true,
 		},
 	}
-	act := evaluateOciSanitization(opts, store, existingHTTP, nil, nil)
+	act := evaluateOciSanitization(opts, store, existingHTTP, nil, false, nil)
 	if !act.setSuspend {
 		t.Fatalf("evaluateOciSanitization failed to suspend plain-HTTP existing OCIRepository under reg.local:443/org/: %+v", act)
 	}
@@ -1499,9 +1499,81 @@ func TestOCIAllowlistRespectsHTTPvsHTTPSDefaultPorts(t *testing.T) {
 		t.Fatal(err)
 	}
 	actClear := evaluateOciSanitization(OCIRepositoryOptions{RestrictPackageSources: true, AllowReleaseInsecureSource: false},
-		storeHTTPOnly, existingHTTP, nil, errReleaseInsecureSource)
+		storeHTTPOnly, existingHTTP, nil, false, errReleaseInsecureSource)
 	if !actClear.clearInsecure || !actClear.setSuspend {
 		t.Fatalf("expected clearInsecure + setSuspend when disabling HTTP switches port away from :80 allowlist, got %+v", actClear)
+	}
+
+	// Transport-aware packageRedirects: plain-HTTP reg.local:80/org/pkg must not bypass oldPrefix reg.local/org/,
+	// and preserve-URL (newPrefix=="") with insecure:true must not fold explicit reg.local:443 into plain HTTP.
+	storeRedir := configstore.New()
+	if err := storeRedir.AddConfigs(&kv1alpha1.ConfigList{
+		Items: []kv1alpha1.Config{{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "kubocd", Name: "cfg"},
+			Spec: kv1alpha1.ConfigSpec{
+				AllowedPackageSources: []string{"mirror.internal/org/", "reg.local/org/"},
+				PackageRedirects: []*kv1alpha1.PackageRedirectSpec{
+					{
+						OldPrefix: "reg.local/org/",
+						NewPrefix: "mirror.internal/org/",
+						OciAddOn: kv1alpha1.OciAddOn{
+							Provider:      "aws",
+							CertSecretRef: &fluxmeta.LocalObjectReference{Name: "corp-ca"},
+							Insecure:      false,
+						},
+					},
+					{
+						OldPrefix: "preserve.local/org/",
+						NewPrefix: "",
+						OciAddOn: kv1alpha1.OciAddOn{
+							Insecure: true,
+						},
+					},
+				},
+			},
+		}},
+	}, "kubocd"); err != nil {
+		t.Fatal(err)
+	}
+	relHTTP80 := relHTTP.DeepCopy()
+	relHTTP80.Spec.Package.Repository = "reg.local:80/org/pkg"
+	var outOCI sourcev1.OCIRepository
+	if err := PopulateOciRepository(&outOCI, relHTTP80, "application/vnd.oci.image.layer.v1.tar+gzip", "extract", storeRedir, opts); err != nil {
+		t.Fatalf("PopulateOciRepository(reg.local:80 insecure) failed: %v", err)
+	}
+	if outOCI.Spec.URL != "oci://mirror.internal/org/pkg" || outOCI.Spec.Insecure {
+		t.Fatalf("plain-HTTP :80 alias bypassed packageRedirect: got url=%q insecure=%v", outOCI.Spec.URL, outOCI.Spec.Insecure)
+	}
+	// Preserve-URL redirect with insecure=true must NOT match explicit :443 HTTPS source.
+	if spec, _ := storeRedir.GetPackageRedirectForTransport("preserve.local:443/org/pkg:1.0.0", false); spec != nil {
+		t.Fatalf("preserve-URL insecure redirect wrongly matched explicit :443 HTTPS source: %+v", spec)
+	}
+	if spec, _ := storeRedir.GetPackageRedirectForTransport("preserve.local/org/pkg:1.0.0", false); spec == nil {
+		t.Fatal("preserve-URL insecure redirect should match portless source")
+	}
+
+	// Drifted existing OCIRepository with Insecure=true when active redirect requires Insecure=false must NOT be
+	// exempted for redirect-only Provider/CertSecretRef and must clear Insecure even under AllowReleaseInsecureSource=true.
+	driftedHTTP := &sourcev1.OCIRepository{
+		Spec: sourcev1.OCIRepositorySpec{
+			URL:           "oci://mirror.internal/org/pkg",
+			Reference:     &sourcev1.OCIRepositoryRef{Tag: "1.0.0"},
+			Insecure:      true,
+			Provider:      "aws",
+			CertSecretRef: &fluxmeta.LocalObjectReference{Name: "corp-ca"},
+		},
+	}
+	matchedRedir, disallowsInsecure := redirectAppliesToExisting(relHTTP80, storeRedir, driftedHTTP)
+	if matchedRedir != nil || !disallowsInsecure {
+		t.Fatalf("redirectAppliesToExisting across mismatched HTTP/HTTPS = (%+v, %v), want (nil, true)", matchedRedir, disallowsInsecure)
+	}
+	actDrift := evaluateOciSanitization(OCIRepositoryOptions{
+		RestrictPackageSources:     true,
+		AllowReleaseInsecureSource: true,
+		ExecutionIdentity:          "kubocd-flux",
+	}, storeRedir, driftedHTTP, matchedRedir, disallowsInsecure, nil)
+	if !actDrift.clearInsecure || !actDrift.clearCert || !actDrift.setSuspend {
+		t.Fatalf("drifted HTTP OCIRepository under HTTPS redirect was not sanitized: %+v", actDrift)
 	}
 }
 

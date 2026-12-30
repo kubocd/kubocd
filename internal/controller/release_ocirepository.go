@@ -332,7 +332,7 @@ func resolvePackageRedirect(
 	}
 	newUrl = normRepo + ":" + release.Spec.Package.Tag
 	if store != nil {
-		redirectSpec, newUrl = store.GetPackageRedirect(newUrl)
+		redirectSpec, newUrl = store.GetPackageRedirectForTransport(newUrl, release.Spec.Package.Insecure)
 	}
 	return normRepo, redirectSpec, newUrl, nil
 }
@@ -355,37 +355,36 @@ func parseRedirectTarget(newUrl string) (normRepo, tag, digest string, err error
 }
 
 // redirectAppliesToExisting verifies that existing actually points to the resolved redirect
-// target repository, tag, and digest (with no competing SemVer selector) before exempting
-// redirect-granted transport, provider, or insecure settings during early sanitization.
+// target repository, transport (Insecure), tag, and digest (with no competing SemVer selector)
+// before exempting redirect-granted transport, provider, or insecure settings during early sanitization.
 func redirectAppliesToExisting(
 	release *kv1alpha1.Release, store configstore.ConfigStore, existing *sourcev1.OCIRepository,
-) *kv1alpha1.PackageRedirectSpec {
+) (matched *kv1alpha1.PackageRedirectSpec, activeRedirectDisallowsInsecure bool) {
 	_, redirectSpec, newUrl, err := resolvePackageRedirect(release, store)
 	if err != nil || redirectSpec == nil {
-		return nil
+		return nil, false
+	}
+	activeRedirectDisallowsInsecure = !redirectSpec.Insecure
+	if existing.Spec.Insecure != redirectSpec.Insecure {
+		return nil, activeRedirectDisallowsInsecure
 	}
 	normRedirectRepo, tag, digest, err := parseRedirectTarget(newUrl)
 	if err != nil {
-		return nil
+		return nil, activeRedirectDisallowsInsecure
 	}
 	existingRepo := kv1alpha1.StripOCIScheme(existing.Spec.URL)
-	if existing.Spec.Insecure != redirectSpec.Insecure {
-		// Mismatched HTTP vs HTTPS transports cannot elide default ports (:80 vs :443).
-		if kv1alpha1.CanonicalizeOCIHostNoDefaultPort(existingRepo) != kv1alpha1.CanonicalizeOCIHostNoDefaultPort(normRedirectRepo) {
-			return nil
-		}
-	} else if kv1alpha1.CanonicalizeOCIHostForTransport(existingRepo, existing.Spec.Insecure) !=
+	if kv1alpha1.CanonicalizeOCIHostForTransport(existingRepo, existing.Spec.Insecure) !=
 		kv1alpha1.CanonicalizeOCIHostForTransport(normRedirectRepo, redirectSpec.Insecure) {
-		return nil
+		return nil, activeRedirectDisallowsInsecure
 	}
 	if existing.Spec.Reference == nil ||
 		existing.Spec.Reference.Tag != tag ||
 		existing.Spec.Reference.Digest != digest ||
 		existing.Spec.Reference.SemVer != "" ||
 		existing.Spec.Reference.SemverFilter != "" {
-		return nil
+		return nil, activeRedirectDisallowsInsecure
 	}
-	return redirectSpec
+	return redirectSpec, activeRedirectDisallowsInsecure
 }
 
 func localObjRefEqual(a, b *fluxmeta.LocalObjectReference) bool {
@@ -411,11 +410,14 @@ func evaluateOciSanitization(
 	store configstore.ConfigStore,
 	existing *sourcev1.OCIRepository,
 	redirectSpec *kv1alpha1.PackageRedirectSpec,
+	activeRedirectDisallowsInsecure bool,
 	populateErr error,
 ) ociSanitization {
 	redirectInsecure := redirectSpec != nil && redirectSpec.Insecure
 	clearInsecure := existing.Spec.Insecure &&
-		((!opts.AllowReleaseInsecureSource && !redirectInsecure) || errors.Is(populateErr, errReleaseInsecureSource))
+		((!opts.AllowReleaseInsecureSource && !redirectInsecure) ||
+			activeRedirectDisallowsInsecure ||
+			errors.Is(populateErr, errReleaseInsecureSource))
 
 	disallowedProvider := opts.ExecutionIdentity != "" &&
 		existing.Spec.Provider != "" && existing.Spec.Provider != sourcev1.GenericOCIProvider &&
@@ -453,8 +455,9 @@ func (r *ReleaseReconciler) sanitizeDisallowedOciRepository(op *releaseOperation
 	if !metav1.IsControlledBy(existing, op.release) || !existing.DeletionTimestamp.IsZero() {
 		return nil
 	}
-	redirectSpec := redirectAppliesToExisting(op.release, r.ConfigStore, existing)
-	act := evaluateOciSanitization(r.OCIRepositoryOptions, r.ConfigStore, existing, redirectSpec, populateErr)
+	redirectSpec, activeRedirectDisallowsInsecure := redirectAppliesToExisting(op.release, r.ConfigStore, existing)
+	act := evaluateOciSanitization(
+		r.OCIRepositoryOptions, r.ConfigStore, existing, redirectSpec, activeRedirectDisallowsInsecure, populateErr)
 	if !act.needed() {
 		return nil
 	}

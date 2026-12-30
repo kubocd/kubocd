@@ -155,27 +155,15 @@ func divBoundedDecimal(fnName string, a, b boundedDecimal) (boundedDecimal, erro
 	}
 	da := decimalDigitCount(a.mant)
 	db := decimalDigitCount(b.mant)
+	// da <= maxDecimalSigDigits and db >= 1, so shift >= 1 and shift-1 >= 0.
 	shift := maxDecimalSigDigits + db - da
-	if shift < 0 {
-		shift = 0
-	}
 	scaledA := new(big.Int).Mul(a.mant, pow10Big(shift))
 	q, rem := new(big.Int).QuoRem(scaledA, b.mant, new(big.Int))
 	if decimalDigitCount(q) > maxDecimalSigDigits {
 		// Ensure single half-even rounding directly at maxDecimalSigDigits without double-rounding.
 		shift--
-		if shift >= 0 {
-			scaledA = new(big.Int).Mul(a.mant, pow10Big(shift))
-			q, rem = new(big.Int).QuoRem(scaledA, b.mant, new(big.Int))
-		} else {
-			scaledB := new(big.Int).Mul(b.mant, pow10Big(-shift))
-			q, rem = new(big.Int).QuoRem(a.mant, scaledB, new(big.Int))
-			twiceRem := new(big.Int).Lsh(rem, 1)
-			if cmp := twiceRem.Cmp(scaledB); cmp > 0 || (cmp == 0 && q.Bit(0) == 1) {
-				q.Add(q, bigOne)
-			}
-			return normalizeBoundedDecimal(fnName, a.neg != b.neg, q, a.exp-b.exp-shift)
-		}
+		scaledA = new(big.Int).Mul(a.mant, pow10Big(shift))
+		q, rem = new(big.Int).QuoRem(scaledA, b.mant, new(big.Int))
 	}
 	twiceRem := new(big.Int).Lsh(rem, 1)
 	if cmp := twiceRem.Cmp(b.mant); cmp > 0 || (cmp == 0 && q.Bit(0) == 1) {

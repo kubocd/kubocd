@@ -96,7 +96,11 @@ func redactURL(raw string) string {
 		return "<redacted-url>"
 	}
 	u.User, u.RawQuery, u.ForceQuery, u.Fragment, u.RawFragment = nil, "", false, "", ""
-	return u.String()
+	out := u.String()
+	if strings.Contains(out, "@") {
+		return "<redacted-url>"
+	}
+	return out
 }
 
 type helmRepoCredentials struct {
@@ -605,6 +609,12 @@ func GetChartArchiveFromHelmRepo(
 }
 
 func dumpChartAt(source misc.RootedDir, name string, op *Operation) error {
+	if err := misc.ValidateSafePathSegment(op.ChartName); err != nil {
+		return fmt.Errorf("invalid chart name: must stay a single segment within its trusted parent: %w", err)
+	}
+	if err := misc.ValidateSafePathSegment(op.ChartVersion); err != nil {
+		return fmt.Errorf("invalid chart version: must stay a single segment within its trusted parent: %w", err)
+	}
 	target, _, err := misc.PrepareOutput(op.Output, fmt.Sprintf("%s-%s", op.ChartName, op.ChartVersion))
 	if err != nil {
 		return err

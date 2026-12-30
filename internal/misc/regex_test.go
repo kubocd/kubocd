@@ -68,4 +68,16 @@ func TestValidateSafePathSegmentUnified(t *testing.T) {
 			t.Errorf("ValidateSafePathSegment(%q) unexpectedly succeeded", bad)
 		}
 	}
+
+	outDir := t.TempDir()
+	for _, bad := range []string{"other/sub", ".git", "-rf", "pkg\x1b]2;x\x07"} {
+		if _, _, err := PrepareOutput(outDir, bad); err == nil || !strings.Contains(err.Error(), "trusted parent") {
+			t.Errorf("PrepareOutput(%q) = %v, want trusted parent error", bad, err)
+		}
+	}
+	dir, _, err := PrepareOutput(outDir, "demo")
+	if err != nil {
+		t.Fatalf("PrepareOutput(demo) failed: %v", err)
+	}
+	_ = dir.Root.Close()
 }

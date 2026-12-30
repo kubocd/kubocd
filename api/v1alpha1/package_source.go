@@ -254,13 +254,6 @@ func CanonicalizeOCIHostForTransport(raw string, insecure bool) string {
 	return canonicalizeOCIHostWithDefaultPort(raw, "443")
 }
 
-// CanonicalizeOCIHostNoDefaultPort returns raw (after stripping any leading "oci://")
-// with host casing, IPv6, leading-zero ports, and trailing DNS dot canonicalized without
-// eliding any explicit port number.
-func CanonicalizeOCIHostNoDefaultPort(raw string) string {
-	return canonicalizeOCIHostWithDefaultPort(raw, "")
-}
-
 func lowercaseASCII(s string) string {
 	var b strings.Builder
 	for i := 0; i < len(s); i++ {
@@ -282,18 +275,29 @@ func lowercaseASCII(s string) string {
 }
 
 // MatchOCIRedirectPrefix matches oldPrefix against ref on OCI registry,
-// repository, tag, or digest segment boundaries, comparing the registry host
-// ASCII case-insensitively and stripping any leading "oci://" scheme. When matched,
-// suffix is the unconsumed remainder of the scheme-stripped ref.
+// repository, tag, or digest segment boundaries using HTTPS default port (:443)
+// canonicalization. When matched, suffix is the unconsumed remainder of the
+// scheme-stripped ref.
 func MatchOCIRedirectPrefix(ref, oldPrefix string) (matched bool, suffix string) {
+	return MatchOCIRedirectPrefixForTransport(ref, oldPrefix, false)
+}
+
+// MatchOCIRedirectPrefixForTransport matches oldPrefix against ref on OCI registry,
+// repository, tag, or digest segment boundaries, canonicalizing the registry host
+// for the effective transport (default port :80 when insecure, :443 otherwise).
+func MatchOCIRedirectPrefixForTransport(ref, oldPrefix string, insecure bool) (matched bool, suffix string) {
 	cleanRef := StripOCIScheme(ref)
 	cleanPrefix := StripOCIScheme(oldPrefix)
 	if cleanPrefix == "" {
 		return true, cleanRef
 	}
+	defaultPort := "443"
+	if insecure {
+		defaultPort = "80"
+	}
 	prefixHost, afterSlash, hasSlash := strings.Cut(cleanPrefix, "/")
 	refHost, refAfterSlash, refHasSlash := strings.Cut(cleanRef, "/")
-	if canonicalOCIHost(refHost) != canonicalOCIHost(prefixHost) {
+	if canonicalOCIHostWithDefaultPort(refHost, defaultPort) != canonicalOCIHostWithDefaultPort(prefixHost, defaultPort) {
 		return false, ""
 	}
 	if hasSlash {
