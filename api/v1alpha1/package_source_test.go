@@ -142,6 +142,10 @@ func TestLowercaseAndCanonicalizeOCIHost(t *testing.T) {
 		{"[2001:DB8:0:0:2::1]/Org/Pkg", "[2001:db8::2:0:0:1]/Org/Pkg"},
 		{"[2001::1:0:0:0:5]:443/corp/pkg", "[2001:0:0:1::5]:443/corp/pkg"},
 		{"[2001:db8::127.0.0.1]/corp/pkg", "[2001:db8::7f00:1]/corp/pkg"},
+		// Expanded IPv6 without "::1" must NOT be compressed into "[2001:db8::1]" (which would trigger Flux HTTP fallback).
+		{"[2001:DB8:0:0:0:0:0:1]/mirror/pkg", "[2001:db8:0:0:0:0:0:1]/mirror/pkg"},
+		// Hex IPv4-mapped IPv6 must NOT emit dotted "[::ffff:192.168.1.1]" (rejected by distribution/reference).
+		{"[::FFFF:C0A8:0101]/corp/pkg", "[::ffff:c0a8:0101]/corp/pkg"},
 	} {
 		gotNorm, err := NormalizePackageSource(tc.in)
 		if err != nil || gotNorm != tc.want {
@@ -280,9 +284,10 @@ func TestHasImplicitPlainHTTPInFluxAndPort443NonFolding(t *testing.T) {
 		"192.168.1.10:443/org/pkg",
 		"[::1]:5000/org/pkg",
 		"[2001:db8::1]/org/pkg",
-		"[2001:db8:0:0:0:0:0:1]:443/org/pkg",
+		"[2001:0db8::1]:443/org/pkg",
 		"[2001:db8::100]/org/pkg",
 		"[::ffff:10.0.0.1]:5000/org/pkg",
+		"[::ffff:c0a8:0101]:5000/org/pkg",
 		"localhost/org/pkg",
 		"localhost:5001/org/pkg",
 		"registry.localhost/org/pkg",
@@ -303,6 +308,7 @@ func TestHasImplicitPlainHTTPInFluxAndPort443NonFolding(t *testing.T) {
 		"8.8.8.8/org/pkg",
 		"[2001:db8::2]/org/pkg",
 		"[2001:db8::2]:443/org/pkg",
+		"[2001:db8:0:0:0:0:0:1]:443/org/pkg",
 	}
 	for _, ref := range strictHTTPS {
 		if HasImplicitPlainHTTPInFlux(ref) {
@@ -358,5 +364,14 @@ func TestHasImplicitPlainHTTPInFluxAndPort443NonFolding(t *testing.T) {
 	}
 	if !MatchAllowedPackageSourceForTransport(normStrictIPv6, false, []string{strictIPv6Allow443}) {
 		t.Fatalf("normalized strict-HTTPS IPv6 %q failed to match %q", normStrictIPv6, strictIPv6Allow443)
+	}
+	// Admin redirect target written in expanded IPv6 without "::1" stays strict-HTTPS without "::1".
+	rewrittenExpanded, err := ApplyOCIRedirectPrefix("quay.io/corp/", "[2001:db8:0:0:0:0:0:1]/mirror/", "app:1.0.0")
+	if err != nil || rewrittenExpanded != "[2001:db8:0:0:0:0:0:1]/mirror/app:1.0.0" {
+		t.Fatalf("ApplyOCIRedirectPrefix expanded IPv6 = (%q, %v)", rewrittenExpanded, err)
+	}
+	// Admin oldPrefix written in non-canonical IPv6 with :443 normalizes before redirect matching.
+	if ok, suffix := MatchOCIRedirectPrefix("[2001:db8::2:0:0:1]/corp/app:1.0.0", "[2001:db8:0:0:2::1]:443/corp/"); !ok || suffix != "app:1.0.0" {
+		t.Fatalf("MatchOCIRedirectPrefix non-canonical :443 oldPrefix = (%v, %q), want (true, app:1.0.0)", ok, suffix)
 	}
 }

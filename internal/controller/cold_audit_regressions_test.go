@@ -706,8 +706,46 @@ func TestImplicitPlainHTTPFluxAuthoritiesBlockedAndSanitizedAcrossLifecycle(t *t
 			}
 		})
 	}
+}
 
-	// 4. Non-canonical IPv6 "::1" spelling regression checks:
+func TestNonCanonicalIPv6TransportClassInvariants(t *testing.T) {
+	scheme := runtime.NewScheme()
+	if err := kv1alpha1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	if err := sourcev1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	if err := fluxv2.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	ociName := fmt.Sprintf(OciRepositoryNameFormat, "demo")
+	makeRel := func(repo string, suspended bool, deleting bool) *kv1alpha1.Release {
+		rel := &kv1alpha1.Release{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace:  "apps",
+				Name:       "demo",
+				UID:        types.UID("uid-implicit-http"),
+				Generation: 1,
+				Finalizers: []string{global.FinalizerName},
+			},
+			Spec: kv1alpha1.ReleaseSpec{
+				Suspended: suspended,
+				Package: kv1alpha1.PackageSourceSpec{
+					Repository: repo,
+					Tag:        "1.0.0",
+					Insecure:   false,
+					Interval:   kv1alpha1.Duration{Duration: time.Minute},
+				},
+			},
+		}
+		if deleting {
+			now := metav1.Now()
+			rel.DeletionTimestamp = &now
+		}
+		return rel
+	}
+
 	// (a) Pass-through redirect (NewPrefix == "") rewrites non-canonical "[2001:db8:0:0:2::1]" to
 	// RFC 5952 "[2001:db8::2:0:0:1]" so Flux never sees "::1" and strict-HTTPS :443 allowlist passes.
 	ipv6PassStore := configstore.New()
@@ -766,9 +804,10 @@ func TestImplicitPlainHTTPFluxAuthoritiesBlockedAndSanitizedAcrossLifecycle(t *t
 		t.Fatal(err)
 	}
 	for _, tc := range []struct {
-		name string
-		rel  *kv1alpha1.Release
-		opts OCIRepositoryOptions
+		name     string
+		rel      *kv1alpha1.Release
+		opts     OCIRepositoryOptions
+		withCert bool
 	}{
 		{
 			name: "redirected-early-exit-release-with-drifted-raw-ipv6-oci",
@@ -782,6 +821,7 @@ func TestImplicitPlainHTTPFluxAuthoritiesBlockedAndSanitizedAcrossLifecycle(t *t
 				RestrictPackageSources:     true,
 				ExecutionIdentity:          "tenant-deployer",
 			},
+			withCert: true,
 		},
 		{
 			name: "allowlist-only-early-exit-release-with-raw-ipv6-oci",
@@ -794,6 +834,7 @@ func TestImplicitPlainHTTPFluxAuthoritiesBlockedAndSanitizedAcrossLifecycle(t *t
 				AllowReleaseInsecureSource: true,
 				RestrictPackageSources:     true,
 			},
+			withCert: false,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -813,13 +854,15 @@ func TestImplicitPlainHTTPFluxAuthoritiesBlockedAndSanitizedAcrossLifecycle(t *t
 					}},
 				},
 				Spec: sourcev1.OCIRepositorySpec{
-					URL:           "oci://[2001:db8:0:0:2::1]/corp/app",
-					Reference:     &sourcev1.OCIRepositoryRef{Tag: "1.0.0"},
-					Provider:      "aws",
-					CertSecretRef: &fluxmeta.LocalObjectReference{Name: "corp-ca"},
-					Insecure:      false,
-					Suspend:       false,
+					URL:       "oci://[2001:db8:0:0:2::1]/corp/app",
+					Reference: &sourcev1.OCIRepositoryRef{Tag: "1.0.0"},
+					Insecure:  false,
+					Suspend:   false,
 				},
+			}
+			if tc.withCert {
+				drifted.Spec.Provider = "aws"
+				drifted.Spec.CertSecretRef = &fluxmeta.LocalObjectReference{Name: "corp-ca"}
 			}
 			cl := fake.NewClientBuilder().
 				WithScheme(scheme).
@@ -847,6 +890,54 @@ func TestImplicitPlainHTTPFluxAuthoritiesBlockedAndSanitizedAcrossLifecycle(t *t
 				t.Fatalf("%s: raw implicit-HTTP IPv6 OCIRepository escaped sanitization: %+v", tc.name, after.Spec)
 			}
 		})
+	}
+
+	// (d) Unanchored catch-all pass-through redirect (OldPrefix == "" && NewPrefix == "", Insecure == false)
+	// must NOT let tenants bypass implicit plain-HTTP blocking, whereas expanded strict-HTTPS IPv6 redirect
+	// targets (such as "[2001:db8:0:0:0:0:0:1]/mirror/") stay uncompressed without introducing "::1".
+	catchAllStore := configstore.New()
+	if err := catchAllStore.AddConfigs(&kv1alpha1.ConfigList{
+		Items: []kv1alpha1.Config{{
+			ObjectMeta: metav1.ObjectMeta{Name: "catchall"},
+			Spec: kv1alpha1.ConfigSpec{
+				PackageRedirects: []*kv1alpha1.PackageRedirectSpec{
+					{
+						OldPrefix: "quay.io/expanded/",
+						NewPrefix: "[2001:db8:0:0:0:0:0:1]/mirror/",
+					},
+					{
+						OldPrefix: "",
+						NewPrefix: "",
+					},
+				},
+			},
+		}},
+	}, "kubocd"); err != nil {
+		t.Fatal(err)
+	}
+	if err := PopulateOciRepository(
+		&sourcev1.OCIRepository{},
+		makeRel("10.96.0.50:8080/evil/pkg", false, false),
+		global.PackageContentMediaType,
+		sourcev1.OCILayerExtract,
+		catchAllStore,
+		OCIRepositoryOptions{AllowReleaseInsecureSource: false},
+	); err == nil {
+		t.Fatal("unanchored empty pass-through redirect wrongly exempted implicit plain-HTTP source")
+	}
+	var expandedOut sourcev1.OCIRepository
+	if err := PopulateOciRepository(
+		&expandedOut,
+		makeRel("quay.io/expanded/app", false, false),
+		global.PackageContentMediaType,
+		sourcev1.OCILayerExtract,
+		catchAllStore,
+		OCIRepositoryOptions{AllowReleaseInsecureSource: false},
+	); err != nil {
+		t.Fatalf("expanded strict-HTTPS IPv6 redirect target failed: %v", err)
+	}
+	if expandedOut.Spec.URL != "oci://[2001:db8:0:0:0:0:0:1]/mirror/app" {
+		t.Fatalf("expanded strict-HTTPS IPv6 redirect target introduced ::1: got %q", expandedOut.Spec.URL)
 	}
 
 	// (c) On normal or Suspended reconciles that reach handleOciRepository, a drifted raw IPv6 URL in

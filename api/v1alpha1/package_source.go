@@ -164,12 +164,20 @@ func normalizeCanonicalOCIPort(port, defaultPort string) (string, bool) {
 	return trimmed, false
 }
 
+// normalizeEmittedOCIHost lowercases an OCI registry host[:port] and rewrites
+// zone-less non-4in6 bracketed IPv6 literals to RFC 5952 canonical form when
+// doing so does not introduce an implicit plain-HTTP marker ("::1" or "127.0.0.1")
+// that was absent from the raw input.
 func normalizeEmittedOCIHost(hostPort string) string {
 	h := lowercaseASCII(hostPort)
 	if strings.HasPrefix(h, "[") {
 		if closeIdx := strings.IndexByte(h, ']'); closeIdx > 1 {
-			if addr, err := netip.ParseAddr(h[1:closeIdx]); err == nil && addr.Is6() && addr.Zone() == "" {
-				return "[" + addr.String() + "]" + h[closeIdx+1:]
+			rawBracket := h[:closeIdx+1]
+			if addr, err := netip.ParseAddr(h[1:closeIdx]); err == nil && addr.Is6() && addr.Zone() == "" && !addr.Is4In6() {
+				rfc5952 := "[" + addr.String() + "]"
+				if hasImplicitPlainHTTPInFluxHost(rawBracket) || !hasImplicitPlainHTTPInFluxHost(rfc5952) {
+					return rfc5952 + h[closeIdx+1:]
+				}
 			}
 		}
 	}
@@ -177,12 +185,12 @@ func normalizeEmittedOCIHost(hostPort string) string {
 }
 
 // canonicalOCIHostWithOptions lowercases the ASCII registry host, canonicalizes
-// bracketed IPv6 literals (preserving raw implicit-HTTP IPv6 spellings when
-// preserveRawImplicitIPv6 is true and their RFC 5952 form would hide "::1" or
-// "127.0.0.1"), strips defaultPort when specified (e.g. "443" for HTTPS or "80"
-// for plain HTTP, including leading zeros), and strips a single trailing DNS root
-// dot on non-IPv4 hostnames.
-func canonicalOCIHostWithOptions(hostPort, defaultPort string, preserveRawImplicitIPv6 bool) string {
+// zone-less non-4in6 bracketed IPv6 literals when doing so preserves Flux's
+// transport class (or unconditionally when preserveTransportClass is false),
+// strips defaultPort when specified (e.g. "443" for HTTPS or "80" for plain
+// HTTP, including leading zeros), and strips a single trailing DNS root dot on
+// non-IPv4 hostnames.
+func canonicalOCIHostWithOptions(hostPort, defaultPort string, preserveTransportClass bool) string {
 	h := lowercaseASCII(hostPort)
 	if strings.HasPrefix(h, "[") {
 		closeIdx := strings.IndexByte(h, ']')
@@ -190,11 +198,10 @@ func canonicalOCIHostWithOptions(hostPort, defaultPort string, preserveRawImplic
 			return h
 		}
 		host := h[:closeIdx+1]
-		if addr, err := netip.ParseAddr(h[1:closeIdx]); err == nil && addr.Is6() && addr.Zone() == "" {
+		if addr, err := netip.ParseAddr(h[1:closeIdx]); err == nil && addr.Is6() && addr.Zone() == "" && !addr.Is4In6() {
 			rfc5952 := "[" + addr.String() + "]"
-			if !preserveRawImplicitIPv6 ||
-				!hasImplicitPlainHTTPInFluxSingleHost(host) ||
-				hasImplicitPlainHTTPInFluxSingleHost(rfc5952) {
+			if !preserveTransportClass ||
+				hasImplicitPlainHTTPInFluxHost(host) == hasImplicitPlainHTTPInFluxHost(rfc5952) {
 				host = rfc5952
 			}
 		}
@@ -267,14 +274,26 @@ func extractOCIHostOnly(authority string) string {
 	return host
 }
 
-func hasImplicitPlainHTTPInFluxSingleHost(lowerHostPort string) bool {
-	if lowerHostPort == "" {
+// HasImplicitPlainHTTPInFlux reports whether raw's registry authority causes
+// Flux source-controller (via google/go-containerregistry name.Registry.Scheme)
+// to enable implicit plain-HTTP fallback even when OCIRepository.spec.insecure
+// is false: RFC 1918 IPv4 literals, loopback addresses, localhost / *.localhost,
+// or authorities containing "127.0.0.1" or "::1".
+func HasImplicitPlainHTTPInFlux(raw string) bool {
+	stripped := StripOCIScheme(raw)
+	hostPort, _, _ := strings.Cut(stripped, "/")
+	return hasImplicitPlainHTTPInFluxHost(hostPort)
+}
+
+func hasImplicitPlainHTTPInFluxHost(hostPort string) bool {
+	if hostPort == "" {
 		return false
 	}
-	if strings.Contains(lowerHostPort, "127.0.0.1") || strings.Contains(lowerHostPort, "::1") {
+	lower := lowercaseASCII(hostPort)
+	if strings.Contains(lower, "127.0.0.1") || strings.Contains(lower, "::1") {
 		return true
 	}
-	hostOnly := extractOCIHostOnly(lowerHostPort)
+	hostOnly := extractOCIHostOnly(lower)
 	if strings.HasSuffix(hostOnly, ".") && len(hostOnly) > 1 && !strings.HasSuffix(hostOnly, "..") {
 		trimmed := hostOnly[:len(hostOnly)-1]
 		if _, err := netip.ParseAddr(trimmed); err != nil {
@@ -291,29 +310,6 @@ func hasImplicitPlainHTTPInFluxSingleHost(lowerHostPort string) bool {
 		}
 	}
 	return false
-}
-
-// HasImplicitPlainHTTPInFlux reports whether raw's registry authority causes
-// Flux source-controller (via google/go-containerregistry name.Registry.Scheme)
-// to enable implicit plain-HTTP fallback even when OCIRepository.spec.insecure
-// is false: RFC 1918 IPv4 literals, loopback addresses, localhost / *.localhost,
-// or authorities containing "127.0.0.1" or "::1" in raw or canonicalized form.
-func HasImplicitPlainHTTPInFlux(raw string) bool {
-	stripped := StripOCIScheme(raw)
-	hostPort, _, _ := strings.Cut(stripped, "/")
-	return hasImplicitPlainHTTPInFluxHost(hostPort)
-}
-
-func hasImplicitPlainHTTPInFluxHost(hostPort string) bool {
-	if hostPort == "" {
-		return false
-	}
-	lower := lowercaseASCII(hostPort)
-	if hasImplicitPlainHTTPInFluxSingleHost(lower) {
-		return true
-	}
-	emitted := normalizeEmittedOCIHost(lower)
-	return emitted != lower && hasImplicitPlainHTTPInFluxSingleHost(emitted)
 }
 
 func defaultPortForOCIHost(hostPort string, insecure bool) string {
@@ -385,13 +381,15 @@ func MatchOCIRedirectPrefixForTransport(ref, oldPrefix string, insecure bool) (m
 	}
 	prefixHost, afterSlash, hasSlash := strings.Cut(cleanPrefix, "/")
 	refHost, refAfterSlash, refHasSlash := strings.Cut(cleanRef, "/")
+	normPrefixHost := normalizeEmittedOCIHost(prefixHost)
+	normRefHost := normalizeEmittedOCIHost(refHost)
 	defaultPort := "443"
 	if insecure {
 		defaultPort = "80"
-	} else if hasImplicitPlainHTTPInFluxHost(prefixHost) || hasImplicitPlainHTTPInFluxHost(refHost) {
+	} else if hasImplicitPlainHTTPInFluxHost(normPrefixHost) || hasImplicitPlainHTTPInFluxHost(normRefHost) {
 		defaultPort = ""
 	}
-	if canonicalOCIHostWithDefaultPort(refHost, defaultPort) != canonicalOCIHostWithDefaultPort(prefixHost, defaultPort) {
+	if canonicalOCIHostWithDefaultPort(normRefHost, defaultPort) != canonicalOCIHostWithDefaultPort(normPrefixHost, defaultPort) {
 		return false, ""
 	}
 	if hasSlash {

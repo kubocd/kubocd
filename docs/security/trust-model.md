@@ -332,10 +332,12 @@ KuboCD supports two explicit operating modes controlled by `--executionIdentity`
 - In all deployment modes (regardless of `--restrictPackageSources`), registry authorities for which Flux
   (`google/go-containerregistry`) enables implicit plain-HTTP fallback even when `spec.insecure` is `false`
   (`localhost`, `*.localhost`, loopback addresses, RFC 1918 IPv4 literals, and authorities containing `127.0.0.1` or
-  `::1`) are rejected and suspended on unredirected Releases unless `--allowReleaseInsecureSource` is enabled. Bracketed
-  IPv6 registry hosts are canonicalized to RFC 5952 form before emission, and explicit `:443` entries on implicit-HTTP
-  authorities never fold into portless (`:80`-capable) or raw non-canonical implicit-HTTP references during redirect or
-  allowlist matching.
+  `::1`) are rejected and suspended on unredirected Releases (as well as on unanchored catch-all pass-through redirects
+  where both `oldPrefix` and `newPrefix` are empty and `insecure` is `false`) unless `--allowReleaseInsecureSource` is
+  enabled. Bracketed IPv6 registry hosts are canonicalized to RFC 5952 form before emission whenever doing so neither
+  emits dotted IPv4-mapped notation nor introduces an implicit plain-HTTP marker absent from the input, and explicit
+  `:443` entries on implicit-HTTP authorities never fold into portless (`:80`-capable) or raw non-canonical
+  implicit-HTTP references during redirect or allowlist matching.
 - With `--restrictPackageSources` (chart value `controller.security.restrictPackageSources: true`, also available in
   `kubocd render --restrictPackageSources`), a Release may use a package only when the URL of the `OCIRepository` that
   KuboCD generates for it, without the `oci://` scheme, matches an entry of `Config.spec.allowedPackageSources`. An

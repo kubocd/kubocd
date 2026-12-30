@@ -268,6 +268,12 @@ func PopulateOciRepository(
 		if err != nil {
 			return err
 		}
+		if isUnanchoredPassThroughRedirect(packageRedirectSpec) &&
+			!packageRedirectSpec.Insecure &&
+			!options.AllowReleaseInsecureSource &&
+			kv1alpha1.HasImplicitPlainHTTPInFlux(normRedirectRepo) {
+			return errReleaseImplicitInsecureSource
+		}
 		candidate.URL = fmt.Sprintf("oci://%s", normRedirectRepo)
 		candidate.Reference = &sourcev1.OCIRepositoryRef{
 			Tag:    tag,
@@ -404,6 +410,12 @@ func redirectAppliesToExisting(
 	return redirectSpec, activeRedirectDisallowsInsecure
 }
 
+func isUnanchoredPassThroughRedirect(spec *kv1alpha1.PackageRedirectSpec) bool {
+	return spec != nil &&
+		kv1alpha1.StripOCIScheme(spec.OldPrefix) == "" &&
+		kv1alpha1.StripOCIScheme(spec.NewPrefix) == ""
+}
+
 func localObjRefEqual(a, b *fluxmeta.LocalObjectReference) bool {
 	if a == nil || b == nil {
 		return a == b
@@ -483,7 +495,7 @@ func evaluateOciSanitization(
 		(redirectSpec == nil || redirectSpec.Provider != existing.Spec.Provider)
 
 	disallowedImplicitInsecure := !opts.AllowReleaseInsecureSource &&
-		redirectSpec == nil &&
+		(redirectSpec == nil || (isUnanchoredPassThroughRedirect(redirectSpec) && !redirectSpec.Insecure)) &&
 		kv1alpha1.HasImplicitPlainHTTPInFlux(kv1alpha1.StripOCIScheme(existing.Spec.URL))
 
 	disallowedSource := isExistingSourceDisallowed(opts, store, existing, clearInsecure)
