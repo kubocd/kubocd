@@ -805,10 +805,10 @@ func TestImageRedirectPrefixBoundariesCaseAndDigest(t *testing.T) {
 			wantPolicy: "Always",
 		},
 		{
-			name:       "uppercase host without newPrefix keeps pull settings",
+			name:       "uppercase host without newPrefix keeps pull settings and lowercases host",
 			url:        "GHCR.IO/team/tool:2.0",
-			wantURL:    "GHCR.IO/team/tool:2.0",
-			wantRepo:   "GHCR.IO/team/tool",
+			wantURL:    "ghcr.io/team/tool:2.0",
+			wantRepo:   "ghcr.io/team/tool",
 			wantTag:    "2.0",
 			wantPolicy: "IfNotPresent",
 		},
@@ -837,6 +837,43 @@ func TestImageRedirectPrefixBoundariesCaseAndDigest(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("slash boundaries prevent authority escape and double slashes", func(t *testing.T) {
+		slashModel := map[string]interface{}{
+			ImageRedirectsKey: []interface{}{
+				map[string]interface{}{
+					"oldPrefix":        "quay.io/",
+					"newPrefix":        "mirror.corp",
+					"imagePullSecrets": []interface{}{"mirror-secret"},
+				},
+				map[string]interface{}{
+					"oldPrefix": "docker.io",
+					"newPrefix": "MIRROR.CORP/",
+				},
+				map[string]interface{}{
+					"oldPrefix": "ghcr.io/org/app",
+					"newPrefix": "mirror.corp",
+				},
+			},
+		}
+		res, err := imageRedirect("quay.io/.attacker.example.com/pkg:1.0", slashModel)
+		if err != nil {
+			t.Fatalf("unexpected error on slash-joined redirect: %v", err)
+		}
+		if res["registry"] != "mirror.corp" || res["url"] != "mirror.corp/.attacker.example.com/pkg:1.0" {
+			t.Fatalf("unexpected redirect result (authority escape risk): %#v", res)
+		}
+		res, err = imageRedirect("docker.io/library/nginx:1.27", slashModel)
+		if err != nil {
+			t.Fatalf("unexpected error on bare-to-slash redirect: %v", err)
+		}
+		if res["registry"] != "mirror.corp" || res["url"] != "mirror.corp/library/nginx:1.27" {
+			t.Fatalf("unexpected normalized redirect result: %#v", res)
+		}
+		if _, err := imageRedirect("ghcr.io/org/app:1.0", slashModel); err == nil {
+			t.Fatal("expected bare-host tag-suffix authority mutation to be rejected")
+		}
+	})
 }
 
 func TestToYAMLParityWithK8sYAMLAndStreamingLimit(t *testing.T) {

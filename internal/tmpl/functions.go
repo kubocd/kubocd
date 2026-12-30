@@ -3356,7 +3356,7 @@ func imageRedirect(url string, scope map[string]interface{}) (map[string]interfa
 func applyMatchedImageRedirect(
 	idx int,
 	redirect map[string]interface{},
-	origURL, cleanURL, suffix string,
+	origURL, cleanURL, oldPrefix, suffix string,
 	limit, prefixLimit int,
 	rel *ReleaseState,
 	pkg *PackageState,
@@ -3378,7 +3378,14 @@ func applyMatchedImageRedirect(
 		return "", "", nil, err
 	}
 	if newPrefix != "" {
-		newURL = v1alpha1.StripOCIScheme(newPrefix) + suffix
+		if len(newPrefix)+len(suffix) > limit {
+			return "", "", nil, textResultLimitFor("imageRedirect", limit)
+		}
+		rewritten, applyErr := v1alpha1.ApplyOCIRedirectPrefix(oldPrefix, newPrefix, suffix)
+		if applyErr != nil {
+			return "", "", nil, shownf("imageRedirect: the redirected image reference is invalid, check the newPrefix of the matching redirect")
+		}
+		newURL = rewritten
 		if len(newURL) > limit {
 			return "", "", nil, textResultLimitFor("imageRedirect", limit)
 		}
@@ -3434,7 +3441,7 @@ func imageRedirectWithLimit(
 	if err := pkg.chargeTicks(max(1, len(url)/1024)); err != nil {
 		return nil, err
 	}
-	cleanURL := v1alpha1.StripOCIScheme(url)
+	cleanURL := v1alpha1.LowercaseOCIHost(url)
 	newURL := cleanURL
 	var imagePullSecrets []string
 	imagePullPolicy := ""
@@ -3469,7 +3476,7 @@ func imageRedirectWithLimit(
 		}
 		var err error
 		newURL, imagePullPolicy, imagePullSecrets, err = applyMatchedImageRedirect(
-			idx, redirect, url, cleanURL, suffix, limit, prefixLimit, rel, pkg,
+			idx, redirect, url, cleanURL, oldPrefix, suffix, limit, prefixLimit, rel, pkg,
 		)
 		if err != nil {
 			return nil, err

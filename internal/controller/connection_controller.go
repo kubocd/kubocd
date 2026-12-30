@@ -149,32 +149,40 @@ func connectionError(contract *kv1alpha1.ClusterContract, connection *kv1alpha1.
 // errors give a place and a category, never a key or a value of the values,
 // which a Release renders for its outputs.
 func checkConnection(contract *kv1alpha1.ClusterContract, connection *kv1alpha1.Connection) error {
+	_, err := checkConnectionWithDefaults(contract, connection)
+	return err
+}
+
+// checkConnectionWithDefaults validates connection against contract and returns
+// the cached ClusterContract schema defaults so consumers can merge defaults
+// consistently with validation and Claim evaluation.
+func checkConnectionWithDefaults(contract *kv1alpha1.ClusterContract, connection *kv1alpha1.Connection) (map[string]interface{}, error) {
 	if contract.GetStatusPhase() != kv1alpha1.ContractPhaseReady {
-		return fmt.Errorf("contract is not ready")
+		return nil, fmt.Errorf("contract is not ready")
 	}
 	defaultValue, schema, goSchema, err := resolveContract(contract)
 	if err != nil {
-		return fmt.Errorf("contract in error: %w", err)
+		return nil, fmt.Errorf("contract in error: %w", err)
 	}
 	values := make(map[string]interface{})
 	if raw := connection.GetValuesRaw(); raw != nil {
 		if len(raw) > MaxConnectionValuesBytes {
-			return errors.New("connection values exceed maximum size limit")
+			return nil, errors.New("connection values exceed maximum size limit")
 		}
 		if err := misc.CheckJSONBounds(raw, MaxCRDJSONDepth, MaxCRDJSONNodes); err != nil {
-			return errors.New("connection values exceed maximum nesting depth or node limit")
+			return nil, errors.New("connection values exceed maximum nesting depth or node limit")
 		}
 		if yaml.UnmarshalStrict(raw, &values) != nil {
-			return errors.New("unable to parse connection values: they are not a map with distinct keys")
+			return nil, errors.New("unable to parse connection values: they are not a map with distinct keys")
 		}
 	}
 	values = misc.MergeMaps(defaultValue, values)
 	validate, err := goSchema.Validate(values)
 	if err != nil {
-		return errors.New("unable to check connection values against the contract")
+		return nil, errors.New("unable to check connection values against the contract")
 	}
 	if len(validate.Errors()) > 0 {
-		return fmt.Errorf("validation error on values: %s", kubopackage.SchemaError(validate, schema, values))
+		return nil, fmt.Errorf("validation error on values: %s", kubopackage.SchemaError(validate, schema, values))
 	}
-	return nil
+	return defaultValue, nil
 }

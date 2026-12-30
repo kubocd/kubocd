@@ -381,7 +381,7 @@ verify-charts: ## Lint charts in a temporary directory and run typed Go RBAC and
 			"$$chart" "$(HELM_VERSION)" "$(APP_VERSION)" > "$$tmpdir/$$chart/Chart.yaml"; \
 	done; \
 	helm lint "$$tmpdir/kubocd-ctrl" "$$tmpdir/kubocd-wh"; \
-	go test -count=1 ./cmd/kubocd-controller -run '^Test(GeneratedControllerRBACMatchesChart|ControllerChartExactRBAC|WebhookChartCertificateAnnotationAndEmptyRBAC|ChartsBinaryEntrypointsAndImageDigest|MakefileInjectChartImageDigestGuards|ControllerChartSingleReplicaGuard|ControllerChartAutomountServiceAccountToken|WebhookChartAutomountServiceAccountToken|WebhookChartTwoStateNetworkPolicy|TheChartLetsOnlySourceControllerReachTheChartServer|ChartCRDsMatchConfigCRDBases|ChartsStrictBooleanSecurityToggles)$$'
+	go test -count=1 ./cmd/kubocd-controller -run '^Test(GeneratedControllerRBACMatchesChart|ControllerChartExactRBAC|WebhookChartCertificateAnnotationAndEmptyRBAC|ChartsBinaryEntrypointsAndImageDigest|MakefileInjectChartImageDigestGuards|ChartsLongReleaseNamesStayUnder63CharsAndNilHelmRepository|ControllerChartSingleReplicaGuard|ControllerChartAutomountServiceAccountToken|WebhookChartAutomountServiceAccountToken|WebhookChartTwoStateNetworkPolicy|TheChartLetsOnlySourceControllerReachTheChartServer|ChartCRDsMatchConfigCRDBases|ChartsStrictBooleanSecurityToggles)$$'
 
 ##@ Security & Supply-Chain Gates
 

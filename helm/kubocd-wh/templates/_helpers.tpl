@@ -6,11 +6,23 @@ We truncate at 63 chars because some Kubernetes name fields are limited to this 
 */}}
 {{- define "kubocd.baseName" -}}
 {{- if .Values.baseNameOverride }}
-{{- .Values.baseNameOverride | trunc 63 | trimSuffix "-" }}
+{{- regexReplaceAll "[-.]+$" (.Values.baseNameOverride | trunc 63) "" }}
 {{- else }}
-{{- .Release.Name | trunc 63 | trimSuffix "-" }}
+{{- regexReplaceAll "[-.]+$" (.Release.Name | trunc 63) "" }}
 {{- end }}
 {{- end }}
+
+{{/*
+Append a suffix to a base name while keeping the full Kubernetes DNS-1035 / label name <= 63 bytes.
+Input: dict "base" <baseName> "suffix" <suffix>.
+*/}}
+{{- define "kubocd.suffixedName" -}}
+{{- $base := .base -}}
+{{- $suffix := .suffix -}}
+{{- $max := int (sub 63 (len $suffix)) -}}
+{{- $prefix := regexReplaceAll "[-.]+$" ($base | trunc $max) "" -}}
+{{- regexReplaceAll "[-.]+$" (printf "%s%s" $prefix $suffix | trunc 63) "" -}}
+{{- end -}}
 
 {{/*
 Create chart name and version as used by the chart label.
@@ -23,10 +35,11 @@ Create chart name and version as used by the chart label.
 Create a default fully qualified app name, to use as base bame for all webhook ressources.
 */}}
 {{- define "kubocd.webhook.baseName" -}}
-{{- if .Values.webhook.baseNameOverride }}
-{{- .Values.webhook.baseNameOverride | trunc 63 | trimSuffix "-" }}
+{{- $wh := .Values.webhook | default dict -}}
+{{- if $wh.baseNameOverride }}
+{{- regexReplaceAll "[-.]+$" ($wh.baseNameOverride | trunc 63) "" }}
 {{- else }}
-{{- printf "%s-webhook" (include "kubocd.baseName" .) }}
+{{- include "kubocd.suffixedName" (dict "base" (include "kubocd.baseName" .) "suffix" "-webhook") }}
 {{- end }}
 {{- end }}
 
@@ -54,7 +67,8 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 Create the name of the deployment to use
 */}}
 {{- define "kubocd.webhook.deploymentName" -}}
-{{- default (printf "%s" (include "kubocd.webhook.baseName" .)) .Values.webhook.deploymentName }}
+{{- $wh := .Values.webhook | default dict -}}
+{{- default (include "kubocd.webhook.baseName" .) $wh.deploymentName }}
 {{- end }}
 
 {{/*
@@ -156,14 +170,16 @@ Resolve webhook.disableProbes (omitted means "false").
 Create the name of the service account to use
 */}}
 {{- define "kubocd.webhook.serviceAccountName" -}}
-{{- default (printf "%s" (include "kubocd.webhook.baseName" .)) .Values.webhook.serviceAccountName }}
+{{- $wh := .Values.webhook | default dict -}}
+{{- default (include "kubocd.webhook.baseName" .) $wh.serviceAccountName }}
 {{- end }}
 
 {{/*
 Create the name of the associated role
 */}}
 {{- define "kubocd.webhook.clusterRoleName" -}}
-{{- default (printf "%s" (include "kubocd.webhook.baseName" .)) .Values.webhook.clusterRoleName }}
+{{- $wh := .Values.webhook | default dict -}}
+{{- default (include "kubocd.webhook.baseName" .) $wh.clusterRoleName }}
 {{- end }}
 
 {{/* --------------------------------------------------------------------- metrics */}}
@@ -172,32 +188,36 @@ Create the name of the associated role
 Create the name of the metrics services
 */}}
 {{- define "kubocd.webhook.metrics.serviceName" -}}
-{{- $metrics := .Values.webhook.metrics | default dict -}}
-{{- default (printf "%s-metrics" (include "kubocd.webhook.baseName" .)) $metrics.serviceName }}
+{{- $wh := .Values.webhook | default dict -}}
+{{- $metrics := $wh.metrics | default dict -}}
+{{- default (include "kubocd.suffixedName" (dict "base" (include "kubocd.webhook.baseName" .) "suffix" "-metrics")) $metrics.serviceName }}
 {{- end }}
 
 {{/*
 Create the name of the self-signed issuer for metrics certficate
 */}}
 {{- define "kubocd.webhook.metrics.certificateSelfSignedIssuerName" -}}
-{{- $metrics := .Values.webhook.metrics | default dict -}}
-{{- default (printf "%s-metrics" (include "kubocd.webhook.baseName" .)) $metrics.certificateSelfSignedIssuerName }}
+{{- $wh := .Values.webhook | default dict -}}
+{{- $metrics := $wh.metrics | default dict -}}
+{{- default (include "kubocd.suffixedName" (dict "base" (include "kubocd.webhook.baseName" .) "suffix" "-metrics")) $metrics.certificateSelfSignedIssuerName }}
 {{- end }}
 
 {{/*
 Create the name of the metrics tls certificate
 */}}
 {{- define "kubocd.webhook.metrics.certificateName" -}}
-{{- $metrics := .Values.webhook.metrics | default dict -}}
-{{- default (printf "%s-metrics" (include "kubocd.webhook.baseName" .)) $metrics.certificateName }}
+{{- $wh := .Values.webhook | default dict -}}
+{{- $metrics := $wh.metrics | default dict -}}
+{{- default (include "kubocd.suffixedName" (dict "base" (include "kubocd.webhook.baseName" .) "suffix" "-metrics")) $metrics.certificateName }}
 {{- end }}
 
 {{/*
 Create the name of the metrics tls secret
 */}}
 {{- define "kubocd.webhook.metrics.secretName" -}}
-{{- $metrics := .Values.webhook.metrics | default dict -}}
-{{- default (printf "%s-metrics" (include "kubocd.webhook.baseName" .)) $metrics.secretName }}
+{{- $wh := .Values.webhook | default dict -}}
+{{- $metrics := $wh.metrics | default dict -}}
+{{- default (include "kubocd.suffixedName" (dict "base" (include "kubocd.webhook.baseName" .) "suffix" "-metrics")) $metrics.secretName }}
 {{- end }}
 
 
@@ -205,9 +225,10 @@ Create the name of the metrics tls secret
 Create the name of the metrics serviceMonitor
 */}}
 {{- define "kubocd.webhook.metrics.serviceMonitor.name" -}}
-{{- $metrics := .Values.webhook.metrics | default dict -}}
+{{- $wh := .Values.webhook | default dict -}}
+{{- $metrics := $wh.metrics | default dict -}}
 {{- $monitor := $metrics.serviceMonitor | default dict -}}
-{{- default (printf "%s" (include "kubocd.webhook.baseName" .)) $monitor.name }}
+{{- default (include "kubocd.webhook.baseName" .) $monitor.name }}
 {{- end }}
 
 
@@ -217,33 +238,38 @@ Create the name of the metrics serviceMonitor
 Create the name of the self-signed issuer for webhook certficate
 */}}
 {{- define "kubocd.webhook.certificateSelfSignedIssuerName" -}}
-{{- default (printf "%s-webhook" (include "kubocd.webhook.baseName" .)) .Values.webhook.certificateSelfSignedIssuerName }}
+{{- $wh := .Values.webhook | default dict -}}
+{{- default (include "kubocd.suffixedName" (dict "base" (include "kubocd.webhook.baseName" .) "suffix" "-webhook")) $wh.certificateSelfSignedIssuerName }}
 {{- end }}
 
 {{/*
 Create the name of the webhook services
 */}}
 {{- define "kubocd.webhook.serviceName" -}}
-{{- default (printf "%s-webhook" (include "kubocd.webhook.baseName" .)) .Values.webhook.serviceName }}
+{{- $wh := .Values.webhook | default dict -}}
+{{- default (include "kubocd.suffixedName" (dict "base" (include "kubocd.webhook.baseName" .) "suffix" "-webhook")) $wh.serviceName }}
 {{- end }}
 
 {{/*
 Create the name of the webhook tls certificate
 */}}
 {{- define "kubocd.webhook.certificateName" -}}
-{{- default (printf "%s-webhook" (include "kubocd.webhook.baseName" .)) .Values.webhook.certificateName }}
+{{- $wh := .Values.webhook | default dict -}}
+{{- default (include "kubocd.suffixedName" (dict "base" (include "kubocd.webhook.baseName" .) "suffix" "-webhook")) $wh.certificateName }}
 {{- end }}
 
 {{/*
 Create the name of the webhook tls secret
 */}}
 {{- define "kubocd.webhook.secretName" -}}
-{{- default (printf "%s-webhook" (include "kubocd.webhook.baseName" .)) .Values.webhook.secretName }}
+{{- $wh := .Values.webhook | default dict -}}
+{{- default (include "kubocd.suffixedName" (dict "base" (include "kubocd.webhook.baseName" .) "suffix" "-webhook")) $wh.secretName }}
 {{- end }}
 
 {{/*
 Create the name of the validating webhook configuration
 */}}
 {{- define "kubocd.webhook.validatingWebhookConfiguration" -}}
-{{- default (printf "%s-validating-webhook-configuration" (include "kubocd.webhook.baseName" .)) .Values.webhook.validatingWebhookConfiguration }}
+{{- $wh := .Values.webhook | default dict -}}
+{{- default (printf "%s-validating-webhook-configuration" (include "kubocd.webhook.baseName" .)) $wh.validatingWebhookConfiguration }}
 {{- end }}

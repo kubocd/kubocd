@@ -384,17 +384,22 @@ func TestFableS4AtomicPublishIdempotentAndCumulativeChartBudget(t *testing.T) {
 	}
 
 	// 2. Cumulative chart archive budget rejects multiple charts that individually fit
-	// but cumulatively exceed ContentSize.
+	// under 1x ContentSize but cumulatively exceed the 4x multi-chart inspection budget.
 	stage2 := filepath.Join(base, "stage2")
 	if err := os.MkdirAll(stage2, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	for i := 1; i <= 3; i++ {
+	files := make([]string, 0, 5)
+	refs := make(map[string]kubopackage.ChartRef, 5)
+	for i := 1; i <= 5; i++ {
 		name := fmt.Sprintf("chart%d", i)
 		b := makeTestChartArchive(t, name, 2048)
-		if err := os.WriteFile(filepath.Join(stage2, name+"-1.0.0.tgz"), b, 0o600); err != nil {
+		tgzName := name + "-1.0.0.tgz"
+		if err := os.WriteFile(filepath.Join(stage2, tgzName), b, 0o600); err != nil {
 			t.Fatal(err)
 		}
+		files = append(files, tgzName)
+		refs[tgzName] = kubopackage.ChartRef{Name: name, Version: "1.0.0"}
 	}
 	stage2Root, err := os.OpenRoot(stage2)
 	if err != nil {
@@ -404,23 +409,15 @@ func TestFableS4AtomicPublishIdempotentAndCumulativeChartBudget(t *testing.T) {
 	rec := &ReleaseReconciler{
 		Fetcher: NewPackageFetcher(PackageLimits{
 			ArtifactSize: 100 * 1024,
-			ContentSize:  4500, // Each chart (~2100 B uncompressed) fits alone, while 3 charts exceed 4500 B cumulatively.
+			ContentSize:  2500, // Each chart (~2100 B uncompressed) fits alone; 5 charts (~10500 B) exceed 4x=10000 B.
 			ManifestSize: 64 * 1024,
 			Entries:      100,
 		}, 0, ""),
 	}
 	op := &releaseOperation{ctx: context.Background(), logger: logr.Discard()}
-	_, rerr := rec.buildVerifiedChartIndex(
-		op, stage2Root,
-		[]string{"chart1-1.0.0.tgz", "chart2-1.0.0.tgz", "chart3-1.0.0.tgz"},
-		map[string]kubopackage.ChartRef{
-			"chart1-1.0.0.tgz": {Name: "chart1", Version: "1.0.0"},
-			"chart2-1.0.0.tgz": {Name: "chart2", Version: "1.0.0"},
-			"chart3-1.0.0.tgz": {Name: "chart3", Version: "1.0.0"},
-		},
-	)
+	_, rerr := rec.buildVerifiedChartIndex(op, stage2Root, files, refs)
 	if rerr == nil {
-		t.Fatal("expected cumulative chart archive budget to reject 3 charts exceeding ContentSize")
+		t.Fatal("expected cumulative chart archive budget to reject 5 charts exceeding 4x ContentSize")
 	}
 }
 

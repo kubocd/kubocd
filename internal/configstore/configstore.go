@@ -232,7 +232,11 @@ func (cfg *configuration) GetPackageRedirectForTransport(oldUrl string, insecure
 			}
 			return redirect.DeepCopy(), v1alpha1.LowercaseOCIHost(oldUrl)
 		}
-		return redirect.DeepCopy(), v1alpha1.LowercaseOCIHost(redirect.NewPrefix + suffix)
+		rewritten, err := v1alpha1.ApplyOCIRedirectPrefix(redirect.OldPrefix, redirect.NewPrefix, suffix)
+		if err != nil {
+			return redirect.DeepCopy(), ""
+		}
+		return redirect.DeepCopy(), rewritten
 	}
 	return nil, oldUrl
 }

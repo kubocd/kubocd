@@ -77,6 +77,9 @@ func defaulterHandleNode(path []string, node map[string]interface{}, depth int, 
 		result := make(map[string]interface{})
 		for _, k := range slices.Sorted(maps.Keys(propertiesMap)) {
 			v := propertiesMap[k]
+			if _, isBool := v.(bool); isBool {
+				continue
+			}
 			property, ok := v.(map[string]interface{})
 			if !ok {
 				return nil, fmt.Errorf("node '%s': properties is not a map", strings.Join(path, "."))

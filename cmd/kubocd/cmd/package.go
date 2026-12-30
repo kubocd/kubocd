@@ -23,6 +23,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	kv1alpha1 "kubocd/api/v1alpha1"
 	"kubocd/cmd/kubocd/cmd/cmn"
 	"kubocd/cmd/kubocd/cmd/oci"
 	"kubocd/cmd/kubocd/cmd/tgz"
@@ -35,6 +36,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"strings"
 	"time"
 
 	v1 "github.com/opencontainers/image-spec/specs-go/v1"
@@ -142,12 +144,18 @@ func pack(pck string) error {
 	}
 	pckOriginal := &kubopackage.Package{}
 	pckGroomed := &kubopackage.Package{}
-	err := misc.LoadYaml(pck, pckOriginal, pckGroomed)
+	pckCheck := &kubopackage.Package{}
+	err := misc.LoadYaml(pck, pckOriginal, pckGroomed, pckCheck)
 	if err != nil {
 		return err
 	}
 	err = pckGroomed.Groom(nil, tmpl.PackageFunctions(false))
 	if err != nil {
+		return err
+	}
+	if err = (&kubopackage.PckContainer{}).SetPackage(
+		pckCheck, nil, "0.0.0@sha256:"+strings.Repeat("0", 64), nil, tmpl.PackageFunctions(false),
+	); err != nil {
 		return err
 	}
 	abs, err := filepath.Abs(pck)
@@ -164,7 +172,7 @@ func pack(pck string) error {
 			return fmt.Errorf("an OCI repository prefix must be definded. Use OCI_REPO_PREFIX environment variable or --ociRepoPrefix option")
 		}
 	}
-	repository = path.Join(repository, pckGroomed.Name)
+	repository = path.Join(kv1alpha1.StripOCIScheme(repository), pckGroomed.Name)
 
 	tag := pckGroomed.Tag
 
@@ -331,6 +339,12 @@ func warnIfPackageExceedsControllerDefaults(assembly misc.RootedDir, archives []
 			if info, statErr := f.Stat(); statErr == nil {
 				totalContent += info.Size()
 				entries++
+				if (name == "original.yaml" || name == "status.yaml") && info.Size() > defaults.ManifestSize {
+					_, _ = fmt.Fprintf(warnOut,
+						"WARNING: package manifest %s is %d bytes, exceeding controller default "+
+							"--maxPackageManifestSize (%d bytes)\n",
+						name, info.Size(), defaults.ManifestSize)
+				}
 			}
 			_ = f.Close()
 		}

@@ -6,11 +6,23 @@ We truncate at 63 chars because some Kubernetes name fields are limited to this 
 */}}
 {{- define "kubocd.baseName" -}}
 {{- if .Values.baseNameOverride }}
-{{- .Values.baseNameOverride | trunc 63 | trimSuffix "-" }}
+{{- regexReplaceAll "[-.]+$" (.Values.baseNameOverride | trunc 63) "" }}
 {{- else }}
-{{- .Release.Name | trunc 63 | trimSuffix "-" }}
+{{- regexReplaceAll "[-.]+$" (.Release.Name | trunc 63) "" }}
 {{- end }}
 {{- end }}
+
+{{/*
+Append a suffix to a base name while keeping the full Kubernetes DNS-1035 / label name <= 63 bytes.
+Input: dict "base" <baseName> "suffix" <suffix>.
+*/}}
+{{- define "kubocd.suffixedName" -}}
+{{- $base := .base -}}
+{{- $suffix := .suffix -}}
+{{- $max := int (sub 63 (len $suffix)) -}}
+{{- $prefix := regexReplaceAll "[-.]+$" ($base | trunc $max) "" -}}
+{{- regexReplaceAll "[-.]+$" (printf "%s%s" $prefix $suffix | trunc 63) "" -}}
+{{- end -}}
 
 {{/*
 Create chart name and version as used by the chart label.
@@ -24,10 +36,11 @@ Create chart name and version as used by the chart label.
 Create a default fully qualified app name, to use as base bame for all controller ressources.
 */}}
 {{- define "kubocd.controller.baseName" -}}
-{{- if .Values.controller.baseNameOverride }}
-{{- .Values.controller.baseNameOverride | trunc 63 | trimSuffix "-" }}
+{{- $ctrl := .Values.controller | default dict -}}
+{{- if $ctrl.baseNameOverride }}
+{{- regexReplaceAll "[-.]+$" ($ctrl.baseNameOverride | trunc 63) "" }}
 {{- else }}
-{{- printf "%s-controller" (include "kubocd.baseName" .) }}
+{{- include "kubocd.suffixedName" (dict "base" (include "kubocd.baseName" .) "suffix" "-controller") }}
 {{- end }}
 {{- end }}
 
@@ -55,7 +68,8 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 Create the name of the deployment to use
 */}}
 {{- define "kubocd.controller.deploymentName" -}}
-{{- default (printf "%s" (include "kubocd.controller.baseName" .)) .Values.controller.deploymentName }}
+{{- $ctrl := .Values.controller | default dict -}}
+{{- default (include "kubocd.controller.baseName" .) $ctrl.deploymentName }}
 {{- end }}
 
 {{/*
@@ -83,14 +97,16 @@ Render the controller container image reference (<repo>:<tag> or <repo>:<tag>@<d
 Create the name of the service account to use
 */}}
 {{- define "kubocd.controller.serviceAccountName" -}}
-{{- default (printf "%s" (include "kubocd.controller.baseName" .)) .Values.controller.serviceAccountName }}
+{{- $ctrl := .Values.controller | default dict -}}
+{{- default (include "kubocd.controller.baseName" .) $ctrl.serviceAccountName }}
 {{- end }}
 
 {{/*
 Create the name of the associated role
 */}}
 {{- define "kubocd.controller.clusterRoleName" -}}
-{{- default (printf "%s" (include "kubocd.controller.baseName" .)) .Values.controller.clusterRoleName }}
+{{- $ctrl := .Values.controller | default dict -}}
+{{- default (include "kubocd.controller.baseName" .) $ctrl.clusterRoleName }}
 {{- end }}
 
 {{/* --------------------------------------------------------------------- metrics */}}
@@ -99,32 +115,36 @@ Create the name of the associated role
 Create the name of the metrics services
 */}}
 {{- define "kubocd.controller.metrics.serviceName" -}}
-{{- $metrics := .Values.controller.metrics | default dict -}}
-{{- default (printf "%s-metrics" (include "kubocd.controller.baseName" .)) $metrics.serviceName }}
+{{- $ctrl := .Values.controller | default dict -}}
+{{- $metrics := $ctrl.metrics | default dict -}}
+{{- default (include "kubocd.suffixedName" (dict "base" (include "kubocd.controller.baseName" .) "suffix" "-metrics")) $metrics.serviceName }}
 {{- end }}
 
 {{/*
 Create the name of the self-signed issuer for metrics certficate
 */}}
 {{- define "kubocd.controller.metrics.certificateSelfSignedIssuerName" -}}
-{{- $metrics := .Values.controller.metrics | default dict -}}
-{{- default (printf "%s-metrics" (include "kubocd.controller.baseName" .)) $metrics.certificateSelfSignedIssuerName }}
+{{- $ctrl := .Values.controller | default dict -}}
+{{- $metrics := $ctrl.metrics | default dict -}}
+{{- default (include "kubocd.suffixedName" (dict "base" (include "kubocd.controller.baseName" .) "suffix" "-metrics")) $metrics.certificateSelfSignedIssuerName }}
 {{- end }}
 
 {{/*
 Create the name of the metrics tls certificate
 */}}
 {{- define "kubocd.controller.metrics.certificateName" -}}
-{{- $metrics := .Values.controller.metrics | default dict -}}
-{{- default (printf "%s-metrics" (include "kubocd.controller.baseName" .)) $metrics.certificateName }}
+{{- $ctrl := .Values.controller | default dict -}}
+{{- $metrics := $ctrl.metrics | default dict -}}
+{{- default (include "kubocd.suffixedName" (dict "base" (include "kubocd.controller.baseName" .) "suffix" "-metrics")) $metrics.certificateName }}
 {{- end }}
 
 {{/*
 Create the name of the metrics tls secret
 */}}
 {{- define "kubocd.controller.metrics.secretName" -}}
-{{- $metrics := .Values.controller.metrics | default dict -}}
-{{- default (printf "%s-metrics" (include "kubocd.controller.baseName" .)) $metrics.secretName }}
+{{- $ctrl := .Values.controller | default dict -}}
+{{- $metrics := $ctrl.metrics | default dict -}}
+{{- default (include "kubocd.suffixedName" (dict "base" (include "kubocd.controller.baseName" .) "suffix" "-metrics")) $metrics.secretName }}
 {{- end }}
 
 
@@ -132,9 +152,10 @@ Create the name of the metrics tls secret
 Create the name of the metrics serviceMonitor
 */}}
 {{- define "kubocd.controller.metrics.serviceMonitor.name" -}}
-{{- $metrics := .Values.controller.metrics | default dict -}}
+{{- $ctrl := .Values.controller | default dict -}}
+{{- $metrics := $ctrl.metrics | default dict -}}
 {{- $monitor := $metrics.serviceMonitor | default dict -}}
-{{- default (printf "%s" (include "kubocd.controller.baseName" .)) $monitor.name }}
+{{- default (include "kubocd.controller.baseName" .) $monitor.name }}
 {{- end }}
 
 {{/* --------------------------------------------------------------------- helm-respitory */}}
@@ -143,7 +164,9 @@ Create the name of the metrics serviceMonitor
 Create the name of the helm repository services
 */}}
 {{- define "kubocd.controller.helm-repository.serviceName" -}}
-{{- default (printf "%s-helm-repository" (include "kubocd.controller.baseName" .)) .Values.controller.helmRepository.serviceName }}
+{{- $ctrl := .Values.controller | default dict -}}
+{{- $hr := $ctrl.helmRepository | default dict -}}
+{{- default (include "kubocd.suffixedName" (dict "base" (include "kubocd.controller.baseName" .) "suffix" "-helm-repository")) $hr.serviceName }}
 {{- end }}
 
 {{/*

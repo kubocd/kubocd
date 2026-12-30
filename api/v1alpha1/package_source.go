@@ -348,6 +348,51 @@ func MatchOCIRedirectPrefixForTransport(ref, oldPrefix string, insecure bool) (m
 	return false, ""
 }
 
+// ApplyOCIRedirectPrefix joins a scheme-stripped newPrefix and the suffix returned
+// by MatchOCIRedirectPrefix or MatchOCIRedirectPrefixForTransport while normalizing
+// slash boundaries and asserting that the rewritten registry authority stays equal
+// to newPrefix's registry host.
+func ApplyOCIRedirectPrefix(oldPrefix, newPrefix, suffix string) (string, error) {
+	cleanOld := StripOCIScheme(oldPrefix)
+	cleanNew := StripOCIScheme(newPrefix)
+	if cleanNew == "" {
+		return "", fmt.Errorf("redirect newPrefix must not be empty")
+	}
+	newHost, _, _ := strings.Cut(cleanNew, "/")
+	if newHost == "" {
+		return "", fmt.Errorf("redirect newPrefix %q must include a registry host", newPrefix)
+	}
+	var joined string
+	switch {
+	case suffix == "":
+		joined = cleanNew
+	case strings.HasSuffix(cleanOld, "/") && strings.HasPrefix(suffix, "/"):
+		return "", fmt.Errorf("redirected OCI reference contains an empty path segment")
+	case strings.HasPrefix(suffix, "/"):
+		if strings.HasSuffix(cleanNew, "/") {
+			joined = strings.TrimSuffix(cleanNew, "/") + suffix
+		} else {
+			joined = cleanNew + suffix
+		}
+	case strings.HasPrefix(suffix, ":") || strings.HasPrefix(suffix, "@"):
+		joined = cleanNew + suffix
+	case cleanOld == "" || strings.HasSuffix(cleanOld, "/"):
+		if strings.HasSuffix(cleanNew, "/") {
+			joined = cleanNew + suffix
+		} else {
+			joined = cleanNew + "/" + suffix
+		}
+	default:
+		joined = cleanNew + suffix
+	}
+	out := LowercaseOCIHost(joined)
+	outHost, _, _ := strings.Cut(out, "/")
+	if outHost != lowercaseASCII(newHost) {
+		return "", fmt.Errorf("redirected OCI reference changed registry host from %q to %q", lowercaseASCII(newHost), outHost)
+	}
+	return out, nil
+}
+
 // MatchAllowedPackageSource reports whether repository (without "oci://") is
 // permitted by allowed over HTTPS. An empty allowlist denies all repositories (fail-closed).
 // Entries ending with "/" match by prefix, and all other entries require an

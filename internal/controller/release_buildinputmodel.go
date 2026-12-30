@@ -26,6 +26,9 @@ const (
 	MaxWatchedInputConnections = 256
 	// MaxConnectionEvaluations caps distinct candidate Connection schema validations per BuildInputModel pass.
 	MaxConnectionEvaluations = 512
+	// MaxConnectionEvalBytes caps cumulative raw candidate Connection.spec.values bytes
+	// validated during eligibility checks in one BuildInputModel pass.
+	MaxConnectionEvalBytes = 4 * MaxConnectionValuesBytes
 )
 
 type connectionEligibilityKey struct {
@@ -33,6 +36,11 @@ type connectionEligibilityKey struct {
 	name            string
 	resourceVersion string
 	generation      int64
+}
+
+type connectionEligibilityEntry struct {
+	eligible      bool
+	defaultValues map[string]interface{}
 }
 
 type BuildInputModelResult struct {
@@ -48,8 +56,9 @@ type BuildInputModelResult struct {
 	Messages []string
 
 	decodedValueBytes int
+	evalValueBytes    int
 	watchedSet        map[kv1alpha1.InputConnectionReference]struct{}
-	eligibleCache     map[connectionEligibilityKey]bool
+	eligibleCache     map[connectionEligibilityKey]connectionEligibilityEntry
 	evalCount         int
 }
 
@@ -72,9 +81,9 @@ func (r *BuildInputModelResult) addWatchedInputConnection(idx int, ref kv1alpha1
 
 func (r *BuildInputModelResult) checkEligible(
 	ctx context.Context, helper BuildInputModelHelper, consumerNamespace string, idx int, connection *kv1alpha1.Connection,
-) (bool, ReconcileError) {
+) (bool, map[string]interface{}, ReconcileError) {
 	if r.eligibleCache == nil {
-		r.eligibleCache = make(map[connectionEligibilityKey]bool)
+		r.eligibleCache = make(map[connectionEligibilityKey]connectionEligibilityEntry)
 	}
 	key := connectionEligibilityKey{
 		namespace:       connection.Namespace,
@@ -82,21 +91,34 @@ func (r *BuildInputModelResult) checkEligible(
 		resourceVersion: connection.ResourceVersion,
 		generation:      connection.Generation,
 	}
-	if eligible, ok := r.eligibleCache[key]; ok {
-		return eligible, nil
+	if entry, ok := r.eligibleCache[key]; ok {
+		return entry.eligible, entry.defaultValues, nil
 	}
 	if r.evalCount >= MaxConnectionEvaluations {
-		return false, NewReconcileError(
+		return false, nil, NewReconcileError(
 			fmt.Errorf("input#%d: candidate connection evaluations exceed maximum of %d", idx+1, MaxConnectionEvaluations),
 			true, "InputTooLarge")
 	}
 	r.evalCount++
-	eligible, err := isConnectionEligible(ctx, helper, consumerNamespace, connection)
-	if err != nil {
-		return false, NewReconcileError(fmt.Errorf("input#%d: %w", idx+1, err), false, "")
+	if connection.IsReady() {
+		if raw := connection.GetValuesRaw(); raw != nil {
+			if len(raw) > MaxConnectionEvalBytes-r.evalValueBytes {
+				return false, nil, NewReconcileError(
+					fmt.Errorf("input#%d: candidate connection values exceed maximum evaluation budget of %d bytes", idx+1, MaxConnectionEvalBytes),
+					true, "InputTooLarge")
+			}
+			r.evalValueBytes += len(raw)
+		}
 	}
-	r.eligibleCache[key] = eligible
-	return eligible, nil
+	eligible, defaults, err := isConnectionEligible(ctx, helper, consumerNamespace, connection)
+	if err != nil {
+		return false, nil, NewReconcileError(fmt.Errorf("input#%d: %w", idx+1, err), false, "")
+	}
+	r.eligibleCache[key] = connectionEligibilityEntry{
+		eligible:      eligible,
+		defaultValues: defaults,
+	}
+	return eligible, defaults, nil
 }
 
 // BuildInputModel builds '.Inputs' in the data model for rendering values.
@@ -115,7 +137,7 @@ func BuildInputModel(ctx context.Context, helper BuildInputModelHelper, consumer
 		EffectiveInputConnections: make([]kv1alpha1.InputConnectionReference, len(inputs)),
 		Messages:                  make([]string, 0, len(inputs)),
 		watchedSet:                make(map[kv1alpha1.InputConnectionReference]struct{}, len(inputs)),
-		eligibleCache:             make(map[connectionEligibilityKey]bool),
+		eligibleCache:             make(map[connectionEligibilityKey]connectionEligibilityEntry),
 	}
 	for idx, input := range inputs {
 		if input.ConnectionRef.Name != "" {
@@ -232,36 +254,43 @@ func bimHandleContractConnection(ctx context.Context, idx int, consumerNamespace
 	return bimFilterConnection(ctx, helper, consumerNamespace, candidates, idx, input, resultCollector)
 }
 
-// isConnectionEligible checks whether connection is ready for consumerNamespace.
+// isConnectionEligible checks whether connection is ready for consumerNamespace
+// and returns the cached ClusterContract schema defaults when governed by a contract.
 // Cross-namespace consumption requires live ClusterContract readiness and schema validation;
 // same-namespace consumption also re-verifies ContractGeneration, ContractUID, and schema
 // compliance whenever the referenced ClusterContract exists in the cluster.
-func isConnectionEligible(ctx context.Context, reader client.Reader, consumerNamespace string, connection *kv1alpha1.Connection) (bool, error) {
+func isConnectionEligible(ctx context.Context, reader client.Reader, consumerNamespace string, connection *kv1alpha1.Connection) (bool, map[string]interface{}, error) {
 	if !connection.IsReady() {
-		return false, nil
+		return false, nil, nil
 	}
 	contract, err := findContract(ctx, reader, connection)
 	if err != nil {
-		return false, err
+		return false, nil, err
 	}
 	if contract == nil {
 		return connection.Namespace == consumerNamespace &&
 			connection.Status.ContractKind == "" &&
 			connection.Status.ContractGeneration == 0 &&
-			connection.Status.ContractUID == "", nil
+			connection.Status.ContractUID == "", nil, nil
 	}
 	if connection.Status.ContractGeneration != contract.GetGeneration() ||
 		(contract.GetUID() != "" && connection.Status.ContractUID != contract.GetUID()) {
-		return false, nil
+		return false, nil, nil
 	}
-	if err := checkConnection(contract, connection); err != nil {
-		return false, nil
+	defaults, err := checkConnectionWithDefaults(contract, connection)
+	if err != nil {
+		return false, nil, nil
 	}
-	return true, nil
+	return true, defaults, nil
+}
+
+type electedConnection struct {
+	connection    *kv1alpha1.Connection
+	defaultValues map[string]interface{}
 }
 
 func bimFilterConnection(ctx context.Context, helper BuildInputModelHelper, consumerNamespace string, connections []*kv1alpha1.Connection, idx int, input *kubopackage.InputRendered, resultCollector *BuildInputModelResult) ReconcileError {
-	electedConnections := make([]*kv1alpha1.Connection, 0, len(connections))
+	electedConnections := make([]electedConnection, 0, len(connections))
 	possibleConnectionNames := make([]string, 0, len(connections))
 	for _, connection := range connections {
 		if !connection.AllowsNamespace(consumerNamespace) {
@@ -283,12 +312,15 @@ func bimFilterConnection(ctx context.Context, helper BuildInputModelHelper, cons
 		}); rerr != nil {
 			return rerr
 		}
-		eligible, rerr := resultCollector.checkEligible(ctx, helper, consumerNamespace, idx, connection)
+		eligible, defaults, rerr := resultCollector.checkEligible(ctx, helper, consumerNamespace, idx, connection)
 		if rerr != nil {
 			return rerr
 		}
 		if eligible {
-			electedConnections = append(electedConnections, connection)
+			electedConnections = append(electedConnections, electedConnection{
+				connection:    connection,
+				defaultValues: defaults,
+			})
 		}
 	}
 	if len(electedConnections) == 0 {
@@ -306,38 +338,38 @@ func bimFilterConnection(ctx context.Context, helper BuildInputModelHelper, cons
 			resultCollector.Messages = append(resultCollector.Messages, fmt.Sprintf("input#%d: multiple matching connections", idx+1))
 			return nil
 		}
-		values, err := parseValue(idx, electedConnections[0], resultCollector)
+		values, err := parseValue(idx, electedConnections[0].connection, electedConnections[0].defaultValues, resultCollector)
 		if err != nil {
 			return err
 		}
 		resultCollector.InputModel[input.Alias] = values
 		resultCollector.EffectiveInputConnections[idx] = kv1alpha1.InputConnectionReference{
 			Kind:      kv1alpha1.KindConnection,
-			Name:      electedConnections[0].Name,
-			Namespace: electedConnections[0].Namespace,
+			Name:      electedConnections[0].connection.Name,
+			Namespace: electedConnections[0].connection.Namespace,
 		}
 		return nil
 	}
 	sort.Slice(electedConnections, func(i, j int) bool {
-		if electedConnections[i].Spec.Priority == electedConnections[j].Spec.Priority {
-			return electedConnections[i].Name > electedConnections[j].Name
+		if electedConnections[i].connection.Spec.Priority == electedConnections[j].connection.Spec.Priority {
+			return electedConnections[i].connection.Name > electedConnections[j].connection.Name
 		}
-		return electedConnections[i].Spec.Priority > electedConnections[j].Spec.Priority
+		return electedConnections[i].connection.Spec.Priority > electedConnections[j].connection.Spec.Priority
 	})
-	values, err := parseValue(idx, electedConnections[0], resultCollector)
+	values, err := parseValue(idx, electedConnections[0].connection, electedConnections[0].defaultValues, resultCollector)
 	if err != nil {
 		return err
 	}
 	resultCollector.InputModel[input.Alias] = values
 	resultCollector.EffectiveInputConnections[idx] = kv1alpha1.InputConnectionReference{
 		Kind:      kv1alpha1.KindConnection,
-		Name:      electedConnections[0].Name,
-		Namespace: electedConnections[0].Namespace,
+		Name:      electedConnections[0].connection.Name,
+		Namespace: electedConnections[0].connection.Namespace,
 	}
 	inputList := make([]map[string]interface{}, len(electedConnections))
 	inputList[0] = values
 	for i := 1; i < len(electedConnections); i++ {
-		itemValues, err := parseValue(idx, electedConnections[i], resultCollector)
+		itemValues, err := parseValue(idx, electedConnections[i].connection, electedConnections[i].defaultValues, resultCollector)
 		if err != nil {
 			return err
 		}
@@ -347,7 +379,44 @@ func bimFilterConnection(ctx context.Context, helper BuildInputModelHelper, cons
 	return nil
 }
 
-func parseValue(idx int, conn *kv1alpha1.Connection, resultCollector *BuildInputModelResult) (map[string]interface{}, ReconcileError) {
+func clonePlainValue(val interface{}) interface{} {
+	switch v := val.(type) {
+	case map[string]interface{}:
+		if v == nil {
+			return nil
+		}
+		out := make(map[string]interface{}, len(v))
+		for k, item := range v {
+			out[k] = clonePlainValue(item)
+		}
+		return out
+	case []interface{}:
+		if v == nil {
+			return nil
+		}
+		out := make([]interface{}, len(v))
+		for i, item := range v {
+			out[i] = clonePlainValue(item)
+		}
+		return out
+	default:
+		return v
+	}
+}
+
+func clonePlainMap(m map[string]interface{}) map[string]interface{} {
+	if len(m) == 0 {
+		return make(map[string]interface{})
+	}
+	return clonePlainValue(m).(map[string]interface{})
+}
+
+func parseValue(
+	idx int,
+	conn *kv1alpha1.Connection,
+	defaultValues map[string]interface{},
+	resultCollector *BuildInputModelResult,
+) (map[string]interface{}, ReconcileError) {
 	values := make(map[string]interface{})
 	raw := conn.GetValuesRaw()
 	if raw != nil {
@@ -368,6 +437,9 @@ func parseValue(idx int, conn *kv1alpha1.Connection, resultCollector *BuildInput
 		if err != nil {
 			return nil, NewReconcileError(fmt.Errorf("input#%d: the values of the connection are not a map", idx+1), false, "")
 		}
+	}
+	if len(defaultValues) > 0 {
+		values = misc.MergeMaps(clonePlainMap(defaultValues), values)
 	}
 	return values, nil
 }

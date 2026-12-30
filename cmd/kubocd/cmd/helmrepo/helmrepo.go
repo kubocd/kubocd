@@ -213,7 +213,25 @@ func (g *boundedHTTPGetter) Get(href string, _ ...getter.Option) (*bytes.Buffer,
 	if n > g.maxBytes {
 		return nil, fmt.Errorf("helm repository response exceeds %d bytes", g.maxBytes)
 	}
+	lowerPath := strings.ToLower(parsedHref.Path)
+	if strings.HasSuffix(lowerPath, ".yaml") || strings.HasSuffix(lowerPath, ".yml") {
+		if err := checkHelmIndexYAML(buf.Bytes()); err != nil {
+			return nil, fmt.Errorf("invalid helm repository YAML at %s: %w", redactURL(href), err)
+		}
+	}
 	return &buf, nil
+}
+
+// checkHelmIndexYAML enforces bounded YAML structural, alias-expansion, and
+// key-collision checks proportional to raw index size before sigs.k8s.io/yaml
+// or Helm parses a remote repository index.yaml.
+func checkHelmIndexYAML(data []byte) error {
+	if len(data) == 0 {
+		return nil
+	}
+	maxDecodedBytes := min(max(len(data)*4, 4<<20), maxHelmRepoResponseBytes)
+	maxNodes := min(max(len(data)/4, 50000), 4_000_000)
+	return misc.CheckLargeYAMLKeys(data, maxDecodedBytes, maxNodes)
 }
 
 func (g *boundedHTTPGetter) redirectPolicy(sentAuth bool) func(*http.Request, []*http.Request) error {
@@ -543,6 +561,10 @@ func loadChartIndex(data []byte, source string) (*repo.IndexFile, error) {
 
 	if len(data) == 0 {
 		return i, repo.ErrEmptyIndexYaml
+	}
+
+	if err := checkHelmIndexYAML(data); err != nil {
+		return i, err
 	}
 
 	if err := yaml.UnmarshalStrict(data, i); err != nil {

@@ -85,7 +85,26 @@ func CheckYAMLKeysWithLimit(doc []byte, maxDecodedBytes int) (YAMLStats, error) 
 	if maxDecodedBytes <= 0 || maxDecodedBytes > maxYAMLDecodedBytes {
 		maxDecodedBytes = maxYAMLDecodedBytes
 	}
-	stats, err := checkYAMLNodeLimitsWithStats(doc, maxDecodedBytes)
+	return checkYAMLKeysBounded(doc, maxDecodedBytes, maxYAMLNodes)
+}
+
+// CheckLargeYAMLKeys checks a bounded large YAML document (such as a remote
+// Helm repository index.yaml) against YAML alias bombs, nesting depth overflow,
+// node explosions, and colliding or non-stringifiable map keys using explicit
+// decoded-byte and node budgets.
+func CheckLargeYAMLKeys(doc []byte, maxDecodedBytes, maxNodes int) error {
+	if maxDecodedBytes <= 0 {
+		maxDecodedBytes = maxYAMLDecodedBytes
+	}
+	if maxNodes <= 0 {
+		maxNodes = maxYAMLNodes
+	}
+	_, err := checkYAMLKeysBounded(doc, maxDecodedBytes, maxNodes)
+	return err
+}
+
+func checkYAMLKeysBounded(doc []byte, maxDecodedBytes, maxNodes int) (YAMLStats, error) {
+	stats, err := checkYAMLNodeLimitsWithStats(doc, maxDecodedBytes, maxNodes)
 	if err != nil {
 		return stats, err
 	}
@@ -93,7 +112,7 @@ func CheckYAMLKeysWithLimit(doc []byte, maxDecodedBytes int) (YAMLStats, error) 
 	if err := yamlv2.Unmarshal(doc, &typed); err != nil {
 		return stats, err
 	}
-	var check keyCheck
+	check := keyCheck{maxNodes: maxNodes}
 	if err := check.collide(typed, 0); err != nil {
 		stats.Nodes = max(stats.Nodes, check.nodes)
 		return stats, err
@@ -107,6 +126,7 @@ func CheckYAMLKeysWithLimit(doc []byte, maxDecodedBytes int) (YAMLStats, error) 
 
 type nodeLimitCheck struct {
 	nodes    int
+	maxNodes int
 	bytes    int
 	maxBytes int
 }
@@ -116,8 +136,16 @@ type nodeLimitCheck struct {
 // huge flow/block collections and alias bombs abort before large allocations.
 // It fails closed when yaml.v3 cannot parse doc so parser differentials cannot
 // bypass alias and depth limits by falling through to yaml.v2.
-func checkYAMLNodeLimitsWithStats(doc []byte, maxDecodedBytes int) (YAMLStats, error) {
-	indicators, err := precheckYAMLNodeBound(doc, maxDecodedBytes)
+func checkYAMLNodeLimitsWithStats(doc []byte, maxDecodedBytes, maxNodes int) (YAMLStats, error) {
+	maxIndicators := maxRawYAMLIndicators
+	if maxNodes > maxYAMLNodes {
+		if maxNodes > (1<<30)/2 {
+			maxIndicators = 1 << 30
+		} else {
+			maxIndicators = maxNodes * 2
+		}
+	}
+	indicators, err := precheckYAMLNodeBound(doc, maxDecodedBytes, maxIndicators)
 	if err != nil {
 		return YAMLStats{Nodes: indicators}, err
 	}
@@ -126,7 +154,7 @@ func checkYAMLNodeLimitsWithStats(doc []byte, maxDecodedBytes int) (YAMLStats, e
 		return YAMLStats{Nodes: indicators}, err
 	}
 	rootIsEmpty, rootIsMapping, rootIsSequence := classifyYAMLRoot(&root)
-	check := nodeLimitCheck{maxBytes: maxDecodedBytes}
+	check := nodeLimitCheck{maxBytes: maxDecodedBytes, maxNodes: maxNodes}
 	err = check.walk(&root, 0)
 	return YAMLStats{
 		Nodes:          max(indicators, check.nodes),
@@ -191,7 +219,7 @@ func jsonEncodedScalarBytes(s string) int {
 // Because comments, quotes, and block scalars are never skipped, no YAML
 // scanner differential (CR/NEL/LS/PS line breaks, BOMs, multiline plain
 // scalars, or block indentation) can hide nodes from this guard.
-func precheckYAMLNodeBound(doc []byte, maxDecodedBytes int) (int, error) {
+func precheckYAMLNodeBound(doc []byte, maxDecodedBytes, maxIndicators int) (int, error) {
 	if len(doc) > maxDecodedBytes {
 		return 0, ErrYAMLTooManyNodes
 	}
@@ -205,7 +233,7 @@ func precheckYAMLNodeBound(doc []byte, maxDecodedBytes int) (int, error) {
 			return indicators, errors.New("YAML document contains NUL byte")
 		case '{', '[', ',', ':', '-', '?':
 			indicators++
-			if indicators > maxRawYAMLIndicators {
+			if indicators > maxIndicators {
 				return indicators, ErrYAMLTooManyNodes
 			}
 		}
@@ -229,7 +257,7 @@ func (c *nodeLimitCheck) walk(node *yamlv3.Node, depth int) error {
 		return ErrYAMLTooDeep
 	}
 	c.nodes++
-	if c.nodes > maxYAMLNodes {
+	if c.nodes > c.maxNodes {
 		return ErrYAMLTooManyNodes
 	}
 	if yamlNodeByteOverhead > c.maxBytes-c.bytes {
@@ -280,6 +308,7 @@ func (c *nodeLimitCheck) walk(node *yamlv3.Node, depth int) error {
 type keyCheck struct {
 	unsupported bool
 	nodes       int
+	maxNodes    int
 }
 
 // collide checks node for colliding stringified keys, depth overflow, and node budget overflow.
@@ -288,7 +317,7 @@ func (c *keyCheck) collide(node interface{}, depth int) error {
 		return ErrYAMLTooDeep
 	}
 	c.nodes++
-	if c.nodes > maxYAMLNodes {
+	if c.nodes > c.maxNodes {
 		return ErrYAMLTooManyNodes
 	}
 	switch n := node.(type) {

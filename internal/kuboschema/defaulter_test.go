@@ -168,3 +168,24 @@ properties:
 		}
 	}
 }
+
+func TestDefaulterSkipsDraft07BooleanSubschemas(t *testing.T) {
+	schema := schemaOf(t, `
+$schema: http://json-schema.org/draft-07/schema#
+type: object
+properties:
+  allowed: true
+  forbidden: false
+  port:
+    type: integer
+    default: 8080
+`)
+	got, err := Defaulter(schema)
+	if err != nil {
+		t.Fatalf("Defaulter failed on boolean property subschemas: %v", err)
+	}
+	want := map[string]interface{}{"port": float64(8080)}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("Defaulter = %#v, want %#v", got, want)
+	}
+}

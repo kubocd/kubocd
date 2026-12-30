@@ -1990,3 +1990,77 @@ func TestMakefileInjectChartImageDigestGuards(t *testing.T) {
 		}
 	})
 }
+
+func TestChartsLongReleaseNamesStayUnder63CharsAndNilHelmRepository(t *testing.T) {
+	releaseNames := []string{
+		strings.Repeat("a", 53),
+		strings.Repeat("a", 46) + ".b.cde",
+	}
+	shortKinds := map[string]bool{
+		"Service":        true,
+		"Certificate":    true,
+		"Issuer":         true,
+		"Deployment":     true,
+		"ServiceAccount": true,
+		"ServiceMonitor": true,
+	}
+	for _, relName := range releaseNames {
+		for _, chartName := range []string{"kubocd-ctrl", "kubocd-wh"} {
+			t.Run(chartName+"/"+relName[:10], func(t *testing.T) {
+				docs := renderRelease(t, chartName, relName, "kubocd", func(values map[string]interface{}) {
+					if chartName == "kubocd-ctrl" {
+						ctrl := values["controller"].(map[string]interface{})
+						ctrl["helmRepository"] = nil
+						metrics := ctrl["metrics"].(map[string]interface{})
+						metrics["enabled"] = true
+						metrics["serviceMonitor"].(map[string]interface{})["enabled"] = true
+					} else {
+						wh := values["webhook"].(map[string]interface{})
+						metrics := wh["metrics"].(map[string]interface{})
+						metrics["enabled"] = true
+						metrics["serviceMonitor"].(map[string]interface{})["enabled"] = true
+					}
+					values["networkPolicies"].(map[string]interface{})["enabled"] = true
+				})
+				for key, raw := range docs {
+					var obj map[string]interface{}
+					if err := yaml.Unmarshal([]byte(raw), &obj); err != nil {
+						t.Fatalf("failed to decode %s: %v", key, err)
+					}
+					kind, _ := obj["kind"].(string)
+					meta, _ := obj["metadata"].(map[string]interface{})
+					name, _ := meta["name"].(string)
+					if shortKinds[kind] {
+						if len(name) == 0 || len(name) > 63 {
+							t.Errorf("%s name %q has length %d (must be 1..63)", kind, name, len(name))
+						}
+						if strings.HasPrefix(name, "-") || strings.HasSuffix(name, "-") ||
+							strings.HasPrefix(name, ".") || strings.HasSuffix(name, ".") || strings.Contains(name, ".-") {
+							t.Errorf("%s name %q has invalid DNS boundary punctuation", kind, name)
+						}
+					}
+					if labelsMap, ok := meta["labels"].(map[string]interface{}); ok {
+						if appName, ok := labelsMap["app.kubernetes.io/name"].(string); ok && len(appName) > 63 {
+							t.Errorf("%s app.kubernetes.io/name label %q exceeds 63 chars (%d)", key, appName, len(appName))
+						}
+					}
+					if kind == "Certificate" {
+						spec, _ := obj["spec"].(map[string]interface{})
+						if secretName, _ := spec["secretName"].(string); len(secretName) > 63 {
+							t.Errorf("%s spec.secretName %q exceeds 63 chars (%d)", key, secretName, len(secretName))
+						}
+						if dnsNames, ok := spec["dnsNames"].([]interface{}); ok {
+							for _, d := range dnsNames {
+								host, _ := d.(string)
+								firstLabel, _, _ := strings.Cut(host, ".")
+								if len(firstLabel) == 0 || len(firstLabel) > 63 || strings.HasSuffix(firstLabel, "-") {
+									t.Errorf("%s dnsName %q has invalid first DNS label %q", key, host, firstLabel)
+								}
+							}
+						}
+					}
+				}
+			})
+		}
+	}
+}

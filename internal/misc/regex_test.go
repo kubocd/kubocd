@@ -80,4 +80,17 @@ func TestValidateSafePathSegmentUnified(t *testing.T) {
 		t.Fatalf("PrepareOutput(demo) failed: %v", err)
 	}
 	_ = dir.Root.Close()
+
+	// Valid Kubernetes Release/Package names up to 253 bytes are allowed as output directories,
+	// while names exceeding 253 bytes are rejected.
+	longValid := strings.Repeat("a", 200)
+	longDir, _, err := PrepareOutput(outDir, longValid)
+	if err != nil {
+		t.Fatalf("PrepareOutput(200-char valid name) failed: %v", err)
+	}
+	_ = longDir.Root.Close()
+	if _, _, err := PrepareOutput(outDir, strings.Repeat("a", MaxSafeOutputDirNameLen+1)); err == nil ||
+		!strings.Contains(err.Error(), "trusted parent") {
+		t.Fatalf("PrepareOutput(254-char name) = %v, want trusted parent error", err)
+	}
 }

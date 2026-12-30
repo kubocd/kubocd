@@ -19,7 +19,6 @@ package cmd
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io"
@@ -567,15 +566,9 @@ func runHelmWithLimits(timeout time.Duration, maxStdout, maxStderr int, args ...
 }
 
 // fluxReleaseName returns the name under which helm-controller installs
-// helmRelease. Past 53 bytes, helm-controller keeps the first 40, then adds a
-// dash and the first 12 hexadecimal digits of the SHA-256 of the name.
+// helmRelease, matching controller.TruncateFluxReleaseName.
 func fluxReleaseName(helmRelease *fluxv2.HelmRelease) string {
-	name := helmRelease.GetReleaseName()
-	if len(name) <= 53 {
-		return name
-	}
-	sum := fmt.Sprintf("%x", sha256.Sum256([]byte(name)))
-	return name[:40] + "-" + sum[:12]
+	return controller.TruncateFluxReleaseName(helmRelease.GetReleaseName())
 }
 
 // previewModules writes, for each enabled module of the package, in

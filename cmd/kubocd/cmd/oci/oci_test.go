@@ -87,3 +87,54 @@ func TestOCIBlobReferencesAreValidated(t *testing.T) {
 		})
 	}
 }
+
+func TestDumpChartDigestPinnedTagExtractsSafely(t *testing.T) {
+	root, err := misc.OpenRootedDir(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = root.Root.Close() }()
+	var data bytes.Buffer
+	gz := gzip.NewWriter(&data)
+	tw := tar.NewWriter(gz)
+	chartYAML := []byte("apiVersion: v2\nname: demo\nversion: 1.0.0\n")
+	if err := tw.WriteHeader(&tar.Header{Name: "demo/Chart.yaml", Mode: 0o600, Size: int64(len(chartYAML))}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tw.Write(chartYAML); err != nil {
+		t.Fatal(err)
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := gz.Close(); err != nil {
+		t.Fatal(err)
+	}
+	value := digest.FromBytes(data.Bytes())
+	name, err := blobName(value)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := root.MkdirAll(filepath.Dir(name), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := root.WriteFile(name, data.Bytes(), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	outDir := t.TempDir()
+	digestTag := "sha256:" + strings.Repeat("a", 64)
+	op := &Operation{
+		WorkDir:   root.Path(),
+		Output:    outDir,
+		Chart:     true,
+		ImageRepo: "registry.local/org/demo",
+		ImageTag:  digestTag,
+	}
+	if err := dumpEntry("fixture", global.HelmChartMediaType, value, op); err != nil {
+		t.Fatalf("dumpEntry failed for digest-pinned OCI chart ref: %v", err)
+	}
+	expectedDir := chartOutputDirName("demo", digestTag)
+	if _, err := os.Stat(filepath.Join(outDir, expectedDir, "demo", "Chart.yaml")); err != nil {
+		t.Fatalf("expected extracted chart under %s: %v", expectedDir, err)
+	}
+}

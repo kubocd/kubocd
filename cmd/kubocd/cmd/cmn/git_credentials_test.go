@@ -602,6 +602,17 @@ func TestGitPasswordlessPATRedaction(t *testing.T) {
 	}
 }
 
+func TestStripURLCredentialsPreservesIPv6WithAtInPath(t *testing.T) {
+	const ipv6Safe = "https://[2001:db8::1]:8443/charts/@team/app-1.0.tgz"
+	if got := StripURLCredentials(ipv6Safe); got != ipv6Safe {
+		t.Fatalf("StripURLCredentials(%q) = %q, want unchanged IPv6 URL", ipv6Safe, got)
+	}
+	const ipv6Malformed = "https://user:123/sec@[2001:db8::1]/org/repo.git"
+	if got := StripURLCredentials(ipv6Malformed); got != "https://[2001:db8::1]/org/repo.git" {
+		t.Fatalf("StripURLCredentials(%q) = %q, want stripped IPv6 URL", ipv6Malformed, got)
+	}
+}
+
 func credentialClone(t *testing.T, target string) error {
 	t.Helper()
 	_, err := credentialCloneArchive(t, target)

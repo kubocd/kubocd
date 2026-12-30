@@ -67,10 +67,49 @@ func FetchArchives(printPrefix string, pck *kubopackage.Package, assemblyPath, w
 	return FetchArchivesAt(printPrefix, pck, assembly, work, packageFolder, sourceOpts...)
 }
 
+type cachedChartSource struct {
+	chartName    string
+	chartVersion string
+}
+
+func chartSourceDedupeKey(module *kubopackage.Module, packageFolder string) (string, error) {
+	if module.Type != global.HelmChartType {
+		return "", nil
+	}
+	if module.Source.Local != nil {
+		chartPath := module.Source.Local.Path
+		if !filepath.IsAbs(chartPath) {
+			chartPath = filepath.Join(packageFolder, chartPath)
+		}
+		absPath, err := filepath.Abs(chartPath)
+		if err != nil {
+			return "", err
+		}
+		return "local:" + filepath.Clean(absPath), nil
+	}
+	if module.Source.Git != nil {
+		gitPath := module.Source.Git.Path
+		if gitPath == "" {
+			gitPath = "."
+		}
+		extras := strings.Join(module.Source.Git.ExtraFilePrefixes, "\x00")
+		return strings.Join([]string{
+			"git-src",
+			module.Source.Git.Url,
+			module.Source.Git.Branch,
+			module.Source.Git.Tag,
+			gitPath,
+			extras,
+		}, "\x1f"), nil
+	}
+	return "", nil
+}
+
 func FetchArchivesAt(printPrefix string, pck *kubopackage.Package, assembly, work misc.RootedDir,
 	packageFolder string, sourceOpts ...SourceOptions) ([]ArchiveInfo, *kubopackage.Status, error) {
 	workDir := work.Path()
 	chartDigests := make(map[string]string) // targetArchiveName -> canonical content SHA-256
+	fetchedBySource := make(map[string]cachedChartSource)
 	archives := make([]ArchiveInfo, 0, len(pck.Modules))
 	status := &kubopackage.Status{
 		ApiVersion:    global.PackageApiVersion,
@@ -84,8 +123,21 @@ func FetchArchivesAt(printPrefix string, pck *kubopackage.Package, assembly, wor
 			return nil, nil, fmt.Errorf("invalid module name %q: %w", module.Name, err)
 		}
 		fmt.Printf("%s--- Handling module '%s':\n", printPrefix, module.Name)
+		sourceKey, err := chartSourceDedupeKey(module, packageFolder)
+		if err != nil {
+			return nil, nil, fmt.Errorf("module '%s': could not resolve chart source: %w", module.Name, err)
+		}
+		if sourceKey != "" {
+			if cached, ok := fetchedBySource[sourceKey]; ok {
+				status.ChartByModule[module.Name] = kubopackage.ChartRef{
+					Name:    cached.chartName,
+					Version: cached.chartVersion,
+				}
+				fmt.Printf("%s    Chart: %s:%s\n", printPrefix, cached.chartName, cached.chartVersion)
+				continue
+			}
+		}
 		var archive string
-		var err error
 		if module.Type == global.HelmChartType {
 			if module.Source.Oci != nil {
 				op := &oci.Operation{
@@ -153,6 +205,9 @@ func FetchArchivesAt(printPrefix string, pck *kubopackage.Package, assembly, wor
 			return nil, nil, fmt.Errorf("module '%s': %w", module.Name, err)
 		}
 		targetArchiveName := fmt.Sprintf("%s-%s.tgz", chartName, chartVersion)
+		if len(targetArchiveName) > 255 {
+			return nil, nil, fmt.Errorf("module '%s': chart archive filename exceeds 255 bytes", module.Name)
+		}
 		target, err := assembly.Child(targetArchiveName)
 		if err != nil {
 			return nil, nil, err
@@ -176,6 +231,12 @@ func FetchArchivesAt(printPrefix string, pck *kubopackage.Package, assembly, wor
 			return nil, nil, fmt.Errorf(
 				"module '%s': chart '%s' conflicts with a different chart archive of the same name and version",
 				module.Name, targetArchiveName)
+		}
+		if sourceKey != "" {
+			fetchedBySource[sourceKey] = cachedChartSource{
+				chartName:    chartName,
+				chartVersion: chartVersion,
+			}
 		}
 		status.ChartByModule[module.Name] = kubopackage.ChartRef{
 			Name:    chartName,

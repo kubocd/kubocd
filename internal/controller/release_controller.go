@@ -420,17 +420,20 @@ func (r *ReleaseReconciler) reconcile2(ctx context.Context, req ctrl.Request, lo
 		return ctrl.Result{}, nil
 	}
 
-	// Sync output Connection grants, OCIRepository policy, and executionIdentity before
-	// deletion, finalizer, validation, Suspended, or WAIT_* returns so revocations and drift
-	// corrections propagate immediately without one transient error blocking sibling guards.
+	// Sync output Connection grants and executionIdentity before deletion, finalizer,
+	// validation, Suspended, or WAIT_* returns so revocations and drift corrections
+	// propagate immediately without one transient error blocking sibling guards.
+	// OCIRepository policy sanitization runs only on early-exit paths before handleOciRepository;
+	// on normal paths, handleOciRepository reconciles and sanitizes the OCIRepository atomically
+	// so routine redirected tag upgrades never strip and suspend the active source mid-upgrade.
 	var earlySyncErr ReconcileError
 	if reconcileError := r.syncOwnedOutputConnectionGrants(op); reconcileError != nil {
 		earlySyncErr = reconcileError
 	}
-	if reconcileError := r.syncOwnedOciRepositoryPolicy(op); reconcileError != nil && earlySyncErr == nil {
-		earlySyncErr = reconcileError
-	}
 	if !release.DeletionTimestamp.IsZero() {
+		if reconcileError := r.syncOwnedOciRepositoryPolicy(op); reconcileError != nil && earlySyncErr == nil {
+			earlySyncErr = reconcileError
+		}
 		if earlySyncErr != nil {
 			return r.reportError(op, earlySyncErr, forceUpdate)
 		}
@@ -443,11 +446,17 @@ func (r *ReleaseReconciler) reconcile2(ctx context.Context, req ctrl.Request, lo
 		earlySyncErr = reconcileError
 	}
 	if earlySyncErr != nil {
+		if reconcileError := r.syncOwnedOciRepositoryPolicy(op); reconcileError != nil && earlySyncErr.IsFatal() {
+			return r.reportError(op, reconcileError, forceUpdate)
+		}
 		return r.reportError(op, earlySyncErr, forceUpdate)
 	}
 
 	// Not under deletion. Add a finalizer if not already set.
 	if !controllerutil.ContainsFinalizer(release, global.FinalizerName) {
+		if reconcileError := r.syncOwnedOciRepositoryPolicy(op); reconcileError != nil {
+			return r.reportError(op, reconcileError, forceUpdate)
+		}
 		logger.V(1).Info("Add finalizer")
 		controllerutil.AddFinalizer(release, global.FinalizerName)
 		logger.V(1).Info(">-> Update resource (Add finalizer)")
@@ -459,6 +468,9 @@ func (r *ReleaseReconciler) reconcile2(ctx context.Context, req ctrl.Request, lo
 
 	// Validate user durations, context/role/dependency bounds, and output allowlists before reconciliation
 	if rerr := r.validateReleaseSpecInputs(release); rerr != nil {
+		if reconcileError := r.syncOwnedOciRepositoryPolicy(op); reconcileError != nil {
+			return r.reportError(op, reconcileError, forceUpdate)
+		}
 		return r.reportError(op, rerr, forceUpdate)
 	}
 	GroomRelease(release, logger, r.ConfigStore)

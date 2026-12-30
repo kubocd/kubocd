@@ -190,12 +190,27 @@ func FlattenNamespacedNames(nsa []kv1alpha1.NamespacedName) string {
 // MaxSafePathSegmentLen bounds single-segment chart, version, and module path components.
 const MaxSafePathSegmentLen = 128
 
+// MaxSafeOutputDirNameLen bounds single-segment CLI output directory names derived from
+// Kubernetes resource names (DNS-1123 subdomains up to 253 bytes) or chart-version pairs.
+const MaxSafeOutputDirNameLen = 253
+
 // ValidateSafePathSegment enforces a single printable ASCII path segment used across
 // CLI packaging, package extraction, and controller chart publishing (no empty values,
 // length above MaxSafePathSegmentLen, leading '.' or '-', any '..' sequence, control or
 // non-ASCII bytes, or path/drive separators).
 func ValidateSafePathSegment(value string) error {
-	if value == "" || len(value) > MaxSafePathSegmentLen ||
+	return validateSafeSegmentWithLimit(value, MaxSafePathSegmentLen)
+}
+
+// ValidateSafeOutputDirName enforces the same single-segment printable ASCII safety rules
+// as ValidateSafePathSegment while allowing output directory names up to MaxSafeOutputDirNameLen
+// (253 bytes) for valid Kubernetes Release/Package names and chart-version output directories.
+func ValidateSafeOutputDirName(value string) error {
+	return validateSafeSegmentWithLimit(value, MaxSafeOutputDirNameLen)
+}
+
+func validateSafeSegmentWithLimit(value string, maxLen int) error {
+	if value == "" || len(value) > maxLen ||
 		strings.HasPrefix(value, ".") || strings.HasPrefix(value, "-") || strings.Contains(value, "..") {
 		return errors.New("must stay a single safe path segment")
 	}

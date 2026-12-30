@@ -17,7 +17,11 @@ limitations under the License.
 package cmd
 
 import (
+	kv1alpha1 "kubocd/api/v1alpha1"
+	"kubocd/internal/controller"
+	"kubocd/internal/misc"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -57,4 +61,80 @@ func TestKubocdPackageTakesOneManifest(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestPackValidatesSetPackageSchemasAndStripsOCISchemeAndWarnsManifestSize(t *testing.T) {
+	t.Run("rejects invalid claim schema before fetching or pushing", func(t *testing.T) {
+		dir := t.TempDir()
+		manifest := filepath.Join(dir, "pkg.yaml")
+		// Invalid x-kubocd-claim declaration: missing contract field (validated by SetPackage, skipped by Groom alone).
+		content := `apiVersion: v1alpha1
+name: demo
+tag: 1.0.0
+schema:
+  parameters:
+    $schema: http://json-schema.org/schema#
+    type: object
+    properties:
+      db:
+        type: object
+        x-kubocd-claim:
+          requirements:
+            id: "#bad-fragment"
+modules:
+  - name: main
+    source:
+      oci:
+        repository: registry.example/org/chart
+        tag: 1.0.0
+`
+		if err := os.WriteFile(manifest, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		origPrefix := packageParams.ociRepoPrefix
+		packageParams.ociRepoPrefix = "oci://registry.example/org/pkgs"
+		t.Cleanup(func() { packageParams.ociRepoPrefix = origPrefix })
+		err := pack(manifest)
+		if err == nil {
+			t.Fatal("pack() accepted invalid x-kubocd-claim schema, want validation error")
+		}
+	})
+
+	t.Run("warns when original.yaml or status.yaml exceeds controller ManifestSize", func(t *testing.T) {
+		dir, err := misc.OpenRootedDir(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = dir.Root.Close() }()
+		oversized := make([]byte, controller.DefaultPackageLimits.ManifestSize+16)
+		for i := range oversized {
+			oversized[i] = 'a'
+		}
+		if err := dir.WriteFile("original.yaml", oversized, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := dir.WriteFile("status.yaml", oversized, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		warnFile, err := os.CreateTemp(t.TempDir(), "warn")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = warnFile.Close() }()
+		warnIfPackageExceedsControllerDefaults(dir, nil, warnFile)
+		out, err := os.ReadFile(warnFile.Name())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(out), "original.yaml") || !strings.Contains(string(out), "status.yaml") ||
+			!strings.Contains(string(out), "--maxPackageManifestSize") {
+			t.Fatalf("expected ManifestSize warnings for original.yaml and status.yaml, got %q", string(out))
+		}
+	})
+
+	t.Run("strips oci:// prefix cleanly before path.Join", func(t *testing.T) {
+		if got := path.Join(kv1alpha1.StripOCIScheme("oci://quay.io/org/pkgs"), "demo"); got != "quay.io/org/pkgs/demo" {
+			t.Fatalf("stripped repo join = %q, want quay.io/org/pkgs/demo", got)
+		}
+	})
 }

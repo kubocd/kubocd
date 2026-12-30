@@ -75,7 +75,12 @@ func DumpOci(op *Operation) error {
 	}
 	fmt.Printf("---------------------- index.json:\n%s\n", misc.Any2Yaml(index))
 
+	seenDigests := make(map[digest.Digest]struct{}, len(index.Manifests))
 	for idx, descriptor := range index.Manifests {
+		if _, dup := seenDigests[descriptor.Digest]; dup {
+			continue
+		}
+		seenDigests[descriptor.Digest] = struct{}{}
 		if err := dumpEntry(fmt.Sprintf("index.descriptor#%d", idx), descriptor.MediaType, descriptor.Digest, op); err != nil {
 			return err
 		}
@@ -180,7 +185,8 @@ func dumpEntry(prefix string, mediaType string, value digest.Digest, op *Operati
 		}
 		fmt.Printf("-------------------- %s blob:%s... mediaType:'%s'\n%s\n", prefix, value[:15], mediaType, contents)
 		if op.Chart && op.Output != "" && mediaType == global.HelmChartMediaType {
-			target, _, err := misc.PrepareOutput(op.Output, fmt.Sprintf("%s-%s", path.Base(op.ImageRepo), op.ImageTag))
+			dirName := chartOutputDirName(path.Base(op.ImageRepo), op.ImageTag)
+			target, _, err := misc.PrepareOutput(op.Output, dirName)
 			if err != nil {
 				return err
 			}
@@ -194,6 +200,15 @@ func dumpEntry(prefix string, mediaType string, value digest.Digest, op *Operati
 			prefix, value[:15], mediaType, "CONTENT TYPE NOT YET HANDLED")
 	}
 	return nil
+}
+
+func chartOutputDirName(repoBase, imageTag string) string {
+	sanitizedTag := strings.NewReplacer(":", "-", "@", "-").Replace(imageTag)
+	name := fmt.Sprintf("%s-%s", repoBase, sanitizedTag)
+	if len(name) > misc.MaxSafePathSegmentLen {
+		name = strings.TrimRight(name[:misc.MaxSafePathSegmentLen], ".-")
+	}
+	return name
 }
 
 func blobName(value digest.Digest) (string, error) {

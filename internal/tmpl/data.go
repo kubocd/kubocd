@@ -25,10 +25,11 @@ import (
 )
 
 const (
-	maxTemplateDepth    = 64
-	maxTemplateNodes    = 50000
-	maxPlainCopyNodes   = 1 << 20
-	maxContainerEntries = 10000
+	maxTemplateDepth     = 64
+	maxTemplateCopyDepth = maxTemplateDepth + 2
+	maxTemplateNodes     = 50000
+	maxPlainCopyNodes    = 1 << 20
+	maxContainerEntries  = 10000
 )
 
 type visitKey struct {
@@ -108,7 +109,7 @@ func plainCopyWithState(model map[string]interface{}, pkgState *PackageState) (m
 	data := make(map[string]interface{}, len(model))
 	for key, value := range model {
 		state.path = append(state.path, pathStep{key: key})
-		data[key] = copyValue(value, 1, state)
+		data[key] = copyValue(value, 0, state)
 		state.path = state.path[:len(state.path)-1]
 		if state.limitErr != nil {
 			return nil, state.limitErr
@@ -127,7 +128,7 @@ func copyValue(value interface{}, depth int, state *copyState) interface{} {
 	if state.limitErr != nil {
 		return nil
 	}
-	if depth > maxTemplateDepth {
+	if depth > maxTemplateCopyDepth {
 		state.limitErr = &limitError{msg: fmt.Sprintf("the template data exceeds the maximum nesting depth of %d", maxTemplateDepth)}
 		return nil
 	}

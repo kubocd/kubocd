@@ -18,6 +18,7 @@ package controller
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -550,7 +551,7 @@ func helmReleaseSpec(
 		},
 		"values":          moduleRendered.Values,
 		"targetNamespace": moduleRendered.TargetNamespace,
-		"releaseName":     helmRelease.Name, // We remove namespace from the releaseName
+		"releaseName":     TruncateFluxReleaseName(helmRelease.Name), // We remove namespace from the releaseName
 		"dependsOn":       dependsOn,
 		"timeout":         &moduleRendered.Timeout,
 		"interval":        &moduleRendered.Interval,
@@ -927,6 +928,23 @@ func BuildHelmReleaseName(releaseName, moduleName string) string {
 		return releaseName
 	}
 	return fmt.Sprintf(HelmReleaseNameFormat, releaseName, moduleName)
+}
+
+// TruncateFluxReleaseName bounds a Helm release name to Flux's 53-character
+// HelmRelease.spec.releaseName limit while remaining DNS-1123 subdomain safe.
+// Names up to 53 bytes are returned unchanged. Longer names keep up to the first
+// 40 bytes with trailing dots and hyphens trimmed, followed by a dash and the
+// first 12 hexadecimal digits of the SHA-256 of the full name.
+func TruncateFluxReleaseName(name string) string {
+	if len(name) <= 53 {
+		return name
+	}
+	sum := fmt.Sprintf("%x", sha256.Sum256([]byte(name)))
+	prefix := strings.TrimRight(name[:40], ".-")
+	if prefix == "" {
+		return "kcd-" + sum[:12]
+	}
+	return prefix + "-" + sum[:12]
 }
 
 func computeReadyHelmReleases(op *releaseOperation) (str string, allReady bool) {

@@ -143,9 +143,14 @@ func stripMalformedUserinfo(rawURL string, u *url.URL, hadUser bool) (string, bo
 		return rawURL, false
 	}
 
-	// Case 3: non-empty path -> only strip when the parsed hostname is NOT a dotted domain
-	// (e.g. "user", "token", "SECRET", "ss"). Legitimate dotted hosts are preserved intact.
-	if strings.Contains(u.Hostname(), ".") {
+	// Case 3: non-empty path -> only strip when the parsed hostname is neither a dotted domain
+	// nor a valid IP literal (e.g. "user", "token", "SECRET", "ss"). Legitimate dotted hosts
+	// and IPv4/IPv6 literals are preserved intact.
+	host := u.Hostname()
+	if strings.Contains(host, ".") {
+		return rawURL, false
+	}
+	if _, err := netip.ParseAddr(host); err == nil {
 		return rawURL, false
 	}
 	if stripped, ok := stripAtCandidate(prefix, rest, true, func(int, *url.URL) bool { return true }); ok {

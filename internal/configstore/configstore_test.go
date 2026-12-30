@@ -665,6 +665,68 @@ func TestGetPackageRedirectMatchesCaseInsensitiveHost(t *testing.T) {
 	}
 }
 
+func TestGetPackageRedirectNoAuthorityEscapeAndSlashNormalization(t *testing.T) {
+	const quayPkgRef = "quay.io/org/pkg:1.0.0"
+	cases := []struct {
+		name      string
+		oldPrefix string
+		newPrefix string
+		oldURL    string
+		wantURL   string
+	}{
+		{
+			name:      "trailing slash oldPrefix with bare host blocks dot-host escape",
+			oldPrefix: "quay.io/",
+			newPrefix: "mirror.corp",
+			oldURL:    "quay.io/.attacker.example.com/pkg:1.0.0",
+			wantURL:   "mirror.corp/.attacker.example.com/pkg:1.0.0",
+		},
+		{
+			name:      "trailing slash oldPrefix with subpath joins with slash",
+			oldPrefix: "quay.io/",
+			newPrefix: "mirror.corp/cache",
+			oldURL:    quayPkgRef,
+			wantURL:   "mirror.corp/cache/org/pkg:1.0.0",
+		},
+		{
+			name:      "bare host oldPrefix with trailing slash newPrefix avoids double slash",
+			oldPrefix: "quay.io",
+			newPrefix: "mirror.corp/",
+			oldURL:    quayPkgRef,
+			wantURL:   "mirror.corp/org/pkg:1.0.0",
+		},
+		{
+			name:      "authority mutation via bare host and tag suffix fails closed",
+			oldPrefix: "quay.io/org/pkg",
+			newPrefix: "mirror.corp",
+			oldURL:    quayPkgRef,
+			wantURL:   "",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			store := loadedStore(t, &v1alpha1.ConfigList{
+				Items: []v1alpha1.Config{{
+					ObjectMeta: metav1.ObjectMeta{Name: "slash-redirect-cfg"},
+					Spec: v1alpha1.ConfigSpec{
+						PackageRedirects: []*v1alpha1.PackageRedirectSpec{{
+							OldPrefix: tc.oldPrefix,
+							NewPrefix: tc.newPrefix,
+						}},
+					},
+				}},
+			})
+			spec, gotURL := store.GetPackageRedirect(tc.oldURL)
+			if spec == nil {
+				t.Fatalf("GetPackageRedirect(%q) did not match redirect", tc.oldURL)
+			}
+			if gotURL != tc.wantURL {
+				t.Fatalf("GetPackageRedirect(%q) = %q, want %q", tc.oldURL, gotURL, tc.wantURL)
+			}
+		})
+	}
+}
+
 type blockingConfigReader struct {
 	mu          sync.Mutex
 	current     *v1alpha1.ConfigList

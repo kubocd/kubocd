@@ -32,6 +32,7 @@ import (
 	"kubocd/internal/misc"
 	"kubocd/internal/tmpl"
 	"maps"
+	"math"
 	"net/url"
 	"os"
 	"path"
@@ -400,6 +401,10 @@ func collectExpectedCharts(
 			return nil, NewReconcileError(fmt.Errorf("module '%s': %w", module.Name, err), true, "OCIImage")
 		}
 		tgzName := fmt.Sprintf("%s-%s.tgz", chartRef.Name, chartRef.Version)
+		if len(tgzName) > 255 {
+			return nil, NewReconcileError(
+				fmt.Errorf("module '%s': chart archive filename exceeds 255 bytes", module.Name), true, "OCIImage")
+		}
 		if prev, exists := chartsByFile[tgzName]; exists && prev != chartRef {
 			return nil, NewReconcileError(fmt.Errorf("chart archive filename collision on '%s'", tgzName), true, "OCIImage")
 		}
@@ -411,6 +416,23 @@ func collectExpectedCharts(
 	return chartsByFile, nil
 }
 
+func scaleArchiveBudget(base int64, mult int64, maxCap int64) int64 {
+	if base <= 0 {
+		return base
+	}
+	if base > math.MaxInt64/mult {
+		if maxCap > 0 {
+			return max(base, maxCap)
+		}
+		return math.MaxInt64 / 2
+	}
+	scaled := base * mult
+	if maxCap > 0 && scaled > maxCap {
+		return max(base, maxCap)
+	}
+	return scaled
+}
+
 func (r *ReleaseReconciler) buildVerifiedChartIndex(
 	op *releaseOperation,
 	stageRoot *os.Root,
@@ -418,7 +440,16 @@ func (r *ReleaseReconciler) buildVerifiedChartIndex(
 	chartsByFile map[string]kubopackage.ChartRef,
 ) ([]byte, ReconcileError) {
 	index := newChartIndexFile()
-	remaining := r.Fetcher.archiveLimits()
+	perChartBase := r.Fetcher.archiveLimits()
+	remaining := perChartBase
+	if !remaining.Disabled {
+		// Match CLI multi-chart extraction headroom (4x cumulative in-memory inspection
+		// budget across module charts) while still enforcing the 1x per-chart limit and
+		// 1x cumulative on-disk compressed archive limit.
+		remaining.StreamSize = scaleArchiveBudget(perChartBase.StreamSize, 4, 0)
+		remaining.ContentSize = scaleArchiveBudget(perChartBase.ContentSize, 4, 0)
+		remaining.Entries = scaleArchiveBudget(perChartBase.Entries, 4, 1<<20)
+	}
 	maxMetaBytes := min(4*r.Fetcher.limits.ManifestSize, r.maxServerPublishedBytes())
 	if maxMetaBytes <= 0 {
 		maxMetaBytes = 4 << 20
@@ -426,8 +457,14 @@ func (r *ReleaseReconciler) buildVerifiedChartIndex(
 	remainingMetaBytes := maxMetaBytes
 	var totalArchiveBytes int64
 	for _, tgzName := range sortedFiles {
+		chartLimits := perChartBase
+		if !remaining.Disabled {
+			chartLimits.StreamSize = min(perChartBase.StreamSize, remaining.StreamSize)
+			chartLimits.ContentSize = min(perChartBase.ContentSize, remaining.ContentSize)
+			chartLimits.Entries = min(perChartBase.Entries, remaining.Entries)
+		}
 		md, digestHex, archiveBytes, stats, rerr := r.verifyStagedChartArchive(
-			op, stageRoot, tgzName, chartsByFile[tgzName], &remaining, &remainingMetaBytes, totalArchiveBytes,
+			op, stageRoot, tgzName, chartsByFile[tgzName], &chartLimits, &remainingMetaBytes, totalArchiveBytes,
 		)
 		if rerr != nil {
 			return nil, rerr

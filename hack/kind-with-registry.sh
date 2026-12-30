@@ -147,7 +147,7 @@ kind export kubeconfig --name "${cluster_name}"
 # Patch kubeconfig: from the devcontainer, the apiserver port is reachable via host.docker.internal,
 # and the cert validates against the SAN '${cluster_name}-control-plane'.
 echo "Patching kubeconfig for devcontainer access..."
-api_port=$(docker port "${cluster_name}-control-plane" 6443/tcp | head -1 | awk -F: '{print $2}')
+api_port=$(docker port "${cluster_name}-control-plane" 6443/tcp | head -1 | awk -F: '{print $NF}')
 kubectl config set-cluster "kind-${cluster_name}" \
   --server="https://host.docker.internal:${api_port}" \
   --tls-server-name="${cluster_name}-control-plane"

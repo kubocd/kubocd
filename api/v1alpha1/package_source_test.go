@@ -50,6 +50,7 @@ func TestValidateOCITag(t *testing.T) {
 func TestMatchOCIRedirectPrefix(t *testing.T) {
 	const (
 		demoTag    = "demo:0.1.0"
+		quayHost   = "quay.io"
 		quayPrefix = "quay.io/kubocd/"
 	)
 	cases := []struct {
@@ -74,9 +75,9 @@ func TestMatchOCIRedirectPrefix(t *testing.T) {
 		{"oci scheme stripped on ref", "oci://DOCKER.IO/bitnami/redis:7.2", "docker.io/bitnami/", true, "redis:7.2"},
 		{"digest boundary matched", "quay.io/org/app@sha256:deadbeef", "quay.io/org/app", true, "@sha256:deadbeef"},
 		{"tag plus digest boundary matched", "quay.io/org/app:1.0@sha256:deadbeef", "quay.io/org/app:1.0", true, "@sha256:deadbeef"},
-		{"sibling host rejected", "quay.io.evil.com/org/app:1.0", "quay.io", false, ""},
+		{"sibling host rejected", "quay.io.evil.com/org/app:1.0", quayHost, false, ""},
 		{"sibling org rejected", "quay.io/org-evil/app:1.0", "quay.io/org", false, ""},
-		{"port boundary rejected on host prefix", "quay.io:5000/org/app:1.0", "quay.io", false, ""},
+		{"port boundary rejected on host prefix", "quay.io:5000/org/app:1.0", quayHost, false, ""},
 		{"unicode kelvin sign does not match ASCII host or shift offset", "\u212auay.io/org/app:1.0", "kuay.io/org/", false, ""},
 		{"empty oldPrefix catch-all", "oci://quay.io/org/app:1.0", "", true, "quay.io/org/app:1.0"},
 	}
@@ -161,5 +162,91 @@ func TestLowercaseAndCanonicalizeOCIHost(t *testing.T) {
 	}
 	if !MatchAllowedPackageSourceForTransport("reg.local:443/org/pkg", true, []string{allow443}) {
 		t.Fatal("reg.local:443/org/ should match explicit plain-HTTP reg.local:443/org/pkg")
+	}
+}
+
+func TestApplyOCIRedirectPrefixAuthorityAndSlashes(t *testing.T) {
+	const (
+		quayHost      = "quay.io"
+		quaySlash     = "quay.io/"
+		mirrorHost    = "mirror.corp"
+		quayOrgPkgRef = "quay.io/org/pkg:1.0.0"
+	)
+	cases := []struct {
+		name      string
+		oldPrefix string
+		newPrefix string
+		ref       string
+		want      string
+		wantErr   bool
+	}{
+		{
+			name:      "trailing slash oldPrefix with bare newPrefix prevents host suffix escape",
+			oldPrefix: quaySlash,
+			newPrefix: mirrorHost,
+			ref:       "quay.io/.attacker.example.com/pkg:1.0.0",
+			want:      "mirror.corp/.attacker.example.com/pkg:1.0.0",
+		},
+		{
+			name:      "trailing slash oldPrefix with path newPrefix inserts slash",
+			oldPrefix: quaySlash,
+			newPrefix: "mirror.corp/cache",
+			ref:       quayOrgPkgRef,
+			want:      "mirror.corp/cache/org/pkg:1.0.0",
+		},
+		{
+			name:      "bare oldPrefix with trailing slash newPrefix avoids double slash",
+			oldPrefix: quayHost,
+			newPrefix: "mirror.corp/",
+			ref:       quayOrgPkgRef,
+			want:      "mirror.corp/org/pkg:1.0.0",
+		},
+		{
+			name:      "empty catch-all oldPrefix with bare newPrefix inserts slash",
+			oldPrefix: "",
+			newPrefix: mirrorHost,
+			ref:       quayOrgPkgRef,
+			want:      "mirror.corp/quay.io/org/pkg:1.0.0",
+		},
+		{
+			name:      "uppercase newPrefix host is lowercased",
+			oldPrefix: quaySlash,
+			newPrefix: "MIRROR.CORP:5000",
+			ref:       quayOrgPkgRef,
+			want:      "mirror.corp:5000/org/pkg:1.0.0",
+		},
+		{
+			name:      "tag suffix onto bare newPrefix host is rejected as authority mutation",
+			oldPrefix: "quay.io/org/pkg",
+			newPrefix: mirrorHost,
+			ref:       quayOrgPkgRef,
+			wantErr:   true,
+		},
+		{
+			name:      "double slash input with trailing slash oldPrefix is rejected",
+			oldPrefix: quaySlash,
+			newPrefix: "mirror.corp/cache",
+			ref:       "quay.io//org/pkg:1.0.0",
+			wantErr:   true,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ok, suffix := MatchOCIRedirectPrefix(tc.ref, tc.oldPrefix)
+			if !ok {
+				t.Fatalf("MatchOCIRedirectPrefix(%q, %q) = false, want true", tc.ref, tc.oldPrefix)
+			}
+			got, err := ApplyOCIRedirectPrefix(tc.oldPrefix, tc.newPrefix, suffix)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("ApplyOCIRedirectPrefix(%q, %q, %q) = %q, want error", tc.oldPrefix, tc.newPrefix, suffix, got)
+				}
+				return
+			}
+			if err != nil || got != tc.want {
+				t.Fatalf("ApplyOCIRedirectPrefix(%q, %q, %q) = (%q, %v), want (%q, nil)",
+					tc.oldPrefix, tc.newPrefix, suffix, got, err, tc.want)
+			}
+		})
 	}
 }

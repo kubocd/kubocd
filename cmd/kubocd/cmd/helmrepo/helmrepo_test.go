@@ -17,6 +17,7 @@ limitations under the License.
 package helmrepo
 
 import (
+	"errors"
 	"kubocd/cmd/kubocd/cmd/oci"
 	"kubocd/internal/misc"
 	"net/http"
@@ -370,5 +371,44 @@ func TestMultiAtMalformedHelmRepoURLs(t *testing.T) {
 	buf, err := gMulti.Get(srv.URL + "/packages/app@1.0.0/demo.tgz")
 	if err != nil || buf.String() != "chart-bytes" {
 		t.Fatalf("boundedHTTPGetter.Get(@ in path) = (%q, %v), want chart-bytes", buf, err)
+	}
+}
+
+func TestHelmIndexRejectsYAMLAliasBombAndAllowsValidIndex(t *testing.T) {
+	aliasBomb := []byte("apiVersion: v1\n" +
+		"a: &a [x, x, x, x, x, x, x, x]\n" +
+		"b: &b [*a, *a, *a, *a, *a, *a, *a, *a]\n" +
+		"c: &c [*b, *b, *b, *b, *b, *b, *b, *b]\n" +
+		"d: &d [*c, *c, *c, *c, *c, *c, *c, *c]\n" +
+		"e: &e [*d, *d, *d, *d, *d, *d, *d, *d]\n" +
+		"f: &f [*e, *e, *e, *e, *e, *e, *e, *e]\n" +
+		"entries: {}\n")
+	if _, err := loadChartIndex(aliasBomb, "index.yaml"); !errors.Is(err, misc.ErrYAMLTooManyNodes) {
+		t.Fatalf("loadChartIndex(aliasBomb) = %v, want ErrYAMLTooManyNodes", err)
+	}
+
+	validIndex := []byte("apiVersion: v1\nentries:\n  demo:\n" +
+		"    - name: demo\n      version: 1.0.0\n      urls:\n        - demo-1.0.0.tgz\n")
+	idx, err := loadChartIndex(validIndex, "index.yaml")
+	if err != nil || len(idx.Entries["demo"]) != 1 {
+		t.Fatalf("loadChartIndex(validIndex) = (%+v, %v), want 1 demo entry", idx, err)
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/bomb/index.yaml" {
+			_, _ = w.Write(aliasBomb)
+			return
+		}
+		_, _ = w.Write(validIndex)
+	}))
+	defer srv.Close()
+
+	g := &boundedHTTPGetter{timeout: time.Second, maxBytes: 1 << 20}
+	if _, err := g.Get(srv.URL + "/bomb/index.yaml"); !errors.Is(err, misc.ErrYAMLTooManyNodes) {
+		t.Fatalf("boundedHTTPGetter.Get(bomb/index.yaml) = %v, want ErrYAMLTooManyNodes", err)
+	}
+	got, err := g.Get(srv.URL + "/ok/index.yaml")
+	if err != nil || got.Len() != len(validIndex) {
+		t.Fatalf("boundedHTTPGetter.Get(ok/index.yaml) = (%d, %v), want %d bytes", got.Len(), err, len(validIndex))
 	}
 }
