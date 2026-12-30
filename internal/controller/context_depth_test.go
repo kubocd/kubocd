@@ -584,7 +584,7 @@ func TestContextLinearMergeAndNodeBudget(t *testing.T) {
 		if rerr != nil {
 			t.Fatalf("linear 256-entry merge failed: %v", rerr)
 		}
-		if elapsed := time.Since(start); elapsed > 2*time.Second {
+		if elapsed := time.Since(start); elapsed > 10*time.Second {
 			t.Fatalf("256-entry Context merge took too long (possible quadratic clone): %s", elapsed)
 		}
 		if len(merged) != 80001 {

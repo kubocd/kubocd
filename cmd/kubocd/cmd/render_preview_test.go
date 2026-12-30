@@ -386,6 +386,28 @@ func TestRunHelmBoundsStdoutAndStderrAndCancelsSubprocess(t *testing.T) {
 			t.Fatalf("expected stderr overflow error, got %v", err)
 		}
 	})
+
+	t.Run("isolates subprocess environment from ambient credentials", func(t *testing.T) {
+		bin := t.TempDir()
+		script := "#!/bin/sh\nprintf 'GH=%s AWS=%s HOME=%s\\n' \"$GITHUB_TOKEN\" \"$AWS_SECRET_ACCESS_KEY\" \"$HOME\"\n"
+		if err := os.WriteFile(filepath.Join(bin, "helm"), []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+		t.Setenv("GITHUB_TOKEN", "ghp_should_not_leak")
+		t.Setenv("AWS_SECRET_ACCESS_KEY", "aws_should_not_leak")
+		stdout, _, err := runHelm("template")
+		if err != nil {
+			t.Fatalf("runHelm failed: %v", err)
+		}
+		got := string(stdout)
+		if strings.Contains(got, "ghp_should_not_leak") || strings.Contains(got, "aws_should_not_leak") {
+			t.Fatalf("runHelm leaked ambient credentials to helm subprocess: %q", got)
+		}
+		if !strings.Contains(got, "kubocd-helm-tpl-") {
+			t.Fatalf("runHelm did not isolate HOME for helm subprocess: %q", got)
+		}
+	})
 }
 
 func TestRenderRestrictPackageSourcesFlagBinding(t *testing.T) {

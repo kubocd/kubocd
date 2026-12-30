@@ -27,7 +27,26 @@ import (
 	"math"
 	"path/filepath"
 	"slices"
+	"strings"
 )
+
+const maxSafeSegmentLen = 128
+
+// validateSafePathSegment enforces a single printable ASCII path segment
+// (no slashes, control characters, ANSI escapes, or leading dots).
+func validateSafePathSegment(label, value string) error {
+	if value == "" || len(value) > maxSafeSegmentLen || value == "." || value == ".." ||
+		strings.HasPrefix(value, ".") || strings.Contains(value, "..") {
+		return fmt.Errorf("invalid %s name: must stay a single segment within its trusted parent", label)
+	}
+	for i := 0; i < len(value); i++ {
+		c := value[i]
+		if c <= 0x20 || c >= 0x7f || c == '/' || c == '\\' || c == ':' {
+			return fmt.Errorf("invalid character in %s name: must stay a single segment within its trusted parent", label)
+		}
+	}
+	return nil
+}
 
 func ExtractPackageCharts(manifest, output misc.RootedDir, status *kubopackage.Status,
 	limits ...*archiveio.Limits) error {
@@ -75,7 +94,16 @@ func ExtractPackageChartsForModules(manifest, output misc.RootedDir, status *kub
 		if allowedModules != nil && !allowedModules[module] {
 			continue
 		}
+		if err := validateSafePathSegment("module", module); err != nil {
+			return err
+		}
 		ref := status.ChartByModule[module]
+		if err := validateSafePathSegment("chart", ref.Name); err != nil {
+			return err
+		}
+		if err := validateSafePathSegment("chart version", ref.Version); err != nil {
+			return err
+		}
 		target, err := charts.Child(module)
 		if err != nil {
 			return err

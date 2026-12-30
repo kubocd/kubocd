@@ -543,14 +543,20 @@ func runHelm(args ...string) ([]byte, []byte, error) {
 }
 
 func runHelmWithLimits(timeout time.Duration, maxStdout, maxStderr int, args ...string) ([]byte, []byte, error) {
+	env, cleanup, err := cmn.IsolatedHelmEnv("kubocd-helm-tpl-*", false)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer cleanup()
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	stdout := &limitedSubprocessBuffer{limit: maxStdout, cancel: cancel}
 	stderr := &limitedSubprocessBuffer{limit: maxStderr, cancel: cancel}
 	command := exec.CommandContext(ctx, "helm", args...)
+	command.Env = env
 	command.Stdout = stdout
 	command.Stderr = stderr
-	err := command.Run()
+	err = command.Run()
 	if stdout.exceeded {
 		return nil, stderr.buf.Bytes(), fmt.Errorf("helm stdout exceeded limit of %d bytes", maxStdout)
 	}

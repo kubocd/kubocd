@@ -320,18 +320,23 @@ func validateGeneratedTree(root *os.Root, chartDir string) error {
 	})
 }
 
-func updateChartDependencies(chartDir string) error {
-	helmHome, err := os.MkdirTemp("", "kubocd-helm-dep-*")
+// IsolatedHelmEnv creates an ephemeral 0700 Helm/Docker home seeded with a
+// dummy registry auth map (disabling native OS keychain fallback) and returns
+// a clean allowlisted environment slice for Helm subprocesses.
+func IsolatedHelmEnv(prefix string, includeNetworkEnv bool) ([]string, func(), error) {
+	helmHome, err := os.MkdirTemp("", prefix)
 	if err != nil {
-		return fmt.Errorf("create isolated helm home: %w", err)
+		return nil, nil, fmt.Errorf("create isolated helm home: %w", err)
 	}
-	defer func() { _ = os.RemoveAll(helmHome) }()
+	cleanup := func() { _ = os.RemoveAll(helmHome) }
 	if err := os.Chmod(helmHome, 0o700); err != nil {
-		return fmt.Errorf("restrict isolated helm home permissions: %w", err)
+		cleanup()
+		return nil, nil, fmt.Errorf("restrict isolated helm home permissions: %w", err)
 	}
 	for _, sub := range []string{"config", "cache", "data", "plugins", "repo-cache", ".docker"} {
 		if err := os.MkdirAll(filepath.Join(helmHome, sub), 0o700); err != nil {
-			return fmt.Errorf("create isolated helm subdir %s: %w", sub, err)
+			cleanup()
+			return nil, nil, fmt.Errorf("create isolated helm subdir %s: %w", sub, err)
 		}
 	}
 	// Seed explicit non-empty auths maps so ORAS IsAuthConfigured() is true and
@@ -342,13 +347,10 @@ func updateChartDependencies(chartDir string) error {
 		filepath.Join(helmHome, ".docker", "config.json"),
 	} {
 		if err := os.WriteFile(cfgPath, []byte(isolatedRegistryAuthConfig), 0o600); err != nil {
-			return fmt.Errorf("write isolated registry config %s: %w", filepath.Base(cfgPath), err)
+			cleanup()
+			return nil, nil, fmt.Errorf("write isolated registry config %s: %w", filepath.Base(cfgPath), err)
 		}
 	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), helmDependencyTimeout)
-	defer cancel()
-	cmd := exec.CommandContext(ctx, "helm", "dependency", "update", "--", chartDir)
 	env := []string{
 		"HOME=" + helmHome,
 		"DOCKER_CONFIG=" + filepath.Join(helmHome, ".docker"),
@@ -360,17 +362,32 @@ func updateChartDependencies(chartDir string) error {
 		"HELM_REPOSITORY_CONFIG=" + filepath.Join(helmHome, "config", "repositories.yaml"),
 		"HELM_REPOSITORY_CACHE=" + filepath.Join(helmHome, "repo-cache"),
 	}
-	allowedEnvKeys := []string{
-		"PATH", "TMPDIR", "TEMP", "TMP",
-		"HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY",
-		"http_proxy", "https_proxy", "no_proxy",
-		"SSL_CERT_FILE", "SSL_CERT_DIR",
+	allowedEnvKeys := []string{"PATH", "TMPDIR", "TEMP", "TMP"}
+	if includeNetworkEnv {
+		allowedEnvKeys = append(allowedEnvKeys,
+			"HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY",
+			"http_proxy", "https_proxy", "no_proxy",
+			"SSL_CERT_FILE", "SSL_CERT_DIR",
+		)
 	}
 	for _, key := range allowedEnvKeys {
 		if val, ok := os.LookupEnv(key); ok {
 			env = append(env, key+"="+val)
 		}
 	}
+	return env, cleanup, nil
+}
+
+func updateChartDependencies(chartDir string) error {
+	env, cleanup, err := IsolatedHelmEnv("kubocd-helm-dep-*", true)
+	if err != nil {
+		return err
+	}
+	defer cleanup()
+
+	ctx, cancel := context.WithTimeout(context.Background(), helmDependencyTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "helm", "dependency", "update", "--", chartDir)
 	cmd.Env = env
 	outBuf := &cappedOutputWriter{limit: maxDependencyOutputBytes}
 	cmd.Stdout = outBuf

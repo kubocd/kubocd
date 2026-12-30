@@ -27,7 +27,7 @@ cd "$(dirname "$0")/.."
 # Configuration
 reg_name='kubocd-registry'
 reg_port="${KUBOCD_REGISTRY_PORT:-5001}"
-reg_image='registry:2.8.3'
+reg_image='docker.io/library/registry:2.8.3@sha256:a3d8aaa63ed8681a604f1dea0aa03f100d5895b6a58ace528858a7b332415373'
 cluster_name='kubocd'
 kind_config="hack/kind-config.yaml"
 

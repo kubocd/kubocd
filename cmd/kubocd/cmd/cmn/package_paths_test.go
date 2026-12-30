@@ -113,4 +113,40 @@ func TestExtractPackageChartsEnforcesModuleCountAndCumulativeBudget(t *testing.T
 			t.Fatalf("expected nil module error, got %v", err)
 		}
 	})
+
+	t.Run("rejects unsafe module names and accepts valid single segments", func(t *testing.T) {
+		for name, badMod := range map[string]string{
+			"nested_slash":  "a/b",
+			"ansi_escape":   "mod\x1b[31mred",
+			"dot_prefixed":  ".hidden",
+			"backslash":     `a\b`,
+			"empty_segment": "",
+		} {
+			err := ExtractPackageCharts(manifestRoot, outRoot, &kubopackage.Status{
+				ChartByModule: map[string]kubopackage.ChartRef{
+					badMod: {Name: "demo", Version: "1.0.0"},
+				},
+			})
+			if err == nil {
+				t.Fatalf("%s (%q): expected error, got nil", name, badMod)
+			}
+		}
+		// Positive: valid single-segment module name extracts cleanly.
+		okOutDir := filepath.Join(tmp, "out-ok")
+		if err := os.MkdirAll(okOutDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		okRoot, err := misc.OpenRootedDir(okOutDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = okRoot.Root.Close() }()
+		if err := ExtractPackageCharts(manifestRoot, okRoot, &kubopackage.Status{
+			ChartByModule: map[string]kubopackage.ChartRef{
+				"main_app-1": {Name: "demo", Version: "1.0.0"},
+			},
+		}); err != nil {
+			t.Fatalf("expected valid module name to extract cleanly, got %v", err)
+		}
+	})
 }

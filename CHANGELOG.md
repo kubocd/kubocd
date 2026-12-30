@@ -71,7 +71,8 @@
   steps (every action and `range` iteration counts) and `32 MiB` of retained bytes across all allocating Tier 2 string,
   formatting, parsing, and container functions, a `5s` wall-clock deadline (enforced both during evaluation, including a
   `3s`-capped lookup context in `resolveDNS` with RFC-1123 host validation and `<= 16` lookups per render, and
-  immediately after execution) returns a retryable timeout, and every output action is size-checked before formatting.
+  immediately after execution) aborts CPU-bound renders fatally while keeping genuine `resolveDNS` timeouts retryable
+  when enabled, and every output action is size-checked before formatting.
 - BREAKING: `Release.spec.debug.dumpContext` and `Release.spec.debug.dumpParameters` are disabled by default and require
   platform opt-in (`--allowDebugDumps=true`). When disabled, requesting debug dumps emits a `DebugDumpsDisabled` warning
   event, stale `Status.Context` and `Status.Parameters` dumps are scrubbed at the start of reconciliation, and verbatim
