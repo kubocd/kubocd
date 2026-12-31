@@ -153,13 +153,19 @@ func (s *Schema) Weight() int64 {
 }
 
 // Validate validates document against the compiled schema.
-func (s *Schema) Validate(document interface{}) (*gojsonschema.Result, error) {
+func (s *Schema) Validate(document interface{}) (res *gojsonschema.Result, err error) {
 	if s == nil || s.compiled == nil {
 		return nil, errors.New("nil JSON schema")
 	}
 	if err := s.checkValidateBudget(document); err != nil {
 		return nil, err
 	}
+	defer func() {
+		if r := recover(); r != nil {
+			res = nil
+			err = errors.New("JSON schema validation failed: internal validator panic")
+		}
+	}()
 	return s.compiled.Validate(gojsonschema.NewGoLoader(document))
 }
 
@@ -197,83 +203,102 @@ func (b *validateBudgetState) chargeWorkBytes(n int) error {
 	return nil
 }
 
-func approxDocBytes(doc interface{}, remaining int) int {
+func approxDocBytes(doc interface{}, remaining int) (int, error) {
 	if remaining < 0 {
-		return 1
+		return 1, nil
 	}
 	return approxDocBytesWalk(doc, remaining, 0)
 }
 
-func approxDocBytesWalk(doc interface{}, remaining, depth int) int {
+func approxDocBytesWalk(doc interface{}, remaining, depth int) (int, error) {
 	if remaining < 0 || depth > MaxSchemaDepth {
-		return remaining + 1
+		return remaining + 1, nil
 	}
 	switch v := doc.(type) {
 	case nil:
-		return 4
+		return 4, nil
 	case bool:
-		return 5
+		return 5, nil
 	case string:
-		return len(v) + 2
+		return len(v) + 2, nil
 	case json.Number:
-		return len(v)
+		if !misc.IsBoundedJSONNumber(string(v)) {
+			return 0, fmt.Errorf("numeric value exceeds safe validation bounds (%d bytes max)", maxValidateJSONNumberLen)
+		}
+		return len(v), nil
 	case float64, float32, int, int64, int32, uint, uint64, uint32:
-		return 16
+		return 16, nil
 	case map[string]interface{}:
 		total := 2
 		for k, val := range v {
 			total += len(k) + 4
 			if total > remaining {
-				return remaining + 1
+				return remaining + 1, nil
 			}
-			total += approxDocBytesWalk(val, remaining-total, depth+1)
+			childBytes, err := approxDocBytesWalk(val, remaining-total, depth+1)
+			if err != nil {
+				return 0, err
+			}
+			total += childBytes
 			if total > remaining {
-				return remaining + 1
+				return remaining + 1, nil
 			}
 		}
-		return total
+		return total, nil
 	case []interface{}:
 		total := 2
 		for _, elem := range v {
 			total++
 			if total > remaining {
-				return remaining + 1
+				return remaining + 1, nil
 			}
-			total += approxDocBytesWalk(elem, remaining-total, depth+1)
+			childBytes, err := approxDocBytesWalk(elem, remaining-total, depth+1)
+			if err != nil {
+				return 0, err
+			}
+			total += childBytes
 			if total > remaining {
-				return remaining + 1
+				return remaining + 1, nil
 			}
 		}
-		return total
+		return total, nil
 	default:
 		rv := reflect.ValueOf(doc)
 		if !rv.IsValid() {
-			return 4
+			return 4, nil
 		}
 		switch rv.Kind() {
 		case reflect.String:
-			return rv.Len() + 2
+			return rv.Len() + 2, nil
 		case reflect.Slice:
 			total := 2
 			for i := 0; i < rv.Len(); i++ {
-				total += 1 + approxDocBytesWalk(rv.Index(i).Interface(), remaining-total, depth+1)
+				childBytes, err := approxDocBytesWalk(rv.Index(i).Interface(), remaining-total, depth+1)
+				if err != nil {
+					return 0, err
+				}
+				total += 1 + childBytes
 				if total > remaining {
-					return remaining + 1
+					return remaining + 1, nil
 				}
 			}
-			return total
+			return total, nil
 		case reflect.Map:
 			total := 2
 			iter := rv.MapRange()
 			for iter.Next() {
-				total += len(iter.Key().String()) + 4 + approxDocBytesWalk(iter.Value().Interface(), remaining-total, depth+1)
+				childBytes, err := approxDocBytesWalk(iter.Value().Interface(), remaining-total, depth+1)
+				if err != nil {
+					return 0, err
+				}
+				total += len(iter.Key().String()) + 4 + childBytes
 				if total > remaining {
-					return remaining + 1
+					return remaining + 1, nil
 				}
 			}
-			return total
+			return total, nil
 		default:
-			return 16
+			return 16, nil
 		}
 	}
 }
@@ -530,12 +555,12 @@ func (s *Schema) walkValidateSchema(
 	if err := state.chargeWorkBytes(pathBytes + 64); err != nil {
 		return err
 	}
+	if num, isNum := doc.(json.Number); isNum && !misc.IsBoundedJSONNumber(string(num)) {
+		return fmt.Errorf("numeric value exceeds safe validation bounds (%d bytes max)", maxValidateJSONNumberLen)
+	}
 	sch, ok := schemaNode.(map[string]interface{})
 	if !ok || sch == nil {
 		return nil
-	}
-	if num, isNum := doc.(json.Number); isNum && !misc.IsBoundedJSONNumber(string(num)) {
-		return fmt.Errorf("numeric value exceeds safe validation bounds (%d bytes max)", maxValidateJSONNumberLen)
 	}
 	nw := s.nodeWork[reflect.ValueOf(sch).Pointer()]
 	if nw.assertionCount > 0 {
@@ -613,7 +638,10 @@ func (s *Schema) chargeEnumConstBudget(sch map[string]interface{}, nw schemaNode
 	if err := state.chargeWorkBytes(nw.enumConstBytes); err != nil {
 		return err
 	}
-	docBytes := approxDocBytes(doc, maxValidateWorkBytes-state.workBytes)
+	docBytes, err := approxDocBytes(doc, maxValidateWorkBytes-state.workBytes)
+	if err != nil {
+		return err
+	}
 	return state.chargeWorkBytes(docBytes)
 }
 
@@ -813,7 +841,11 @@ func (s *Schema) walkValidateArray(
 		if err := state.chargeSteps(len(doc)); err != nil {
 			return err
 		}
-		if err := state.chargeWorkBytes(approxDocBytes(doc, maxValidateWorkBytes-state.workBytes)); err != nil {
+		docBytes, err := approxDocBytes(doc, maxValidateWorkBytes-state.workBytes)
+		if err != nil {
+			return err
+		}
+		if err := state.chargeWorkBytes(docBytes); err != nil {
 			return err
 		}
 		if len(doc) > 1 {

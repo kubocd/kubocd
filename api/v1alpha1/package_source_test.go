@@ -470,4 +470,25 @@ func TestOneWayStrictHTTPSIPv6MatchesRFC5952RulesAndDelimiterSuffixRejection(t *
 			t.Fatalf("ApplyOCIRedirectPrefix(%q, %q, %q) = %q, want delimiter error", bad[0], bad[1], bad[2], got)
 		}
 	}
+
+	// Reflexive matching for loopback IPv4-mapped IPv6 ("[::ffff:127.0.0.1]") holds for both raw and
+	// normalized candidates, while strict-HTTPS "[::ffff:7f00:0001]" still rejects raw "[::ffff:127.0.0.1]".
+	if !MatchAllowedPackageSource("[::ffff:127.0.0.1]:5000/org/app", []string{"[::ffff:127.0.0.1]:5000/org/"}) {
+		t.Fatal("reflexive prefix MatchAllowedPackageSource failed on [::ffff:127.0.0.1]:5000")
+	}
+	if !MatchAllowedPackageSource("[::ffff:127.0.0.1]/org/app", []string{"[::ffff:127.0.0.1]/org/app"}) {
+		t.Fatal("reflexive exact MatchAllowedPackageSource failed on [::ffff:127.0.0.1]")
+	}
+	if !MatchAllowedPackageSource("[::ffff:7f00:0001]:5000/org/app", []string{"[::ffff:127.0.0.1]:5000/org/"}) {
+		t.Fatal("normalized [::ffff:7f00:0001]:5000 failed to match [::ffff:127.0.0.1]:5000 rule")
+	}
+	if MatchAllowedPackageSource("[::ffff:127.0.0.1]:5000/org/app", []string{"[::ffff:7f00:0001]:5000/org/"}) {
+		t.Fatal("implicit-HTTP [::ffff:127.0.0.1]:5000 wrongly matched strict-HTTPS [::ffff:7f00:0001]:5000 rule")
+	}
+	if ok, suffix := MatchOCIRedirectPrefix("[::ffff:127.0.0.1]:5000/org/app:1.0", "[::ffff:127.0.0.1]:5000/org/"); !ok || suffix != "app:1.0" {
+		t.Fatalf("reflexive MatchOCIRedirectPrefix on [::ffff:127.0.0.1]:5000 = (%v, %q), want (true, app:1.0)", ok, suffix)
+	}
+	if ok, _ := MatchOCIRedirectPrefix("[::ffff:127.0.0.1]:5000/org/app:1.0", "[::ffff:7f00:0001]:5000/org/"); ok {
+		t.Fatal("implicit-HTTP [::ffff:127.0.0.1]:5000 wrongly matched strict-HTTPS [::ffff:7f00:0001]:5000 redirect")
+	}
 }

@@ -1543,9 +1543,11 @@ func TestOCIAllowlistRespectsHTTPvsHTTPSDefaultPorts(t *testing.T) {
 	if outOCI.Spec.URL != "oci://mirror.internal/org/pkg" || outOCI.Spec.Insecure {
 		t.Fatalf("plain-HTTP :80 alias bypassed packageRedirect: got url=%q insecure=%v", outOCI.Spec.URL, outOCI.Spec.Insecure)
 	}
-	// Preserve-URL redirect with insecure=true must NOT match explicit :443 HTTPS source.
-	if spec, _ := storeRedir.GetPackageRedirectForTransport("preserve.local:443/org/pkg:1.0.0", false); spec != nil {
-		t.Fatalf("preserve-URL insecure redirect wrongly matched explicit :443 HTTPS source: %+v", spec)
+	// Preserve-URL redirect with insecure=true matches explicit :443 strict-HTTPS alias (preventing policy bypass)
+	// and strips :443 so Flux never sends plain HTTP to :443, while non-default :443 on RFC 1918 hosts stays isolated.
+	specPreserve, urlPreserve := storeRedir.GetPackageRedirectForTransport("preserve.local:443/org/pkg:1.0.0", false)
+	if specPreserve == nil || urlPreserve != "preserve.local/org/pkg:1.0.0" {
+		t.Fatalf("preserve-URL insecure redirect on explicit :443 = (%+v, %q), want match with stripped :443", specPreserve, urlPreserve)
 	}
 	if spec, _ := storeRedir.GetPackageRedirectForTransport("preserve.local/org/pkg:1.0.0", false); spec == nil {
 		t.Fatal("preserve-URL insecure redirect should match portless source")

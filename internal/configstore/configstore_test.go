@@ -822,3 +822,79 @@ func TestSyncFromSerializesListAndPublish(t *testing.T) {
 		t.Fatalf("expected ErrConfigList on reader.List failure, got %v", err)
 	}
 }
+
+func TestGetPackageRedirectForTransportDefaultPortAddonsOnlyNoBypass(t *testing.T) {
+	store := loadedStore(t, &v1alpha1.ConfigList{
+		Items: []v1alpha1.Config{{
+			ObjectMeta: metav1.ObjectMeta{Name: "addons-port-cfg"},
+			Spec: v1alpha1.ConfigSpec{
+				PackageRedirects: []*v1alpha1.PackageRedirectSpec{
+					{
+						OldPrefix: "registry.internal/team/",
+						NewPrefix: "",
+						OciAddOn: v1alpha1.OciAddOn{
+							Insecure:  false,
+							SecretRef: &fluxmeta.LocalObjectReference{Name: "team-cosign"},
+						},
+					},
+					{
+						OldPrefix: "registry.internal/",
+						NewPrefix: "mirror.internal/",
+						OciAddOn: v1alpha1.OciAddOn{
+							Insecure: false,
+						},
+					},
+					{
+						OldPrefix: "preserve.local/org/",
+						NewPrefix: "",
+						OciAddOn: v1alpha1.OciAddOn{
+							Insecure:  true,
+							SecretRef: &fluxmeta.LocalObjectReference{Name: "preserve-cosign"},
+						},
+					},
+					{
+						OldPrefix: "pinned.local:443/org/",
+						NewPrefix: "",
+						OciAddOn: v1alpha1.OciAddOn{
+							Insecure: true,
+						},
+					},
+					{
+						OldPrefix: "10.0.0.5/org/",
+						NewPrefix: "",
+						OciAddOn: v1alpha1.OciAddOn{
+							Insecure: true,
+						},
+					},
+				},
+			},
+		}},
+	})
+
+	// Explicit :80 on plain-HTTP input matches addons-only HTTPS rule and strips :80 instead of falling through to Rule 2.
+	spec, gotURL := store.GetPackageRedirectForTransport("REGISTRY.INTERNAL:80/team/app:1.0.0", true)
+	if spec == nil || spec.SecretRef == nil || spec.SecretRef.Name != "team-cosign" || spec.Insecure {
+		t.Fatalf("explicit :80 plain-HTTP bypassed addons-only HTTPS rule: spec=%+v url=%q", spec, gotURL)
+	}
+	if gotURL != "registry.internal/team/app:1.0.0" {
+		t.Fatalf("GetPackageRedirectForTransport(:80 -> HTTPS) url=%q, want registry.internal/team/app:1.0.0", gotURL)
+	}
+
+	// Explicit :443 on strict-HTTPS input matches addons-only HTTP rule and strips :443 so Flux uses HTTP default port.
+	spec443, gotURL443 := store.GetPackageRedirectForTransport("preserve.local:443/org/pkg:1.0.0", false)
+	if spec443 == nil || spec443.SecretRef == nil || spec443.SecretRef.Name != "preserve-cosign" || !spec443.Insecure {
+		t.Fatalf("explicit :443 HTTPS bypassed addons-only HTTP rule: spec=%+v url=%q", spec443, gotURL443)
+	}
+	if gotURL443 != "preserve.local/org/pkg:1.0.0" {
+		t.Fatalf("GetPackageRedirectForTransport(:443 -> HTTP) url=%q, want preserve.local/org/pkg:1.0.0", gotURL443)
+	}
+
+	// Explicit :443 pinned in oldPrefix still does NOT fold a portless HTTPS input into plain HTTP :80.
+	if specPinned, _ := store.GetPackageRedirectForTransport("pinned.local/org/pkg:1.0.0", false); specPinned != nil {
+		t.Fatalf("explicit :443 oldPrefix wrongly folded portless input into plain HTTP: %+v", specPinned)
+	}
+	// Explicit :443 on an implicit-HTTP RFC 1918 host is non-default and must NOT fold into portless plain HTTP :80.
+	if specImplicit, _ := store.GetPackageRedirectForTransport("10.0.0.5:443/org/pkg:1.0.0", false); specImplicit != nil {
+		t.Fatalf("non-default :443 on RFC 1918 host wrongly folded into plain HTTP: %+v", specImplicit)
+	}
+}

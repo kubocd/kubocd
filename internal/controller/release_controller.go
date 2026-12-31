@@ -47,6 +47,7 @@ import (
 	"k8s.io/apimachinery/pkg/fields"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/json"
+	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/client-go/tools/record"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -271,6 +272,22 @@ func atPlace(place string, rErr ReconcileError) ReconcileError {
 // ValidateReleaseSpecStatic validates static Release spec bounds shared between
 // ReleaseReconciler and offline CLI rendering (kubocd render).
 func ValidateReleaseSpecStatic(release *kv1alpha1.Release) ReconcileError {
+	if release.Name != "" {
+		ociName := fmt.Sprintf(OciRepositoryNameFormat, release.Name)
+		if len(ociName) > validation.DNS1123SubdomainMaxLength {
+			return NewReconcileError(
+				fmt.Errorf("derived OCIRepository name '%s' exceeds maximum length of %d characters",
+					ociName, validation.DNS1123SubdomainMaxLength),
+				true, "InvalidName")
+		}
+		hrRepoName := fmt.Sprintf(HelmRepositoryNameFormat, release.Name)
+		if len(hrRepoName) > validation.DNS1123SubdomainMaxLength {
+			return NewReconcileError(
+				fmt.Errorf("derived HelmRepository name '%s' exceeds maximum length of %d characters",
+					hrRepoName, validation.DNS1123SubdomainMaxLength),
+				true, "InvalidName")
+		}
+	}
 	if err := release.Spec.ValidateDurations(); err != nil {
 		return NewReconcileError(err, true, "InvalidDuration")
 	}
@@ -301,6 +318,28 @@ func ValidateReleaseSpecStatic(release *kv1alpha1.Release) ReconcileError {
 			return NewReconcileError(
 				fmt.Errorf("moduleOverrides specPatch for module '%s' %w", ovr.Module, err),
 				true, "InvalidSpecPatch")
+		}
+	}
+	return nil
+}
+
+// ValidateReleaseDerivedPackageNames verifies that all static child HelmRelease
+// names derived from Release.Name and package module names fit Kubernetes
+// DNS-1123 subdomain rules before child reconciliation begins. Rendered output
+// Connection names are intentionally left to API server creation so SEC1
+// redaction in apiError withholds confidential .Context/.Inputs data.
+func ValidateReleaseDerivedPackageNames(
+	release *kv1alpha1.Release,
+	pck *kubopackage.Package,
+) error {
+	if release == nil || release.Name == "" || pck == nil {
+		return nil
+	}
+	for _, module := range pck.Modules {
+		hrName := BuildHelmReleaseName(release.Name, module.Name)
+		if len(hrName) > validation.DNS1123SubdomainMaxLength {
+			return fmt.Errorf("derived HelmRelease name '%s' for module '%s' exceeds maximum length of %d characters",
+				hrName, module.Name, validation.DNS1123SubdomainMaxLength)
 		}
 	}
 	return nil
@@ -859,6 +898,9 @@ func (r *ReleaseReconciler) reconcile2(ctx context.Context, req ctrl.Request, lo
 	}
 	if err := ValidateOutputAllowedNamespacesAgainstOutputs(release, rendered.Outputs); err != nil {
 		return r.reportError(op, NewReconcileError(err, true, "InvalidOutputAllowedNamespaces"), forceUpdate)
+	}
+	if err := ValidateReleaseDerivedPackageNames(release, op.pckContainer.Package); err != nil {
+		return r.reportError(op, NewReconcileError(err, true, "InvalidName"), forceUpdate)
 	}
 	// --------------------------------------------------- Store some rendered values to status
 	cappedUsage := capUsageMap(rendered.Usage, maxStatusUsageTotalBytes)

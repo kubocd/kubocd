@@ -249,7 +249,14 @@ func (cfg *configuration) GetPackageRedirectForTransport(oldUrl string, insecure
 					oppPreparedSet = true
 				}
 				if targetMatched, _ := oppPrepared.MatchPrefix(redirect.OldPrefix); !targetMatched {
-					continue
+					canonOld := v1alpha1.CanonicalizeOCIHostForTransport(oldUrl, insecure)
+					if canonOld == v1alpha1.LowercaseOCIHost(oldUrl) {
+						continue
+					}
+					if targetMatched, _ := v1alpha1.PrepareOCIRedirectTarget(canonOld, redirect.Insecure).MatchPrefix(redirect.OldPrefix); !targetMatched {
+						continue
+					}
+					return redirect.DeepCopy(), canonOld
 				}
 			}
 			return redirect.DeepCopy(), v1alpha1.LowercaseOCIHost(oldUrl)

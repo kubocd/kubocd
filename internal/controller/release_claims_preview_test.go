@@ -573,4 +573,28 @@ func TestPreviewClaimsNestedPredicateRefsAndOneOfRefs(t *testing.T) {
 	if err := runSchemaPreview(refIntoIfSchema, `{"mode":"tls","secretRef":"s","port":80}`); err == nil {
 		t.Fatal("expected strict #/if predicate to enforce then minimum:443 when mode=tls and secretRef are announced")
 	}
+
+	// Strict predicate node with both $ref and sibling subschemas referencing a relaxed oneOf branch
+	// rewrites all sibling $refs so partial schema compilation succeeds.
+	const refWithSiblingInIfSchema = `{
+		"$schema": "http://json-schema.org/draft-07/schema#",
+		"type": "object",
+		"properties": {
+			"a": {
+				"oneOf": [
+					{"type": "object", "properties": {"x": {"type": "string"}}, "required": ["x"]},
+					{"type": "object", "properties": {"y": {"type": "integer"}}, "required": ["y"]}
+				]
+			},
+			"z": {"type": "string"}
+		},
+		"if": {
+			"$ref": "#/properties/a/oneOf/0",
+			"definitions": {"d": {"$ref": "#/properties/a/oneOf/1"}}
+		},
+		"then": {"properties": {"z": {"pattern": "^ok-"}}}
+	}`
+	if err := runSchemaPreview(refWithSiblingInIfSchema, `{"a":{"x":"hi"},"z":"ok-1"}`); err != nil {
+		t.Fatalf("strict $ref node with sibling subschema targeting oneOf failed PreviewClaims: %v", err)
+	}
 }

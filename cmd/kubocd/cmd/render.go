@@ -399,6 +399,9 @@ var renderCmd = &cobra.Command{
 			if err := controller.ValidateOutputAllowedNamespacesAgainstOutputs(release, rendered.Outputs); err != nil {
 				return err
 			}
+			if err := controller.ValidateReleaseDerivedPackageNames(release, pkgContainer.Package); err != nil {
+				return err
+			}
 			rendered.Inputs = inputsRendered // Just for the dump.
 			roles := misc.RemoveDuplicates(append(rendered.Roles, release.Spec.Roles...))
 			if err := rolestore.ValidateRoleList("roles", roles, rolestore.MaxReleaseRoles); err != nil {

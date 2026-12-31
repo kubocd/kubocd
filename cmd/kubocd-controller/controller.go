@@ -238,7 +238,7 @@ func init() {
 		"The most entries (files, folders, links) of a package archive. More are refused.")
 	controllerCmd.PersistentFlags().Int64Var(&controllerParams.packageLimits.ManifestSize, "maxPackageManifestSize",
 		controller.DefaultPackageLimits.ManifestSize,
-		"The most bytes of the original.yaml of a package, and of its status.yaml. A larger one is refused.")
+		"The most bytes of the original.yaml of a package, and of its status.yaml (at most 8 MiB). A larger one is refused.")
 	controllerCmd.PersistentFlags().IntVar(&controllerParams.maxCachedPackages, "maxCachedPackages", 100,
 		"The most packages kept loaded in memory. Beyond, the oldest one is loaded again from its files when needed.")
 	controllerCmd.PersistentFlags().Int64Var(&controllerParams.maxCachedPackagesSize, "maxCachedPackagesSize", 4<<20,

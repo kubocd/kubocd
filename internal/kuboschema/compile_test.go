@@ -1123,6 +1123,35 @@ func TestSchemaDeepPathMultiErrorFanoutAndJSONNumberBounds(t *testing.T) {
 		if res, err := numSch.Validate(json.Number("42.5")); err != nil || !res.Valid() {
 			t.Fatalf("valid json.Number failed: res=%v err=%v", res, err)
 		}
+
+		// Nested out-of-range json.Number under const, enum, uniqueItems, or boolean subschemas
+		// must return a clean validation error rather than panicking inside gojsonschema.
+		constObjSch, err := CompileSchema(map[string]interface{}{
+			"$schema": draft07,
+			"type":    "object",
+			"const":   map[string]interface{}{},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := constObjSch.Validate(map[string]interface{}{"x": json.Number("1e309")}); err == nil {
+			t.Fatal("expected out-of-range nested json.Number under const to fail cleanly without panic")
+		}
+		uniqueArrSch, err := CompileSchema(map[string]interface{}{
+			"$schema":     draft07,
+			"type":        "array",
+			"items":       true,
+			"uniqueItems": true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := uniqueArrSch.Validate([]interface{}{json.Number("1e309")}); err == nil {
+			t.Fatal("expected out-of-range json.Number under items:true + uniqueItems to fail cleanly without panic")
+		}
+		if res, err := uniqueArrSch.Validate([]interface{}{json.Number("10"), json.Number("20")}); err != nil || !res.Valid() {
+			t.Fatalf("valid json.Number array under uniqueItems failed: res=%v err=%v", res, err)
+		}
 	})
 }
 

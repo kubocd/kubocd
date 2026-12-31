@@ -290,6 +290,32 @@ func TestChartSourceDepthShiftedDirSymlinkAndSafeRemoveGuards(t *testing.T) {
 	if err := SafeRemove(symToTransient + "/"); err == nil {
 		t.Fatal("expected SafeRemove to reject trailing-slash symlink target")
 	}
+	if err := os.MkdirAll(filepath.Join(realTransient, "child"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(realTransient, "keep.txt"), []byte("secret"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := SafeRemove(symToTransient + "/."); err == nil {
+		t.Fatal("expected SafeRemove to reject trailing-dot symlink target")
+	}
+	if err := SafeRemove(symToTransient + "/child/.."); err == nil {
+		t.Fatal("expected SafeRemove to reject post-segment .. traversal through symlink")
+	}
+	if gotKeep, err := os.ReadFile(filepath.Join(realTransient, "keep.txt")); err != nil || string(gotKeep) != "secret" {
+		t.Fatalf("SafeRemove traversal damaged realTransient/keep.txt: (%q, %v)", gotKeep, err)
+	}
+	emptyReal := filepath.Join(t.TempDir(), "empty-real")
+	if err := os.MkdirAll(emptyReal, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	symToEmpty := filepath.Join(t.TempDir(), "sym-empty")
+	if err := os.Symlink(emptyReal, symToEmpty); err != nil {
+		t.Fatal(err)
+	}
+	if err := SafeEnsureEmpty(symToEmpty + "/."); err == nil {
+		t.Fatal("expected SafeEnsureEmpty to reject trailing-dot symlink target")
+	}
 	if err := SafeRemove(realTransient); err != nil {
 		t.Fatalf("SafeRemove on valid transient directory failed: %v", err)
 	}

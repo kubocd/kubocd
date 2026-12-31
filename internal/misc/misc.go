@@ -88,14 +88,17 @@ type boundedYAMLWriter struct {
 	buf         bytes.Buffer
 	limit       int64
 	errTooLarge error
+	err         error
 }
 
 func (w *boundedYAMLWriter) Write(p []byte) (int, error) {
 	if int64(len(p)) > w.limit-int64(w.buf.Len()) {
 		if w.errTooLarge != nil {
-			return 0, w.errTooLarge
+			w.err = w.errTooLarge
+			return 0, w.err
 		}
-		return 0, errors.New("marshaled YAML exceeds maximum allowed size")
+		w.err = errors.New("marshaled YAML exceeds maximum allowed size")
+		return 0, w.err
 	}
 	return w.buf.Write(p)
 }
@@ -108,6 +111,9 @@ func MarshalYAMLBounded(data interface{}, maxBytes int64, errTooLarge error) ([]
 	enc := json.NewEncoder(jsonOut)
 	enc.SetEscapeHTML(false)
 	if err := enc.Encode(data); err != nil {
+		if jsonOut.err != nil {
+			return nil, jsonOut.err
+		}
 		return nil, err
 	}
 	dec := json.NewDecoder(bytes.NewReader(jsonOut.buf.Bytes()))
@@ -120,9 +126,15 @@ func MarshalYAMLBounded(data interface{}, maxBytes int64, errTooLarge error) ([]
 	yamlEnc := yamlv2.NewEncoder(yamlOut)
 	if err := yamlEnc.Encode(yamlObj); err != nil {
 		_ = yamlEnc.Close()
+		if yamlOut.err != nil {
+			return nil, yamlOut.err
+		}
 		return nil, err
 	}
 	if err := yamlEnc.Close(); err != nil {
+		if yamlOut.err != nil {
+			return nil, yamlOut.err
+		}
 		return nil, err
 	}
 	return yamlOut.buf.Bytes(), nil

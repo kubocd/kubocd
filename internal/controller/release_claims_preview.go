@@ -256,6 +256,7 @@ func (rw *strictPredicateRewriter) cloneStrictNode(
 			}
 			return cloned
 		}
+		var rewrittenRef string
 		if ref, ok := v["$ref"].(string); ok {
 			if target, canonRef, resolved := resolveLocalJSONPointer(rw.rawRoot, ref); resolved && !rw.inProgress[canonRef] {
 				defName, exists := rw.byRef[canonRef]
@@ -266,13 +267,15 @@ func (rw *strictPredicateRewriter) cloneStrictNode(
 					rw.strictDefs[defName] = rw.cloneStrictNode(target, false, depth+1)
 					delete(rw.inProgress, canonRef)
 				}
-				rewritten := maps.Clone(v)
-				rewritten["$ref"] = "#/definitions/" + defName
-				return rewritten
+				rewrittenRef = "#/definitions/" + defName
 			}
 		}
 		cloned := make(map[string]interface{}, len(v))
 		for k, child := range v {
+			if k == "$ref" && rewrittenRef != "" {
+				cloned[k] = rewrittenRef
+				continue
+			}
 			if k == "default" || k == "examples" || k == "const" || k == "enum" {
 				cloned[k] = child
 				continue

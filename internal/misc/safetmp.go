@@ -42,16 +42,22 @@ func SafeEnsureEmpty(loc string) error {
 
 var transientFlag = ".transient"
 
-func trimNonRootTrailingSeparators(loc string) string {
-	for len(loc) > 1 && os.IsPathSeparator(loc[len(loc)-1]) {
-		loc = loc[:len(loc)-1]
+func normalizeLocalDirTarget(loc string) (string, error) {
+	if loc == "" {
+		return "", fmt.Errorf("empty directory path")
 	}
-	return loc
+	if !hasNoPostSegmentParentTraversal(loc) {
+		return "", pathBoundary(loc)
+	}
+	return filepath.Clean(loc), nil
 }
 
 // ensureLocation() ensure folder exists and is empty
 func ensureLocation(loc string) error {
-	cleanLoc := trimNonRootTrailingSeparators(loc)
+	cleanLoc, err := normalizeLocalDirTarget(loc)
+	if err != nil {
+		return err
+	}
 	info, err := os.Lstat(cleanLoc)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -83,7 +89,10 @@ func ensureLocation(loc string) error {
 }
 
 func SafeRemove(loc string) error {
-	cleanLoc := trimNonRootTrailingSeparators(loc)
+	cleanLoc, err := normalizeLocalDirTarget(loc)
+	if err != nil {
+		return err
+	}
 	info, err := os.Lstat(cleanLoc)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -109,7 +118,10 @@ func SafeRemove(loc string) error {
 }
 
 func setTransientFlag(loc string) error {
-	cleanLoc := trimNonRootTrailingSeparators(loc)
+	cleanLoc, err := normalizeLocalDirTarget(loc)
+	if err != nil {
+		return err
+	}
 	flag := filepath.Join(cleanLoc, transientFlag)
 	if info, err := os.Lstat(flag); err == nil && !info.Mode().IsRegular() {
 		return fmt.Errorf("transient flag %s is not a regular file", flag)

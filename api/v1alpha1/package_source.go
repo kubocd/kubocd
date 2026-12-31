@@ -496,8 +496,13 @@ func (t PreparedOCIRedirectTarget) MatchPrefix(oldPrefix string) (matched bool, 
 		return true, t.cleanRef
 	}
 	prefixHost, afterSlash, hasSlash := strings.Cut(cleanPrefix, "/")
+	lowerPrefixHost := lowercaseASCII(prefixHost)
 	normPrefixHost := normalizeEmittedOCIHost(prefixHost)
-	if !t.matchesPrefixHost(normPrefixHost) {
+	hostMatched := t.matchesPrefixHost(normPrefixHost)
+	if !hostMatched && !t.insecure && hasFluxIPv6PlainHTTPMarker(lowerPrefixHost) {
+		hostMatched = t.matchesPrefixHost(lowerPrefixHost)
+	}
+	if !hostMatched {
 		return false, ""
 	}
 	if hasSlash {
@@ -657,13 +662,26 @@ func MatchAllowedPackageSourceForTransport(repository string, insecure bool, all
 			targetRepo = canonRepoStrict
 			canonEntry = canonicalizeOCIHostWithOptions(normEntry, "443", false)
 		}
-		if strings.HasSuffix(canonEntry, "/") {
-			if strings.HasPrefix(targetRepo, canonEntry) {
-				return true
-			}
-		} else if targetRepo == canonEntry {
+		if matchAllowedCanonicalEntry(targetRepo, canonEntry) {
 			return true
+		}
+		if !insecure {
+			rawEntryStripped := StripOCIScheme(entry)
+			rawEntryHost, _, _ := strings.Cut(rawEntryStripped, "/")
+			if hasFluxIPv6PlainHTTPMarker(lowercaseASCII(rawEntryHost)) {
+				canonRawEntry := CanonicalizeOCIHostForTransport(rawEntryStripped, false)
+				if matchAllowedCanonicalEntry(canonRepo, canonRawEntry) {
+					return true
+				}
+			}
 		}
 	}
 	return false
+}
+
+func matchAllowedCanonicalEntry(targetRepo, canonEntry string) bool {
+	if strings.HasSuffix(canonEntry, "/") {
+		return strings.HasPrefix(targetRepo, canonEntry)
+	}
+	return targetRepo == canonEntry
 }

@@ -1346,4 +1346,47 @@ func TestBuildInputModelSortsWatchedConnectionsAndChartIndexHandlesC1ControlRune
 	if err := overLim.Validate(); err == nil {
 		t.Fatal("expected PackageLimits.Validate to reject ManifestSize > MaxYAMLDecodedBytes")
 	}
+
+	// MarshalYAMLBounded preserves errTooLarge even when compact JSON fits inside maxBytes
+	// and only the indented YAML stage exceeds maxBytes.
+	sentinelTooLarge := errors.New("custom yaml sentinel")
+	nestedYAML := map[string]interface{}{
+		"a": map[string]interface{}{
+			"b": map[string]interface{}{
+				"c": map[string]interface{}{
+					"d": map[string]interface{}{"e": "x"},
+				},
+			},
+		},
+	}
+	if _, err := misc.MarshalYAMLBounded(nestedYAML, 35, sentinelTooLarge); !errors.Is(err, sentinelTooLarge) {
+		t.Fatalf("expected sentinelTooLarge when YAML stage overflows 35 bytes (JSON=34, YAML=37), got %v", err)
+	}
+
+	// Derived child resource names exceeding DNS-1123 253-char bounds fail fatally with InvalidName
+	// rather than looping on retryable apiserver 422 errors.
+	longRel := &kv1alpha1.Release{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: strings.Repeat("r", 250)},
+	}
+	if rerr := ValidateReleaseSpecStatic(longRel); rerr == nil || !rerr.IsFatal() || rerr.GetEventReason() != "InvalidName" {
+		t.Fatalf("expected fatal InvalidName for 250-char Release name (kcd-<name> = 254), got %v", rerr)
+	}
+	rel249 := &kv1alpha1.Release{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: strings.Repeat("r", 249)},
+	}
+	if rerr := ValidateReleaseSpecStatic(rel249); rerr != nil {
+		t.Fatalf("249-char Release name (kcd-<name> = 253) should pass static validation: %v", rerr)
+	}
+	if err := ValidateReleaseDerivedPackageNames(
+		rel249,
+		&kubopackage.Package{Modules: []*kubopackage.Module{{Name: "hello"}}},
+	); err == nil {
+		t.Fatal("expected ValidateReleaseDerivedPackageNames to reject 255-char <release>-<module> HelmRelease name")
+	}
+	if err := ValidateReleaseDerivedPackageNames(
+		&kv1alpha1.Release{ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "demo"}},
+		&kubopackage.Package{Modules: []*kubopackage.Module{{Name: "app"}}},
+	); err != nil {
+		t.Fatalf("valid derived child names failed: %v", err)
+	}
 }
