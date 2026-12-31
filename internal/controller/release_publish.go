@@ -339,7 +339,7 @@ func (r *ReleaseReconciler) stageAndPublishPackage(
 		return nil, 0, NewReconcileError(fmt.Errorf("error while parsing status.yaml file: %w", err), true, "OCIImage")
 	}
 	pckContainer := &kubopackage.PckContainer{}
-	if err := pckContainer.SetPackage(pck, status, revision, r.ConfigStore, tmpl.PackageFunctions(r.AllowDNSLookups)); err != nil {
+	if err := pckContainer.SetPackage(pck, status, revision, r.opConfig(op), tmpl.PackageFunctions(r.AllowDNSLookups)); err != nil {
 		return nil, 0, NewReconcileError(fmt.Errorf("error while loading package from image: %w", err), true, "OCIImage")
 	}
 
@@ -417,16 +417,15 @@ func collectExpectedCharts(
 }
 
 func scaleArchiveBudget(base int64, mult int64, maxCap int64) int64 {
-	if base <= 0 {
+	if base <= 0 || mult <= 1 {
 		return base
 	}
+	var scaled int64
 	if base > math.MaxInt64/mult {
-		if maxCap > 0 {
-			return max(base, maxCap)
-		}
-		return math.MaxInt64 / 2
+		scaled = math.MaxInt64
+	} else {
+		scaled = base * mult
 	}
-	scaled := base * mult
 	if maxCap > 0 && scaled > maxCap {
 		return max(base, maxCap)
 	}
@@ -450,7 +449,7 @@ func (r *ReleaseReconciler) buildVerifiedChartIndex(
 		remaining.ContentSize = scaleArchiveBudget(perChartBase.ContentSize, 4, 0)
 		remaining.Entries = scaleArchiveBudget(perChartBase.Entries, 4, 1<<20)
 	}
-	maxMetaBytes := min(4*r.Fetcher.limits.ManifestSize, r.maxServerPublishedBytes())
+	maxMetaBytes := min(scaleArchiveBudget(r.Fetcher.limits.ManifestSize, 4, 0), r.maxServerPublishedBytes())
 	if maxMetaBytes <= 0 {
 		maxMetaBytes = 4 << 20
 	}
@@ -769,24 +768,43 @@ func collectUnprotectedPublishedDirs(releaseHRDir, incomingDigest string, extraP
 	return reclaimable
 }
 
+const servedRevisionReserveFileName = ".served-revision.reserve"
+
 // markServedRevisionAndPrune records revision as the actively served HelmRepository
 // digest in meta/<ns>/<rel>/served-revision.txt and prunes older digest directories
 // under publishMu so storage accounting and cleanup stay serialized. It skips
-// redundant writes on steady-state reconciles and aborts without pruning if writing
+// redundant writes on steady-state reconciles, re-verifies ChartStorageLimit under
+// publishMu before writing served-revision.txt, and aborts without pruning if writing
 // the served marker fails.
 func (r *ReleaseReconciler) markServedRevisionAndPrune(
 	releaseHRDir, releaseMetaDir, revision, keepDigest string,
 ) ReconcileError {
 	r.publishMu.Lock()
 	defer r.publishMu.Unlock()
+	reservePath := filepath.Join(releaseMetaDir, servedRevisionReserveFileName)
 	existing, err := os.ReadFile(filepath.Join(releaseMetaDir, servedRevisionFileName))
 	if err != nil || strings.TrimSpace(string(existing)) != revision {
 		if err := ensureTransientDir(releaseMetaDir); err != nil {
 			return NewReconcileError(fmt.Errorf("unable to prepare served revision marker: %w", err), false, "LocalFS")
 		}
+		if rmErr := os.Remove(reservePath); rmErr != nil && !os.IsNotExist(rmErr) {
+			return NewReconcileError(fmt.Errorf("unable to release served revision reservation: %w", rmErr), false, "LocalFS")
+		}
+		reclaimable := collectUnprotectedPublishedDirs(releaseHRDir, keepDigest)
+		if rerr := r.checkPublishedStorageBudget(nil, "", nil, nil, int64(len(revision))); rerr != nil {
+			if len(reclaimable) == 0 {
+				return rerr
+			}
+			pruneOldPublishedDirs(releaseHRDir, keepDigest)
+			if rerr2 := r.checkPublishedStorageBudget(nil, "", nil, nil, int64(len(revision))); rerr2 != nil {
+				return rerr2
+			}
+		}
 		if err := writeFileAtomic(releaseMetaDir, servedRevisionFileName, []byte(revision)); err != nil {
 			return NewReconcileError(fmt.Errorf("unable to store served revision marker: %w", err), false, "LocalFS")
 		}
+	} else {
+		_ = os.Remove(reservePath)
 	}
 	pruneOldPublishedDirs(releaseHRDir, keepDigest)
 	return nil
@@ -1091,6 +1109,9 @@ func (r *ReleaseReconciler) persistPackageMetadata(
 	}
 	if err := writeFileAtomic(releaseMetaDir, "revision.txt", []byte(revision)); err != nil {
 		return NewReconcileError(fmt.Errorf("unable to store revision marker: %w", err), false, "LocalFS")
+	}
+	if err := writeFileAtomic(releaseMetaDir, servedRevisionReserveFileName, make([]byte, len(revision))); err != nil {
+		return NewReconcileError(fmt.Errorf("unable to reserve served revision storage: %w", err), false, "LocalFS")
 	}
 	return nil
 }

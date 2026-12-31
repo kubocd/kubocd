@@ -19,6 +19,8 @@ package oci
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"kubocd/cmd/kubocd/cmd/tgz"
@@ -204,11 +206,23 @@ func dumpEntry(prefix string, mediaType string, value digest.Digest, op *Operati
 
 func chartOutputDirName(repoBase, imageTag string) string {
 	sanitizedTag := strings.NewReplacer(":", "-", "@", "-").Replace(imageTag)
-	name := fmt.Sprintf("%s-%s", repoBase, sanitizedTag)
-	if len(name) > misc.MaxSafePathSegmentLen {
-		name = strings.TrimRight(name[:misc.MaxSafePathSegmentLen], ".-")
+	rawName := fmt.Sprintf("%s-%s", repoBase, sanitizedTag)
+	trimmedName := strings.TrimRight(rawName, ".-")
+	if sanitizedTag == imageTag && trimmedName == rawName && len(rawName) <= misc.MaxSafePathSegmentLen {
+		return rawName
 	}
-	return name
+	sum := sha256.Sum256([]byte(repoBase + "\x00" + imageTag))
+	suffix := hex.EncodeToString(sum[:8])
+	maxPrefixLen := misc.MaxSafePathSegmentLen - 1 - len(suffix)
+	prefix := rawName
+	if len(prefix) > maxPrefixLen {
+		prefix = prefix[:maxPrefixLen]
+	}
+	prefix = strings.TrimRight(prefix, ".-")
+	if prefix == "" {
+		prefix = "chart"
+	}
+	return prefix + "-" + suffix
 }
 
 func blobName(value digest.Digest) (string, error) {

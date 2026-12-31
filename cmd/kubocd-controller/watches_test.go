@@ -219,7 +219,7 @@ func (f *failingIndexer) IndexField(_ context.Context, _ client.Object, field st
 }
 
 func TestAnIndexOfTheReleasesThatCannotBeCreatedIsReturned(t *testing.T) {
-	names := []string{watchedInputConnectionIndexOnRelease, contextIndexOnRelease}
+	names := []string{watchedInputConnectionIndexOnRelease, watchedInputContractIndexOnRelease, contextIndexOnRelease}
 	for _, name := range names {
 		err := indexReleases(&failingIndexer{failing: name}, true)
 		want := "could not create the index " + name + " of the Releases: unable to get the informer"
@@ -325,5 +325,76 @@ func TestTheIndexesOfTheClaimsHoldOnlyTheClaimsThatNameAConnection(t *testing.T)
 		if got := indexer[index](toProvisioner); len(got) != 0 {
 			t.Errorf("%s of a claim on a provisioner: got %q, want nothing", index, got)
 		}
+	}
+}
+
+func TestFindReleaseFromWatchedInputConnectionWakesContractWatchers(t *testing.T) {
+	indexer := recordingIndexer{}
+	if err := indexReleases(indexer, true); err != nil {
+		t.Fatal(err)
+	}
+	rel := &kubocdv1alpha1.Release{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "consumer"},
+		Status: kubocdv1alpha1.ReleaseStatus{
+			WatchedInputConnections: []kubocdv1alpha1.InputConnectionReference{
+				{Kind: kubocdv1alpha1.KindClusterContract, Namespace: "apps", Name: "postgres-v1"},
+				{Kind: kubocdv1alpha1.KindConnection, Namespace: "apps", Name: "existing-pg"},
+			},
+		},
+	}
+	if got := indexer[watchedInputContractIndexOnRelease](rel); !slices.Equal(got, []string{"apps:postgres-v1"}) {
+		t.Fatalf("contract index extracted %v, want [apps:postgres-v1]", got)
+	}
+	if got := indexer[watchedInputConnectionIndexOnRelease](rel); !slices.Equal(got, []string{"apps:existing-pg"}) {
+		t.Fatalf("connection index extracted %v, want [apps:existing-pg]", got)
+	}
+
+	scheme := runtime.NewScheme()
+	if err := kubocdv1alpha1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	cl := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithObjects(rel).
+		WithIndex(
+			&kubocdv1alpha1.Release{},
+			watchedInputConnectionIndexOnRelease,
+			indexer[watchedInputConnectionIndexOnRelease],
+		).
+		WithIndex(
+			&kubocdv1alpha1.Release{},
+			watchedInputContractIndexOnRelease,
+			indexer[watchedInputContractIndexOnRelease],
+		).
+		Build()
+
+	mapper := findReleaseFromWatchedInputConnection(cl, logr.Discard())
+	// A newly created Connection for postgres-v1 in "apps" wakes consumer even if its name is unseen.
+	newConn := &kubocdv1alpha1.Connection{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "brand-new-pg"},
+		Spec:       kubocdv1alpha1.ConnectionSpec{Contract: "postgres-v1"},
+	}
+	reqs := mapper(context.Background(), newConn)
+	wantReq := reconcile.Request{
+		NamespacedName: types.NamespacedName{Namespace: "apps", Name: "consumer"},
+	}
+	if len(reqs) != 1 || reqs[0] != wantReq {
+		t.Fatalf("new contract Connection mapped to %v, want [apps/consumer]", reqs)
+	}
+	// An update to existing-pg (matching both connection and contract indexes) is deduplicated to 1 request.
+	dupConn := &kubocdv1alpha1.Connection{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "existing-pg"},
+		Spec:       kubocdv1alpha1.ConnectionSpec{Contract: "postgres-v1"},
+	}
+	if reqsDup := mapper(context.Background(), dupConn); len(reqsDup) != 1 {
+		t.Fatalf("expected deduplicated reconcile request, got %v", reqsDup)
+	}
+	// A Connection in another namespace does not wake apps/consumer.
+	otherNSConn := &kubocdv1alpha1.Connection{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "other", Name: "brand-new-pg"},
+		Spec:       kubocdv1alpha1.ConnectionSpec{Contract: "postgres-v1"},
+	}
+	if reqsOther := mapper(context.Background(), otherNSConn); len(reqsOther) != 0 {
+		t.Fatalf("foreign namespace contract Connection mapped to %v, want empty", reqsOther)
 	}
 }

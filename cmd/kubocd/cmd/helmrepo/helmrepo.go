@@ -90,6 +90,42 @@ func hasAmbiguousAtOutsideUserinfo(u *url.URL) bool {
 	return !strings.Contains(host, ".")
 }
 
+// hasInvalidAtInDownloadURL checks whether a download URL carries an invalid or
+// ambiguous '@' outside userinfo. Credential-free download URLs (u.User == nil)
+// may legitimately carry '@' in a non-empty path even on short dotless internal
+// DNS service names (for example https://charts/packages/app@1.0.0/demo.tgz).
+func hasInvalidAtInDownloadURL(u *url.URL) bool {
+	if u == nil {
+		return true
+	}
+	clone := *u
+	clone.User = nil
+	if !strings.Contains(clone.String(), "@") {
+		return false
+	}
+	if u.User != nil {
+		return true
+	}
+	if u.Opaque != "" || u.Path == "" || u.Hostname() == "" ||
+		strings.Contains(u.Host, "@") ||
+		strings.Contains(u.RawQuery, "@") ||
+		strings.Contains(u.Fragment, "@") || strings.Contains(u.RawFragment, "@") {
+		return true
+	}
+	return false
+}
+
+func requireHelmRepoCredentialTLS(u *url.URL, allowInsecure bool) error {
+	if u == nil || (u.User == nil && u.RawQuery == "") {
+		return nil
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != schemeHTTPS && (!allowInsecure || scheme != schemeHTTP) {
+		return errInsecureHelmRepoCredentials
+	}
+	return nil
+}
+
 func redactURL(raw string) string {
 	u, err := url.Parse(raw)
 	if err != nil || u.Scheme == "" || u.Host == "" || hasAmbiguousAtOutsideUserinfo(u) {
@@ -121,11 +157,8 @@ func sanitizeHelmRepoURL(raw string, allowInsecure bool) (string, *helmRepoCrede
 		u.ForceQuery = false
 		return u.String(), nil, nil
 	}
-	if u.User != nil {
-		scheme := strings.ToLower(u.Scheme)
-		if scheme != schemeHTTPS && (!allowInsecure || scheme != schemeHTTP) {
-			return "", nil, errInsecureHelmRepoCredentials
-		}
+	if err := requireHelmRepoCredentialTLS(u, allowInsecure); err != nil {
+		return "", nil, err
 	}
 	originURL := &url.URL{Scheme: u.Scheme, Host: u.Host}
 	if !oci.SameOrigin(originURL, originURL) {
@@ -149,20 +182,18 @@ type boundedHTTPGetter struct {
 	maxBytes      int64
 	creds         *helmRepoCredentials
 	allowInsecure bool
+	transport     http.RoundTripper
 }
 
 func (g *boundedHTTPGetter) Get(href string, _ ...getter.Option) (*bytes.Buffer, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), g.timeout)
 	defer cancel()
 	parsedHref, err := url.Parse(href)
-	if err != nil || hasAmbiguousAtOutsideUserinfo(parsedHref) {
+	if err != nil || hasInvalidAtInDownloadURL(parsedHref) {
 		return nil, errors.New("failed to prepare request for <redacted-url>")
 	}
-	if parsedHref.User != nil {
-		scheme := strings.ToLower(parsedHref.Scheme)
-		if scheme != schemeHTTPS && (!g.allowInsecure || scheme != schemeHTTP) {
-			return nil, errInsecureHelmRepoCredentials
-		}
+	if err := requireHelmRepoCredentialTLS(parsedHref, g.allowInsecure); err != nil {
+		return nil, err
 	}
 	sameOrigin := g.creds != nil && oci.SameOrigin(parsedHref, g.creds.origin)
 	if sameOrigin && g.creds.rawQuery != "" {
@@ -172,11 +203,14 @@ func (g *boundedHTTPGetter) Get(href string, _ ...getter.Option) (*bytes.Buffer,
 			parsedHref.RawQuery = parsedHref.RawQuery + "&" + g.creds.rawQuery
 		}
 	}
+	if err := requireHelmRepoCredentialTLS(parsedHref, g.allowInsecure); err != nil {
+		return nil, err
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, parsedHref.String(), nil)
 	if err != nil {
 		return nil, fmt.Errorf("failed to prepare request for %s", redactURL(href))
 	}
-	sentAuth := parsedHref.User != nil
+	sentAuth := parsedHref.User != nil || parsedHref.RawQuery != ""
 	if sameOrigin {
 		if g.creds.hasBasicAuth {
 			req.SetBasicAuth(g.creds.username, g.creds.password)
@@ -188,10 +222,17 @@ func (g *boundedHTTPGetter) Get(href string, _ ...getter.Option) (*bytes.Buffer,
 	}
 	client := &http.Client{
 		Timeout:       g.timeout,
+		Transport:     g.transport,
 		CheckRedirect: g.redirectPolicy(sentAuth),
 	}
 	resp, err := client.Do(req)
 	if err != nil {
+		if errors.Is(err, errInsecureHelmRepoCredentials) {
+			return nil, errInsecureHelmRepoCredentials
+		}
+		if hasAmbiguousAtOutsideUserinfo(parsedHref) {
+			return nil, errors.New("failed to fetch <redacted-url>")
+		}
 		var urlErr *url.Error
 		if errors.As(err, &urlErr) {
 			return nil, fmt.Errorf("failed to fetch %s: %w", redactURL(href), urlErr.Err)
@@ -655,8 +696,13 @@ func dumpFetchedChartAt(work misc.RootedDir, name string, _ *chart.Chart, op *Op
 	if err != nil {
 		return err
 	}
-	fmt.Printf("\nChart: %s:%s\n\n---------------------- Chart.yaml:\n%s\n\n-------------------- content:\n%s\n",
-		metadata.Name, metadata.Version, misc.Any2Yaml(metadata), tarList)
+	fmt.Printf(
+		"\nChart: %s:%s\n\n---------------------- Chart.yaml:\n%s\n\n-------------------- content:\n%s\n",
+		misc.SanitizePrintableText(metadata.Name),
+		misc.SanitizePrintableText(metadata.Version),
+		misc.Any2Yaml(metadata),
+		tarList,
+	)
 	if op.Chart && op.Output != "" {
 		if err := dumpChartAt(work, name, op); err != nil {
 			return err

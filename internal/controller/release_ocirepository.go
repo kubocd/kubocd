@@ -252,13 +252,14 @@ func PopulateOciRepository(
 	ociRepository *sourcev1.OCIRepository,
 	release *kv1alpha1.Release,
 	mediaType, ociOperation string,
-	configStore configstore.ConfigStore,
+	configStore configstore.Configuration,
 	options OCIRepositoryOptions,
 ) error {
 	if err := ValidateExecutionIdentity(options.ExecutionIdentity); err != nil {
 		return err
 	}
-	normRepo, packageRedirectSpec, newUrl, err := resolvePackageRedirect(release, configStore)
+	cfg := configstore.Snapshot(configStore)
+	normRepo, packageRedirectSpec, newUrl, err := resolvePackageRedirect(release, cfg)
 	if err != nil {
 		return err
 	}
@@ -328,7 +329,7 @@ func PopulateOciRepository(
 	}
 	if options.RestrictPackageSources {
 		finalRepo := strings.TrimPrefix(candidate.URL, "oci://")
-		if configStore == nil || !configStore.IsPackageSourceAllowedForTransport(finalRepo, candidate.Insecure) {
+		if cfg == nil || !cfg.IsPackageSourceAllowedForTransport(finalRepo, candidate.Insecure) {
 			return errPackageSourceNotAllowed
 		}
 	}
@@ -341,7 +342,7 @@ func PopulateOciRepository(
 }
 
 func resolvePackageRedirect(
-	release *kv1alpha1.Release, store configstore.ConfigStore,
+	release *kv1alpha1.Release, store configstore.Configuration,
 ) (normRepo string, redirectSpec *kv1alpha1.PackageRedirectSpec, newUrl string, err error) {
 	normRepo, err = kv1alpha1.NormalizePackageSource(release.Spec.Package.Repository)
 	if err != nil {
@@ -381,9 +382,9 @@ func parseRedirectTarget(newUrl string) (normRepo, tag, digest string, err error
 // target repository, transport (Insecure), tag, and digest (with no competing SemVer selector)
 // before exempting redirect-granted transport, provider, or insecure settings during early sanitization.
 func redirectAppliesToExisting(
-	release *kv1alpha1.Release, store configstore.ConfigStore, existing *sourcev1.OCIRepository,
+	release *kv1alpha1.Release, store configstore.Configuration, existing *sourcev1.OCIRepository,
 ) (matched *kv1alpha1.PackageRedirectSpec, activeRedirectDisallowsInsecure bool) {
-	_, redirectSpec, newUrl, err := resolvePackageRedirect(release, store)
+	_, redirectSpec, newUrl, err := resolvePackageRedirect(release, configstore.Snapshot(store))
 	if err != nil || redirectSpec == nil {
 		return nil, false
 	}
@@ -459,26 +460,27 @@ func shouldClearCustomTransportRef(
 
 func isExistingSourceDisallowed(
 	opts OCIRepositoryOptions,
-	store configstore.ConfigStore,
+	store configstore.Configuration,
 	existing *sourcev1.OCIRepository,
 	clearInsecure bool,
 ) bool {
 	if !opts.RestrictPackageSources {
 		return false
 	}
-	if store == nil {
+	cfg := configstore.Snapshot(store)
+	if cfg == nil {
 		return true
 	}
 	repo := kv1alpha1.StripOCIScheme(existing.Spec.URL)
-	if !store.IsPackageSourceAllowedForTransport(repo, existing.Spec.Insecure) {
+	if !cfg.IsPackageSourceAllowedForTransport(repo, existing.Spec.Insecure) {
 		return true
 	}
-	return clearInsecure && !store.IsPackageSourceAllowedForTransport(repo, existing.Spec.Insecure && !clearInsecure)
+	return clearInsecure && !cfg.IsPackageSourceAllowedForTransport(repo, existing.Spec.Insecure && !clearInsecure)
 }
 
 func evaluateOciSanitization(
 	opts OCIRepositoryOptions,
-	store configstore.ConfigStore,
+	store configstore.Configuration,
 	existing *sourcev1.OCIRepository,
 	redirectSpec *kv1alpha1.PackageRedirectSpec,
 	activeRedirectDisallowsInsecure bool,
@@ -527,12 +529,19 @@ func evaluateOciSanitization(
 // Release-controlled OCIRepository whenever its stored spec violates current platform policy
 // or populateErr indicates a rejected transport, provider, or package source.
 func (r *ReleaseReconciler) sanitizeDisallowedOciRepository(op *releaseOperation, existing *sourcev1.OCIRepository, populateErr error) error {
+	return r.sanitizeDisallowedOciRepositoryWithConfig(op, r.opConfig(op), existing, populateErr)
+}
+
+func (r *ReleaseReconciler) sanitizeDisallowedOciRepositoryWithConfig(
+	op *releaseOperation, cfg configstore.Configuration, existing *sourcev1.OCIRepository, populateErr error,
+) error {
 	if !metav1.IsControlledBy(existing, op.release) || !existing.DeletionTimestamp.IsZero() {
 		return nil
 	}
-	redirectSpec, activeRedirectDisallowsInsecure := redirectAppliesToExisting(op.release, r.ConfigStore, existing)
+	snap := configstore.Snapshot(cfg)
+	redirectSpec, activeRedirectDisallowsInsecure := redirectAppliesToExisting(op.release, snap, existing)
 	act := evaluateOciSanitization(
-		r.OCIRepositoryOptions, r.ConfigStore, existing, redirectSpec, activeRedirectDisallowsInsecure, populateErr)
+		r.OCIRepositoryOptions, snap, existing, redirectSpec, activeRedirectDisallowsInsecure, populateErr)
 	if !act.needed() {
 		return nil
 	}
@@ -665,7 +674,7 @@ func (r *ReleaseReconciler) createOciRepository(op *releaseOperation, mediaType 
 	ociRepository := &sourcev1.OCIRepository{}
 	ociRepository.SetName(op.ociRepositoryName)
 	ociRepository.SetNamespace(op.release.Namespace)
-	err := PopulateOciRepository(ociRepository, op.release, mediaType, ociOperation, r.ConfigStore, r.OCIRepositoryOptions)
+	err := PopulateOciRepository(ociRepository, op.release, mediaType, ociOperation, r.opConfig(op), r.OCIRepositoryOptions)
 	if err != nil {
 		return fmt.Errorf("error while creating associated OCIRepository '%s': %w", op.ociRepositoryName, err)
 	}
@@ -687,9 +696,10 @@ func (r *ReleaseReconciler) patchOciRepository(op *releaseOperation, ociReposito
 	existing := ociRepository.DeepCopy()
 	patch := mergeFromWithUID(ociRepository)
 	opts := r.OCIRepositoryOptions
-	err := PopulateOciRepository(ociRepository, op.release, mediaType, ociOperation, r.ConfigStore, opts)
+	cfg := r.opConfig(op)
+	err := PopulateOciRepository(ociRepository, op.release, mediaType, ociOperation, cfg, opts)
 	if err != nil {
-		if repairErr := r.sanitizeDisallowedOciRepository(op, existing, err); repairErr != nil {
+		if repairErr := r.sanitizeDisallowedOciRepositoryWithConfig(op, cfg, existing, err); repairErr != nil {
 			return false, repairErr
 		}
 		return false, fmt.Errorf("error while patching OCIRepository '%s': %w", ociRepository.Name, err)

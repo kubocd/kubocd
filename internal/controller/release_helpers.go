@@ -42,7 +42,7 @@ import (
 func HandleParameters(
 	release *kv1alpha1.Release,
 	kcontext map[string]interface{},
-	configStore configstore.ConfigStore,
+	configStore configstore.Configuration,
 	pckContainer *kubopackage.PckContainer,
 ) (map[string]interface{}, error) {
 	return HandleParametersWithOptions(release, kcontext, configStore, pckContainer, true)
@@ -51,10 +51,11 @@ func HandleParameters(
 func HandleParametersWithOptions(
 	release *kv1alpha1.Release,
 	kcontext map[string]interface{},
-	configStore configstore.ConfigStore,
+	configStore configstore.Configuration,
 	pckContainer *kubopackage.PckContainer,
 	withholdUserMessages bool,
 ) (map[string]interface{}, error) {
+	configStore = configstore.Snapshot(configStore)
 	var raw []byte
 	if release.Spec.Parameters != nil {
 		raw = release.Spec.Parameters.Raw
@@ -101,7 +102,8 @@ func HandleParametersWithOptions(
 const MaxReleaseContexts = 256
 
 // ComputeContext is aimed to be called by this reconciler, but also by the render CLI command
-func ComputeContext(ctx context.Context, k8sClient client.Client, release *kv1alpha1.Release, store configstore.ConfigStore, defaultContext map[string]interface{}) (map[string]interface{}, []kv1alpha1.NamespacedName, ReconcileError) {
+func ComputeContext(ctx context.Context, k8sClient client.Client, release *kv1alpha1.Release, store configstore.Configuration, defaultContext map[string]interface{}) (map[string]interface{}, []kv1alpha1.NamespacedName, ReconcileError) {
+	store = configstore.Snapshot(store)
 	if len(release.Spec.Contexts) > MaxReleaseContexts {
 		return nil, nil, NewReconcileError(fmt.Errorf("spec.contexts exceeds maximum of %d entries", MaxReleaseContexts), true, "TooManyContexts")
 	}
@@ -219,7 +221,8 @@ func clampMinInterval(d metav1.Duration) metav1.Duration {
 }
 
 // GroomRelease is aimed to be called by this reconciler, but also by the render CLI command
-func GroomRelease(release *kv1alpha1.Release, logger logr.Logger, configStore configstore.ConfigStore) {
+func GroomRelease(release *kv1alpha1.Release, logger logr.Logger, configStore configstore.Configuration) {
+	configStore = configstore.Snapshot(configStore)
 	if release.Spec.TargetNamespace == "" {
 		release.Spec.TargetNamespace = release.Namespace
 	}
@@ -240,7 +243,11 @@ func GroomRelease(release *kv1alpha1.Release, logger logr.Logger, configStore co
 		release.Spec.Debug = &kv1alpha1.ReleaseDebug{}
 	}
 	if release.Spec.Package.Interval.Duration <= 0 {
-		release.Spec.Package.Interval = kv1alpha1.NewDuration(configStore.GetDefaultPackageInterval())
+		if configStore != nil {
+			release.Spec.Package.Interval = kv1alpha1.NewDuration(configStore.GetDefaultPackageInterval())
+		} else {
+			release.Spec.Package.Interval = kv1alpha1.NewDuration(MinReconcileInterval)
+		}
 	} else if release.Spec.Package.Interval.Duration < MinReconcileInterval {
 		release.Spec.Package.Interval = kv1alpha1.NewDuration(MinReconcileInterval)
 	}
@@ -260,7 +267,12 @@ var errReleaseModel = errors.New("could not build the model of the templates: th
 // BuildModel builds the data given to the templates of a Release and of its
 // package, without the inputs.
 func BuildModel(context map[string]interface{}, parameters map[string]interface{}, release *kv1alpha1.Release,
-	store configstore.ConfigStore) (map[string]interface{}, error) {
+	store configstore.Configuration) (map[string]interface{}, error) {
+	store = configstore.Snapshot(store)
+	var imageRedirects []*kv1alpha1.ImageRedirectSpec
+	if store != nil {
+		imageRedirects = store.GetImageRedirects()
+	}
 	releaseObj := release
 	if release != nil && len(release.ManagedFields) > 0 {
 		copied := *release
@@ -275,7 +287,7 @@ func BuildModel(context map[string]interface{}, parameters map[string]interface{
 		"Context":              context,
 		"Parameters":           parameters,
 		"Release":              releaseMap,
-		tmpl.ImageRedirectsKey: tmpl.ImageRedirectTable(store.GetImageRedirects()),
+		tmpl.ImageRedirectsKey: tmpl.ImageRedirectTable(imageRedirects),
 	}
 	return model, nil
 }

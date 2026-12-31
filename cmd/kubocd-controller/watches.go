@@ -70,6 +70,7 @@ func releaseController(mgr ctrl.Manager, reconciler reconcile.Reconciler, config
 // below read.
 const (
 	watchedInputConnectionIndexOnRelease = "watchedInputConnectionIndexOnRelease"
+	watchedInputContractIndexOnRelease   = "watchedInputContractIndexOnRelease"
 	contextIndexOnRelease                = "contextIndexOnRelease"
 	parentIndexOnChild                   = "parentIndexOnChild"
 )
@@ -84,7 +85,7 @@ func indexReleases(indexer client.FieldIndexer, connectionsGate bool) error {
 		name    string
 		extract client.IndexerFunc
 	}
-	indexes := make([]releaseIndex, 0, 2)
+	indexes := make([]releaseIndex, 0, 3)
 	if connectionsGate {
 		// Releases by input Connections
 		indexes = append(indexes, releaseIndex{watchedInputConnectionIndexOnRelease, func(rawObj client.Object) []string {
@@ -96,6 +97,17 @@ func indexReleases(indexer client.FieldIndexer, connectionsGate bool) error {
 				}
 			}
 			return connections
+		}})
+		// Releases by watched input Contracts (contract discovery and releaseRef lookups)
+		indexes = append(indexes, releaseIndex{watchedInputContractIndexOnRelease, func(rawObj client.Object) []string {
+			release := rawObj.(*kubocdv1alpha1.Release)
+			contracts := make([]string, 0, len(release.Status.WatchedInputConnections))
+			for _, ref := range release.Status.WatchedInputConnections {
+				if ref.Kind == kubocdv1alpha1.KindClusterContract {
+					contracts = append(contracts, fmt.Sprintf("%s:%s", ref.Namespace, ref.Name))
+				}
+			}
+			return contracts
 		}})
 	}
 	// Releases by the Contexts of their spec
@@ -215,13 +227,19 @@ func findClaimFromContract(reader client.Reader, logger logr.Logger) handler.Map
 }
 
 // findReleaseFromWatchedInputConnection maps a Connection to the Releases that
-// watch it as an input.
+// watch it explicitly or watch its (namespace, contract) dynamically.
 func findReleaseFromWatchedInputConnection(reader client.Reader, logger logr.Logger) handler.MapFunc {
+	const msg = "findReleaseFromWatchedInputConnection(): Unable to find Connection bindings"
 	return func(ctx context.Context, connection client.Object) []reconcile.Request {
 		key := fmt.Sprintf("%s:%s", connection.GetNamespace(), connection.GetName())
-		return requestsFromList(ctx, reader, logger, &kubocdv1alpha1.ReleaseList{},
-			"findReleaseFromWatchedInputConnection(): Unable to find Connection bindings",
+		requests := requestsFromList(ctx, reader, logger, &kubocdv1alpha1.ReleaseList{}, msg,
 			selecting(watchedInputConnectionIndexOnRelease, key))
+		if conn, ok := connection.(*kubocdv1alpha1.Connection); ok && conn.Spec.Contract != "" {
+			contractKey := fmt.Sprintf("%s:%s", conn.GetNamespace(), conn.Spec.Contract)
+			requests = append(requests, requestsFromList(ctx, reader, logger, &kubocdv1alpha1.ReleaseList{}, msg,
+				selecting(watchedInputContractIndexOnRelease, contractKey))...)
+		}
+		return uniqueRequests(requests)
 	}
 }
 

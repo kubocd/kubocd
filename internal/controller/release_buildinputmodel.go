@@ -29,6 +29,12 @@ const (
 	// MaxConnectionEvalBytes caps cumulative raw candidate Connection.spec.values bytes
 	// validated during eligibility checks in one BuildInputModel pass.
 	MaxConnectionEvalBytes = 4 * MaxConnectionValuesBytes
+	// MaxMaterializedInputBytes caps cumulative merged input values (including cloned
+	// ClusterContract defaults and InputListModel occurrences) materialized in memory.
+	MaxMaterializedInputBytes = MaxConnectionValuesBytes
+	// MaxMaterializedInputNodes caps cumulative merged input nodes (including cloned
+	// ClusterContract defaults and InputListModel occurrences) materialized in memory.
+	MaxMaterializedInputNodes = MaxCRDJSONNodes
 )
 
 type connectionEligibilityKey struct {
@@ -40,7 +46,10 @@ type connectionEligibilityKey struct {
 
 type connectionEligibilityEntry struct {
 	eligible      bool
+	contract      *kv1alpha1.ClusterContract
 	defaultValues map[string]interface{}
+	defaultBytes  int
+	defaultNodes  int
 }
 
 type BuildInputModelResult struct {
@@ -54,12 +63,42 @@ type BuildInputModelResult struct {
 	EffectiveInputConnections []kv1alpha1.InputConnectionReference `json:"effectiveInputConnections"`
 	// A list of missing (unmanaged) connection, to be set in status for human display
 	Messages []string
+	// ClaimMessages records bound Claim targets whose live Connection no longer satisfies
+	// the Claim requirements during resolution so Release waits in WAIT_CLAIMS.
+	ClaimMessages []string
 
-	decodedValueBytes int
-	evalValueBytes    int
-	watchedSet        map[kv1alpha1.InputConnectionReference]struct{}
-	eligibleCache     map[connectionEligibilityKey]connectionEligibilityEntry
-	evalCount         int
+	decodedValueBytes    int
+	evalValueBytes       int
+	materializedBytes    int
+	materializedNodes    int
+	watchedConnCount     int
+	watchedContractCount int
+	watchedSet           map[kv1alpha1.InputConnectionReference]struct{}
+	eligibleCache        map[connectionEligibilityKey]connectionEligibilityEntry
+	evalCount            int
+	conditionLimits      *ConditionLimits
+}
+
+func (r *BuildInputModelResult) limits() ConditionLimits {
+	if r != nil && r.conditionLimits != nil {
+		return *r.conditionLimits
+	}
+	return DefaultConditionLimits
+}
+
+func (r *BuildInputModelResult) chargeMaterialized(idx, addBytes, addNodes int) ReconcileError {
+	if r == nil {
+		return nil
+	}
+	if addBytes > MaxMaterializedInputBytes-r.materializedBytes || addNodes > MaxMaterializedInputNodes-r.materializedNodes {
+		return NewReconcileError(
+			fmt.Errorf("input#%d: materialized connection values exceed maximum budget of %d bytes / %d nodes",
+				idx+1, MaxMaterializedInputBytes, MaxMaterializedInputNodes),
+			true, "InputTooLarge")
+	}
+	r.materializedBytes += addBytes
+	r.materializedNodes += addNodes
+	return nil
 }
 
 func (r *BuildInputModelResult) addWatchedInputConnection(idx int, ref kv1alpha1.InputConnectionReference) ReconcileError {
@@ -69,19 +108,40 @@ func (r *BuildInputModelResult) addWatchedInputConnection(idx int, ref kv1alpha1
 	if _, exists := r.watchedSet[ref]; exists {
 		return nil
 	}
-	if len(r.WatchedInputConnections) >= MaxWatchedInputConnections {
-		return NewReconcileError(
-			fmt.Errorf("input#%d: watched input connections exceed maximum of %d entries", idx+1, MaxWatchedInputConnections),
-			true, "InputTooLarge")
+	if ref.Kind == kv1alpha1.KindClusterContract {
+		if r.watchedContractCount >= MaxWatchedInputConnections {
+			return NewReconcileError(
+				fmt.Errorf("input#%d: watched input contracts exceed maximum of %d entries", idx+1, MaxWatchedInputConnections),
+				true, "InputTooLarge")
+		}
+		r.watchedContractCount++
+	} else {
+		if r.watchedConnCount >= MaxWatchedInputConnections {
+			return NewReconcileError(
+				fmt.Errorf("input#%d: watched input connections exceed maximum of %d entries", idx+1, MaxWatchedInputConnections),
+				true, "InputTooLarge")
+		}
+		r.watchedConnCount++
 	}
 	r.watchedSet[ref] = struct{}{}
 	r.WatchedInputConnections = append(r.WatchedInputConnections, ref)
 	return nil
 }
 
+func (r *BuildInputModelResult) addWatchedInputContract(idx int, namespace, contract string) ReconcileError {
+	if namespace == "" || contract == "" {
+		return nil
+	}
+	return r.addWatchedInputConnection(idx, kv1alpha1.InputConnectionReference{
+		Kind:      kv1alpha1.KindClusterContract,
+		Namespace: namespace,
+		Name:      contract,
+	})
+}
+
 func (r *BuildInputModelResult) checkEligible(
 	ctx context.Context, helper BuildInputModelHelper, consumerNamespace string, idx int, connection *kv1alpha1.Connection,
-) (bool, map[string]interface{}, ReconcileError) {
+) (connectionEligibilityEntry, ReconcileError) {
 	if r.eligibleCache == nil {
 		r.eligibleCache = make(map[connectionEligibilityKey]connectionEligibilityEntry)
 	}
@@ -92,10 +152,10 @@ func (r *BuildInputModelResult) checkEligible(
 		generation:      connection.Generation,
 	}
 	if entry, ok := r.eligibleCache[key]; ok {
-		return entry.eligible, entry.defaultValues, nil
+		return entry, nil
 	}
 	if r.evalCount >= MaxConnectionEvaluations {
-		return false, nil, NewReconcileError(
+		return connectionEligibilityEntry{}, NewReconcileError(
 			fmt.Errorf("input#%d: candidate connection evaluations exceed maximum of %d", idx+1, MaxConnectionEvaluations),
 			true, "InputTooLarge")
 	}
@@ -103,28 +163,53 @@ func (r *BuildInputModelResult) checkEligible(
 	if connection.IsReady() {
 		if raw := connection.GetValuesRaw(); raw != nil {
 			if len(raw) > MaxConnectionEvalBytes-r.evalValueBytes {
-				return false, nil, NewReconcileError(
+				return connectionEligibilityEntry{}, NewReconcileError(
 					fmt.Errorf("input#%d: candidate connection values exceed maximum evaluation budget of %d bytes", idx+1, MaxConnectionEvalBytes),
 					true, "InputTooLarge")
 			}
 			r.evalValueBytes += len(raw)
 		}
 	}
-	eligible, defaults, err := isConnectionEligible(ctx, helper, consumerNamespace, connection)
+	eligible, contract, defaults, err := isConnectionEligibleWithContract(ctx, helper, consumerNamespace, connection)
 	if err != nil {
-		return false, nil, NewReconcileError(fmt.Errorf("input#%d: %w", idx+1, err), false, "")
+		return connectionEligibilityEntry{}, NewReconcileError(fmt.Errorf("input#%d: %w", idx+1, err), false, "")
 	}
-	r.eligibleCache[key] = connectionEligibilityEntry{
+	var defBytes, defNodes int
+	if eligible && len(defaults) > 0 {
+		var withinBounds bool
+		defBytes, defNodes, withinBounds = measurePlainValueBounds(defaults, MaxMaterializedInputBytes, MaxMaterializedInputNodes)
+		if !withinBounds {
+			return connectionEligibilityEntry{}, NewReconcileError(
+				fmt.Errorf("input#%d: contract default values exceed maximum budget of %d bytes / %d nodes",
+					idx+1, MaxMaterializedInputBytes, MaxMaterializedInputNodes),
+				true, "InputTooLarge")
+		}
+	}
+	entry := connectionEligibilityEntry{
 		eligible:      eligible,
+		contract:      contract,
 		defaultValues: defaults,
+		defaultBytes:  defBytes,
+		defaultNodes:  defNodes,
 	}
-	return eligible, defaults, nil
+	r.eligibleCache[key] = entry
+	return entry, nil
 }
 
 // BuildInputModel builds '.Inputs' in the data model for rendering values.
 // Cross-namespace consumption is restricted to explicit connectionRef inputs
 // authorized by Connection.spec.allowedNamespaces and governed by a live ClusterContract.
 func BuildInputModel(ctx context.Context, helper BuildInputModelHelper, consumerNamespace string, inputs []*kubopackage.InputRendered) (*BuildInputModelResult, ReconcileError) {
+	return BuildInputModelWithLimits(ctx, helper, consumerNamespace, inputs, nil)
+}
+
+func BuildInputModelWithLimits(
+	ctx context.Context,
+	helper BuildInputModelHelper,
+	consumerNamespace string,
+	inputs []*kubopackage.InputRendered,
+	conditionLimits *ConditionLimits,
+) (*BuildInputModelResult, ReconcileError) {
 	if len(inputs) > MaxWatchedInputConnections {
 		return nil, NewReconcileError(
 			fmt.Errorf("package inputs exceed maximum of %d entries", MaxWatchedInputConnections),
@@ -138,6 +223,7 @@ func BuildInputModel(ctx context.Context, helper BuildInputModelHelper, consumer
 		Messages:                  make([]string, 0, len(inputs)),
 		watchedSet:                make(map[kv1alpha1.InputConnectionReference]struct{}, len(inputs)),
 		eligibleCache:             make(map[connectionEligibilityKey]connectionEligibilityEntry),
+		conditionLimits:           conditionLimits,
 	}
 	for idx, input := range inputs {
 		if input.ConnectionRef.Name != "" {
@@ -217,6 +303,9 @@ func bimHandleReleaseRef(ctx context.Context, idx int, consumerNamespace string,
 	if ns != consumerNamespace {
 		return NewReconcileError(fmt.Errorf("input#%d: %w: cross-namespace releaseRef is not allowed", idx+1, kubopackage.ErrNamespaceBoundary), true, "NamespaceBoundary")
 	}
+	if rerr := resultCollector.addWatchedInputContract(idx, ns, input.Contract); rerr != nil {
+		return rerr
+	}
 	targetRelease := &kv1alpha1.Release{}
 	if err := helper.Get(ctx, types.NamespacedName{Namespace: ns, Name: input.ReleaseRef.Name}, targetRelease); err != nil {
 		if k8serrors.IsNotFound(err) {
@@ -243,6 +332,9 @@ func bimHandleContractConnection(ctx context.Context, idx int, consumerNamespace
 	if ns != consumerNamespace {
 		return NewReconcileError(fmt.Errorf("input#%d: %w: cross-namespace contract discovery is not allowed", idx+1, kubopackage.ErrNamespaceBoundary), true, "NamespaceBoundary")
 	}
+	if rerr := resultCollector.addWatchedInputContract(idx, ns, input.Contract); rerr != nil {
+		return rerr
+	}
 	cnx, err := helper.FindConnectionsFromContract(ctx, ns, input.Contract)
 	if err != nil {
 		return listError(idx, kv1alpha1.KindConnection, err)
@@ -254,39 +346,72 @@ func bimHandleContractConnection(ctx context.Context, idx int, consumerNamespace
 	return bimFilterConnection(ctx, helper, consumerNamespace, candidates, idx, input, resultCollector)
 }
 
-// isConnectionEligible checks whether connection is ready for consumerNamespace
-// and returns the cached ClusterContract schema defaults when governed by a contract.
+// isConnectionEligibleWithContract checks whether connection is ready for consumerNamespace
+// and returns both the verified ClusterContract and cached schema defaults when governed by a contract.
 // Cross-namespace consumption requires live ClusterContract readiness and schema validation;
 // same-namespace consumption also re-verifies ContractGeneration, ContractUID, and schema
 // compliance whenever the referenced ClusterContract exists in the cluster.
-func isConnectionEligible(ctx context.Context, reader client.Reader, consumerNamespace string, connection *kv1alpha1.Connection) (bool, map[string]interface{}, error) {
+func isConnectionEligibleWithContract(
+	ctx context.Context, reader client.Reader, consumerNamespace string, connection *kv1alpha1.Connection,
+) (bool, *kv1alpha1.ClusterContract, map[string]interface{}, error) {
 	if !connection.IsReady() {
-		return false, nil, nil
+		return false, nil, nil, nil
 	}
 	contract, err := findContract(ctx, reader, connection)
 	if err != nil {
-		return false, nil, err
+		return false, nil, nil, err
 	}
 	if contract == nil {
 		return connection.Namespace == consumerNamespace &&
 			connection.Status.ContractKind == "" &&
 			connection.Status.ContractGeneration == 0 &&
-			connection.Status.ContractUID == "", nil, nil
+			connection.Status.ContractUID == "", nil, nil, nil
 	}
 	if connection.Status.ContractGeneration != contract.GetGeneration() ||
 		(contract.GetUID() != "" && connection.Status.ContractUID != contract.GetUID()) {
-		return false, nil, nil
+		return false, nil, nil, nil
 	}
 	defaults, err := checkConnectionWithDefaults(contract, connection)
 	if err != nil {
-		return false, nil, nil
+		return false, nil, nil, nil
 	}
-	return true, defaults, nil
+	return true, contract, defaults, nil
 }
 
 type electedConnection struct {
-	connection    *kv1alpha1.Connection
-	defaultValues map[string]interface{}
+	connection *kv1alpha1.Connection
+	entry      connectionEligibilityEntry
+}
+
+func verifyClaimRequirementsOnValues(
+	ctx context.Context,
+	input *kubopackage.InputRendered,
+	contract *kv1alpha1.ClusterContract,
+	connName string,
+	values map[string]interface{},
+	limits ConditionLimits,
+) (string, ReconcileError) {
+	if contract == nil {
+		return fmt.Sprintf("claim '%s': contract '%s' not found", input.ClaimName, input.Contract), nil
+	}
+	if contract.GetStatusPhase() != kv1alpha1.ContractPhaseReady {
+		return fmt.Sprintf("claim '%s': contract '%s' is not ready", input.ClaimName, input.Contract), nil
+	}
+	compiled, err := resolveContractClaim(contract)
+	if err != nil {
+		return fmt.Sprintf("claim '%s': contract '%s' is in error", input.ClaimName, input.Contract), nil
+	}
+	unmet, err := compiled.unmetRequirement(ctx, input.ClaimRequirements, values, limits)
+	if err != nil {
+		if ctx.Err() != nil {
+			return "", NewReconcileError(err, false, "")
+		}
+		return fmt.Sprintf("claim '%s': %s", input.ClaimName, err.Error()), nil
+	}
+	if unmet != "" {
+		return fmt.Sprintf("claim '%s': requirement '%s' is not met by connection '%s'", input.ClaimName, unmet, connName), nil
+	}
+	return "", nil
 }
 
 func bimFilterConnection(ctx context.Context, helper BuildInputModelHelper, consumerNamespace string, connections []*kv1alpha1.Connection, idx int, input *kubopackage.InputRendered, resultCollector *BuildInputModelResult) ReconcileError {
@@ -312,18 +437,26 @@ func bimFilterConnection(ctx context.Context, helper BuildInputModelHelper, cons
 		}); rerr != nil {
 			return rerr
 		}
-		eligible, defaults, rerr := resultCollector.checkEligible(ctx, helper, consumerNamespace, idx, connection)
+		entry, rerr := resultCollector.checkEligible(ctx, helper, consumerNamespace, idx, connection)
 		if rerr != nil {
 			return rerr
 		}
-		if eligible {
+		if entry.eligible {
 			electedConnections = append(electedConnections, electedConnection{
-				connection:    connection,
-				defaultValues: defaults,
+				connection: connection,
+				entry:      entry,
 			})
 		}
 	}
 	if len(electedConnections) == 0 {
+		if input.CheckClaimRequirements {
+			reason := fmt.Sprintf("connection '%s' not found", input.ConnectionRef.Name)
+			if len(possibleConnectionNames) > 0 {
+				reason = fmt.Sprintf("connection '%s' is not ready", input.ConnectionRef.Name)
+			}
+			resultCollector.ClaimMessages = append(resultCollector.ClaimMessages, fmt.Sprintf("claim '%s': %s", input.ClaimName, reason))
+			return nil
+		}
 		if !input.Optional {
 			mess := fmt.Sprintf("input#%d: waiting for connection", idx+1)
 			if len(possibleConnectionNames) > 0 {
@@ -338,9 +471,21 @@ func bimFilterConnection(ctx context.Context, helper BuildInputModelHelper, cons
 			resultCollector.Messages = append(resultCollector.Messages, fmt.Sprintf("input#%d: multiple matching connections", idx+1))
 			return nil
 		}
-		values, err := parseValue(idx, electedConnections[0].connection, electedConnections[0].defaultValues, resultCollector)
+		values, _, _, err := parseValue(idx, electedConnections[0].connection, electedConnections[0].entry, resultCollector)
 		if err != nil {
 			return err
+		}
+		if input.CheckClaimRequirements {
+			claimMsg, rerr := verifyClaimRequirementsOnValues(
+				ctx, input, electedConnections[0].entry.contract, electedConnections[0].connection.Name, values, resultCollector.limits(),
+			)
+			if rerr != nil {
+				return rerr
+			}
+			if claimMsg != "" {
+				resultCollector.ClaimMessages = append(resultCollector.ClaimMessages, claimMsg)
+				return nil
+			}
 		}
 		resultCollector.InputModel[input.Alias] = values
 		resultCollector.EffectiveInputConnections[idx] = kv1alpha1.InputConnectionReference{
@@ -356,9 +501,12 @@ func bimFilterConnection(ctx context.Context, helper BuildInputModelHelper, cons
 		}
 		return electedConnections[i].connection.Spec.Priority > electedConnections[j].connection.Spec.Priority
 	})
-	values, err := parseValue(idx, electedConnections[0].connection, electedConnections[0].defaultValues, resultCollector)
+	values, firstBytes, firstNodes, err := parseValue(idx, electedConnections[0].connection, electedConnections[0].entry, resultCollector)
 	if err != nil {
 		return err
+	}
+	if rerr := resultCollector.chargeMaterialized(idx, firstBytes, firstNodes); rerr != nil {
+		return rerr
 	}
 	resultCollector.InputModel[input.Alias] = values
 	resultCollector.EffectiveInputConnections[idx] = kv1alpha1.InputConnectionReference{
@@ -369,7 +517,7 @@ func bimFilterConnection(ctx context.Context, helper BuildInputModelHelper, cons
 	inputList := make([]map[string]interface{}, len(electedConnections))
 	inputList[0] = values
 	for i := 1; i < len(electedConnections); i++ {
-		itemValues, err := parseValue(idx, electedConnections[i].connection, electedConnections[i].defaultValues, resultCollector)
+		itemValues, _, _, err := parseValue(idx, electedConnections[i].connection, electedConnections[i].entry, resultCollector)
 		if err != nil {
 			return err
 		}
@@ -377,6 +525,59 @@ func bimFilterConnection(ctx context.Context, helper BuildInputModelHelper, cons
 	}
 	resultCollector.InputListModel[input.Alias] = inputList
 	return nil
+}
+
+func measurePlainValueBounds(val interface{}, maxBytes, maxNodes int) (int, int, bool) {
+	var totalBytes, totalNodes int
+	var walk func(v interface{}) bool
+	walk = func(v interface{}) bool {
+		totalNodes++
+		if totalNodes > maxNodes {
+			return false
+		}
+		add := func(n int) bool {
+			if n > maxBytes-totalBytes {
+				return false
+			}
+			totalBytes += n
+			return true
+		}
+		switch x := v.(type) {
+		case nil:
+			return add(4)
+		case string:
+			return add(len(x) + 2)
+		case bool:
+			return add(5)
+		case map[string]interface{}:
+			if !add(2) {
+				return false
+			}
+			for k, item := range x {
+				totalNodes++
+				if totalNodes > maxNodes || !add(len(k)+2) || !walk(item) {
+					return false
+				}
+			}
+			return true
+		case []interface{}:
+			if !add(2) {
+				return false
+			}
+			for _, item := range x {
+				if !walk(item) {
+					return false
+				}
+			}
+			return true
+		default:
+			return add(24)
+		}
+	}
+	if !walk(val) {
+		return totalBytes, totalNodes, false
+	}
+	return totalBytes, totalNodes, true
 }
 
 func clonePlainValue(val interface{}) interface{} {
@@ -414,32 +615,59 @@ func clonePlainMap(m map[string]interface{}) map[string]interface{} {
 func parseValue(
 	idx int,
 	conn *kv1alpha1.Connection,
-	defaultValues map[string]interface{},
+	entry connectionEligibilityEntry,
 	resultCollector *BuildInputModelResult,
-) (map[string]interface{}, ReconcileError) {
+) (map[string]interface{}, int, int, ReconcileError) {
+	if resultCollector != nil && len(entry.defaultValues) > 0 {
+		if entry.defaultBytes > MaxMaterializedInputBytes-resultCollector.materializedBytes ||
+			entry.defaultNodes > MaxMaterializedInputNodes-resultCollector.materializedNodes {
+			return nil, 0, 0, NewReconcileError(
+				fmt.Errorf("input#%d: materialized connection values exceed maximum budget of %d bytes / %d nodes",
+					idx+1, MaxMaterializedInputBytes, MaxMaterializedInputNodes),
+				true, "InputTooLarge")
+		}
+	}
 	values := make(map[string]interface{})
 	raw := conn.GetValuesRaw()
 	if raw != nil {
 		if resultCollector != nil {
 			if len(raw) > MaxConnectionValuesBytes-resultCollector.decodedValueBytes {
-				return nil, NewReconcileError(
+				return nil, 0, 0, NewReconcileError(
 					fmt.Errorf("input#%d: cumulative connection values exceed maximum of %d bytes", idx+1, MaxConnectionValuesBytes),
 					true, "InputTooLarge")
 			}
 			resultCollector.decodedValueBytes += len(raw)
 		}
 		if err := misc.CheckJSONBounds(raw, MaxCRDJSONDepth, MaxCRDJSONNodes); err != nil {
-			return nil, NewReconcileError(
+			return nil, 0, 0, NewReconcileError(
 				fmt.Errorf("input#%d: connection values exceed safe parsing bounds: %w", idx+1, err),
 				true, "InputTooLarge")
 		}
 		err := yaml.UnmarshalStrict(raw, &values)
 		if err != nil {
-			return nil, NewReconcileError(fmt.Errorf("input#%d: the values of the connection are not a map", idx+1), false, "")
+			return nil, 0, 0, NewReconcileError(fmt.Errorf("input#%d: the values of the connection are not a map", idx+1), false, "")
 		}
 	}
-	if len(defaultValues) > 0 {
-		values = misc.MergeMaps(clonePlainMap(defaultValues), values)
+	if len(entry.defaultValues) > 0 {
+		values = misc.MergeMaps(clonePlainMap(entry.defaultValues), values)
 	}
-	return values, nil
+	var valBytes, valNodes int
+	if resultCollector != nil {
+		var ok bool
+		valBytes, valNodes, ok = measurePlainValueBounds(
+			values,
+			MaxMaterializedInputBytes-resultCollector.materializedBytes,
+			MaxMaterializedInputNodes-resultCollector.materializedNodes,
+		)
+		if !ok {
+			return nil, 0, 0, NewReconcileError(
+				fmt.Errorf("input#%d: materialized connection values exceed maximum budget of %d bytes / %d nodes",
+					idx+1, MaxMaterializedInputBytes, MaxMaterializedInputNodes),
+				true, "InputTooLarge")
+		}
+		if rerr := resultCollector.chargeMaterialized(idx, valBytes, valNodes); rerr != nil {
+			return nil, 0, 0, rerr
+		}
+	}
+	return values, valBytes, valNodes, nil
 }

@@ -30,6 +30,8 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
+const schemaKeyProperties = "properties"
+
 // ClaimPreview says what a claim parameter received when rendered without a cluster binding it.
 type ClaimPreview struct {
 	Parameter   string `json:"parameter"`
@@ -112,10 +114,12 @@ func provisionerPreview(ctx context.Context, reader client.Reader, namespace str
 	if err != nil {
 		return nil, nil, fmt.Errorf("contract '%s' is in error: %w", param.Contract, err)
 	}
-	if err := validateAnnouncedValues(announced, schema, param.Target.Provisioner, param.Contract); err != nil {
-		return nil, nil, err
+	values := misc.MergeMaps(clonePlainMap(defaults), announced)
+	if len(announced) > 0 {
+		if err := validateAnnouncedValues(values, schema, param.Target.Provisioner, param.Contract); err != nil {
+			return nil, nil, err
+		}
 	}
-	values := misc.MergeMaps(defaults, announced)
 	properties, _ := schema["properties"].(map[string]interface{})
 	placeholders := make([]string, 0)
 	for _, name := range slices.Sorted(maps.Keys(properties)) {
@@ -134,7 +138,39 @@ func provisionerPreview(ctx context.Context, reader client.Reader, namespace str
 	return values, placeholders, nil
 }
 
-func stripTopLevelCompleteness(schema map[string]interface{}, depth int) map[string]interface{} {
+func stripCompletenessMapMap(raw interface{}, depth int) interface{} {
+	m, ok := raw.(map[string]interface{})
+	if !ok {
+		return raw
+	}
+	cloned := make(map[string]interface{}, len(m))
+	for k, v := range m {
+		if sub, isMap := v.(map[string]interface{}); isMap {
+			cloned[k] = stripCompleteness(sub, depth+1)
+		} else {
+			cloned[k] = v
+		}
+	}
+	return cloned
+}
+
+func stripCompletenessSlice(raw interface{}, depth int) interface{} {
+	list, ok := raw.([]interface{})
+	if !ok {
+		return raw
+	}
+	cloned := make([]interface{}, len(list))
+	for i, item := range list {
+		if sub, isMap := item.(map[string]interface{}); isMap {
+			cloned[i] = stripCompleteness(sub, depth+1)
+		} else {
+			cloned[i] = item
+		}
+	}
+	return cloned
+}
+
+func stripCompleteness(schema map[string]interface{}, depth int) map[string]interface{} {
 	partial := maps.Clone(schema)
 	delete(partial, "required")
 	delete(partial, "minProperties")
@@ -142,7 +178,11 @@ func stripTopLevelCompleteness(schema map[string]interface{}, depth int) map[str
 		kept := make(map[string]interface{}, len(deps))
 		for k, v := range deps {
 			if _, isPropList := v.([]interface{}); !isPropList {
-				kept[k] = v
+				if sub, isMap := v.(map[string]interface{}); isMap && depth < kuboschema.MaxSchemaDepth {
+					kept[k] = stripCompleteness(sub, depth+1)
+				} else {
+					kept[k] = v
+				}
 			}
 		}
 		if len(kept) == 0 {
@@ -151,35 +191,43 @@ func stripTopLevelCompleteness(schema map[string]interface{}, depth int) map[str
 			partial["dependencies"] = kept
 		}
 	}
-	if depth < kuboschema.MaxSchemaDepth {
-		if allOf, ok := partial["allOf"].([]interface{}); ok {
-			cloned := make([]interface{}, len(allOf))
-			for i, item := range allOf {
-				if sub, isMap := item.(map[string]interface{}); isMap {
-					cloned[i] = stripTopLevelCompleteness(sub, depth+1)
-				} else {
-					cloned[i] = item
-				}
-			}
-			partial["allOf"] = cloned
+	if depth >= kuboschema.MaxSchemaDepth {
+		return partial
+	}
+	for _, mapKey := range []string{schemaKeyProperties, "patternProperties"} {
+		if _, exists := partial[mapKey]; exists {
+			partial[mapKey] = stripCompletenessMapMap(partial[mapKey], depth)
 		}
+	}
+	for _, subKey := range []string{"additionalProperties", "then", "else"} {
+		if sub, isMap := partial[subKey].(map[string]interface{}); isMap {
+			partial[subKey] = stripCompleteness(sub, depth+1)
+		}
+	}
+	if itemsSub, isMap := partial["items"].(map[string]interface{}); isMap {
+		partial["items"] = stripCompleteness(itemsSub, depth+1)
+	} else if _, isSlice := partial["items"].([]interface{}); isSlice {
+		partial["items"] = stripCompletenessSlice(partial["items"], depth)
+	}
+	if _, isSlice := partial["allOf"].([]interface{}); isSlice {
+		partial["allOf"] = stripCompletenessSlice(partial["allOf"], depth)
 	}
 	return partial
 }
 
-func validateAnnouncedValues(announced, schema map[string]interface{}, provisioner, contract string) error {
-	if len(announced) == 0 || schema == nil {
+func validateAnnouncedValues(values, schema map[string]interface{}, provisioner, contract string) error {
+	if len(values) == 0 || schema == nil {
 		return nil
 	}
-	// Validate announced properties against the contract schema without top-level
-	// whole-object completeness constraints (required, minProperties, property-list
-	// dependencies) that are only satisfied once per-claim fields and defaults merge.
-	partialSchema := stripTopLevelCompleteness(schema, 0)
+	// Validate merged default + announced properties against the contract schema
+	// without whole-object completeness constraints (required, minProperties,
+	// property-list dependencies) that per-claim fields satisfy at bind time.
+	partialSchema := stripCompleteness(schema, 0)
 	compiled, err := kuboschema.CompileSchema(partialSchema)
 	if err != nil {
 		return fmt.Errorf("contract '%s' schema validation failed: %w", contract, err)
 	}
-	res, err := compiled.Validate(announced)
+	res, err := compiled.Validate(values)
 	if err != nil {
 		return fmt.Errorf("announced values of provisioner '%s' do not match contract '%s': %w", provisioner, contract, err)
 	}

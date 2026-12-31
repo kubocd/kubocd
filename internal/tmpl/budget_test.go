@@ -735,8 +735,9 @@ func TestTier2RegexWorkBudgetAndTickCharging(t *testing.T) {
 }
 
 func TestBoundedDecimalDivfMulf(t *testing.T) {
-	// Exact decimal semantics (no float64 binary rounding drift like 0.30000000000000004).
-	exactExpr := "{{ mulf 0.1 3 }}:{{ mulf 0.1 0.2 }}:{{ divf 0.3 0.1 }}:{{ divf 7 2 }}:{{ mulf 1.5 2 }}:{{ divf -7 2 }}:{{ mulf 1e-308 1e-308 }}"
+	// Exact decimal semantics (no float64 binary rounding drift like 0.30000000000000004)
+	// and preservation of wide intermediate scientific exponents (e.g. -1200 -> 1).
+	exactExpr := "{{ mulf 0.1 3 }}:{{ mulf 0.1 0.2 }}:{{ divf 0.3 0.1 }}:{{ divf 7 2 }}:{{ mulf 1.5 2 }}:{{ divf -7 2 }}:{{ mulf 1e-308 1e-308 }}:{{ mulf 1e-300 1e-300 1e-300 1e-300 1e300 1e300 1e300 1e300 }}:{{ divf 1e-300 1e300 1e300 1e300 1e-300 1e-300 1e-300 1e-300 }}"
 	ttExact, err := New("", exactExpr, "", ReleaseFunctions())
 	if err != nil {
 		t.Fatal(err)
@@ -745,8 +746,26 @@ func TestBoundedDecimalDivfMulf(t *testing.T) {
 	if err != nil {
 		t.Fatalf("exact bounded decimal divf/mulf failed: %v", err)
 	}
-	if out != "0.3:0.02:3:3.5:3:-3.5:0" {
-		t.Fatalf("got %q, want 0.3:0.02:3:3.5:3:-3.5:0", out)
+	if out != "0.3:0.02:3:3.5:3:-3.5:0:1:1" {
+		t.Fatalf("got %q, want 0.3:0.02:3:3.5:3:-3.5:0:1:1", out)
+	}
+	// Intermediate exponent underflow or overflow past maxDecimalAbsExp fails explicitly
+	// instead of silently collapsing an intermediate value to zero.
+	small := boundedDecimal{mant: bigOne, exp: -maxDecimalAbsExp}
+	step, err := boundedDecimalFromFloat("mulf", 1e-10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := mulBoundedDecimal("mulf", small, step); err == nil {
+		t.Fatalf("expected explicit error on intermediate exponent underflow past -maxDecimalAbsExp, got %+v", got)
+	}
+	large := boundedDecimal{mant: bigOne, exp: maxDecimalAbsExp}
+	upStep, err := boundedDecimalFromFloat("mulf", 1e10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := mulBoundedDecimal("mulf", large, upStep); err == nil {
+		t.Fatalf("expected explicit error on intermediate exponent overflow past +maxDecimalAbsExp, got %+v", got)
 	}
 	// Division by zero and extreme overflows must fail fast and never return +Inf or NaN.
 	for _, badExpr := range []string{

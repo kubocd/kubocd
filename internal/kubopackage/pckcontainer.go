@@ -69,7 +69,8 @@ func ExtractRevisionDigest(revision string) (shortDigest string, fullDigest stri
 	return digestPart[:12], digestPart, nil
 }
 
-func (p *PckContainer) SetPackage(pck *Package, status *Status, revision string, configStore configstore.ConfigStore, functions tmpl.Functions) error {
+func (p *PckContainer) SetPackage(pck *Package, status *Status, revision string, configStore configstore.Configuration, functions tmpl.Functions) error {
+	cfg := configstore.Snapshot(configStore)
 	shortDigest, _, err := ExtractRevisionDigest(revision)
 	if err != nil {
 		return err
@@ -77,7 +78,7 @@ func (p *PckContainer) SetPackage(pck *Package, status *Status, revision string,
 	p.Package = pck
 	p.Revision = shortDigest
 	p.Status = status
-	err = p.Package.Groom(configStore, functions)
+	err = p.Package.Groom(cfg, functions)
 	if err != nil {
 		return err
 	}

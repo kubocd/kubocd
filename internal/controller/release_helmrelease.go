@@ -445,14 +445,14 @@ func PopulateHelmRelease(
 	helmRepositoryName string,
 	module *kubopackage.Module,
 	helmReleaseNameByModuleName map[string]string,
-	configStore configstore.ConfigStore,
+	configStore configstore.Configuration,
 	executionIdentity string,
 ) error {
 	if err := ValidateExecutionIdentity(executionIdentity); err != nil {
 		return err
 	}
 	// One configuration for the spec, and for the check of its specPatch
-	configuration := configStore.Current()
+	configuration := configstore.Snapshot(configStore)
 	// Get chart reference for the module
 	chartRef, ok := pckContainer.Status.ChartByModule[module.Name]
 	if !ok {
@@ -886,7 +886,7 @@ func (r *ReleaseReconciler) createHelmRelease(op *releaseOperation, rendered *ku
 	helmRelease := &fluxv2.HelmRelease{}
 	helmRelease.SetName(helmReleaseName)
 	helmRelease.SetNamespace(op.release.Namespace)
-	err := PopulateHelmRelease(helmRelease, op.release, op.pckContainer, rendered, op.helmRepositoryName, module, op.helmReleaseNameByModuleName, r.ConfigStore, r.OCIRepositoryOptions.ExecutionIdentity)
+	err := PopulateHelmRelease(helmRelease, op.release, op.pckContainer, rendered, op.helmRepositoryName, module, op.helmReleaseNameByModuleName, r.opConfig(op), r.OCIRepositoryOptions.ExecutionIdentity)
 	if err != nil {
 		return fmt.Errorf("failed to populate HelmRelease '%s': %w", helmReleaseName, err)
 	}
@@ -908,7 +908,7 @@ func patchHelmRelease(r *ReleaseReconciler, op *releaseOperation, helmRelease *f
 	patch := mergeFromWithUID(helmRelease)
 
 	// Populate the HelmRelease with updated configuration
-	err := PopulateHelmRelease(helmRelease, op.release, op.pckContainer, rendered, op.helmRepositoryName, module, op.helmReleaseNameByModuleName, r.ConfigStore, r.OCIRepositoryOptions.ExecutionIdentity)
+	err := PopulateHelmRelease(helmRelease, op.release, op.pckContainer, rendered, op.helmRepositoryName, module, op.helmReleaseNameByModuleName, r.opConfig(op), r.OCIRepositoryOptions.ExecutionIdentity)
 	if err != nil {
 		return false, fmt.Errorf("failed to populate HelmRelease '%s': %w", helmRelease.Name, err)
 	}

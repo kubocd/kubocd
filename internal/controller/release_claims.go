@@ -121,7 +121,14 @@ func (r *ReleaseReconciler) handleClaims(op *releaseOperation, parameters map[st
 		if len(validation.IsDNS1123Subdomain(claim.Status.Connection)) > 0 {
 			return nil, nil, nil, NewReconcileError(fmt.Errorf("claim '%s': bound connection name is invalid", param.Name), true, "ClaimStatus")
 		}
-		input := &kubopackage.InputRendered{Contract: param.Contract, Kind: kv1alpha1.KindConnection, Alias: param.Alias}
+		input := &kubopackage.InputRendered{
+			Contract:               param.Contract,
+			Kind:                   kv1alpha1.KindConnection,
+			Alias:                  param.Alias,
+			ClaimName:              param.Name,
+			ClaimRequirements:      param.Requirements,
+			CheckClaimRequirements: param.Target.Connection != "",
+		}
 		input.ConnectionRef.Name = claim.Status.Connection
 		input.ConnectionRef.Namespace = op.release.Namespace
 		claimInputs = append(claimInputs, input)

@@ -153,9 +153,46 @@ var noParamSchema = map[string]interface{}{
 	"additionalProperties": false,
 }
 
+func (pck *Package) groomSchemas() error {
+	var err error
+	if pck.Schema == nil {
+		pck.Schema = &PackageSchema{}
+	}
+	if pck.Schema.Parameters != nil {
+		pck.paramSchema, err = kuboschema.Kubo2openAPISchema(pck.Schema.Parameters, false)
+		if err != nil {
+			return fmt.Errorf("invalid 'schema.parameters': %w", err)
+		}
+		if pck.paramSchema != nil {
+			pck.Schema.Parameters = pck.paramSchema.Decoded()
+		} else {
+			pck.Schema.Parameters = nil
+		}
+	} else {
+		pck.paramSchema, err = kuboschema.CompileSchema(noParamSchema)
+		if err != nil {
+			return fmt.Errorf("invalid default 'schema.parameters': %w", err)
+		}
+		pck.Schema.Parameters = pck.paramSchema.Decoded()
+	}
+	if pck.Schema.Context != nil {
+		pck.contextSchema, err = kuboschema.Kubo2openAPISchema(pck.Schema.Context, true)
+		if err != nil {
+			return fmt.Errorf("invalid 'schema.context': %w", err)
+		}
+		if pck.contextSchema != nil {
+			pck.Schema.Context = pck.contextSchema.Decoded()
+		} else {
+			pck.Schema.Context = nil
+		}
+	}
+	return nil
+}
+
 // Groom validates the package, sets its defaults and parses its templates,
 // which can call the given functions.
-func (pck *Package) Groom(configSore configstore.ConfigStore, functions tmpl.Functions) error {
+func (pck *Package) Groom(configSore configstore.Configuration, functions tmpl.Functions) error {
+	configSore = configstore.Snapshot(configSore)
 	// ------------------------ Normalize
 	if pck.Roles == nil {
 		pck.Roles = []string{}
@@ -194,39 +231,10 @@ func (pck *Package) Groom(configSore configstore.ConfigStore, functions tmpl.Fun
 	pck.contextSchema = nil
 	pck.parsedTemplateBytes = 0
 	pck.parsedASTNodes = 0
-	if pck.Schema == nil {
-		pck.Schema = &PackageSchema{}
+	if err = pck.groomSchemas(); err != nil {
+		return err
 	}
-	if pck.Schema.Parameters != nil {
-		pck.paramSchema, err = kuboschema.Kubo2openAPISchema(pck.Schema.Parameters, false)
-		if err != nil {
-			return fmt.Errorf("invalid 'schema.parameters': %w", err)
-		}
-		if pck.paramSchema != nil {
-			pck.Schema.Parameters = pck.paramSchema.Decoded()
-		} else {
-			pck.Schema.Parameters = nil
-		}
-	} else {
-		pck.paramSchema, err = kuboschema.CompileSchema(noParamSchema)
-		if err != nil {
-			return fmt.Errorf("invalid default 'schema.parameters': %w", err)
-		}
-		pck.Schema.Parameters = pck.paramSchema.Decoded()
-	}
-
-	if pck.Schema.Context != nil {
-		pck.contextSchema, err = kuboschema.Kubo2openAPISchema(pck.Schema.Context, true)
-		if err != nil {
-			return fmt.Errorf("invalid 'schema.context': %w", err)
-		}
-		if pck.contextSchema != nil {
-			pck.Schema.Context = pck.contextSchema.Decoded()
-		} else {
-			pck.Schema.Context = nil
-		}
-	}
-	if pck.Modules == nil || len(pck.Modules) == 0 {
+	if len(pck.Modules) == 0 {
 		return fmt.Errorf("a package must have at least one module")
 	}
 	// ------- Now, check modules
@@ -377,6 +385,10 @@ type InputRendered struct {
 	Alias         string `json:"alias"`
 	Optional      bool   `json:"optional"`
 	AllowMultiple bool   `json:"allowMultiple"`
+	// Claim validation metadata populated for deploy-time Claim bindings only.
+	ClaimName              string                 `json:"-"`
+	ClaimRequirements      map[string]interface{} `json:"-"`
+	CheckClaimRequirements bool                   `json:"-"`
 	// Private field
 	contractLookupNamespace string
 }

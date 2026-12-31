@@ -114,6 +114,19 @@ func (c *configStore) Current() Configuration {
 	return c.current.Load()
 }
 
+// Snapshot returns an immutable Configuration snapshot when cfg implements
+// Current() Configuration (such as ConfigStore), or cfg itself when it is
+// already an immutable snapshot (or nil).
+func Snapshot(cfg Configuration) Configuration {
+	if cfg == nil {
+		return nil
+	}
+	if store, ok := cfg.(interface{ Current() Configuration }); ok {
+		return store.Current()
+	}
+	return cfg
+}
+
 func (c *configStore) IsClusterRole(role string) bool {
 	return c.current.Load().IsClusterRole(role)
 }

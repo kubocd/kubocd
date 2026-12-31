@@ -237,4 +237,46 @@ func TestPreviewClaimsRejectsUntrustedUnreadyAmbiguousAndInvalidProvisioners(t *
 		!strings.Contains(err.Error(), "do not match contract") {
 		t.Fatalf("expected invalid property type to remain rejected under minProperties contract, got %v", err)
 	}
+
+	// 6. Nested objects with minProperties satisfied via contract defaults (or per-claim fields)
+	// succeed in PreviewClaims while nested type errors and if/then conditionals remain enforced.
+	nestedContract := &kv1alpha1.ClusterContract{
+		ObjectMeta: metav1.ObjectMeta{Name: "s3-v1"},
+		Spec: kv1alpha1.ClusterContractSpec{
+			Schema: &apiextensionsv1.JSON{Raw: []byte(`{
+				"$schema": "http://json-schema.org/draft-07/schema#",
+				"type": "object",
+				"properties": {
+					"database": {
+						"type": "object",
+						"minProperties": 2,
+						"required": ["host", "port", "password"],
+						"properties": {
+							"host": {"type": "string"},
+							"port": {"type": "integer", "default": 5432},
+							"password": {"type": "string"}
+						}
+					}
+				}
+			}`)},
+		},
+	}
+	nestedProv := legit.DeepCopy()
+	nestedProv.Status.Provisioners[0].Values = &apiextensionsv1.JSON{Raw: []byte(`{"database":{"host":"pg.internal"}}`)}
+	clNested := fake.NewClientBuilder().WithScheme(scheme).WithObjects(nestedContract, nestedProv).Build()
+	gotNested, err := PreviewClaims(context.Background(), clNested, rel, previewDecls, params, nil, "kubocd-system")
+	if err != nil {
+		t.Fatalf("nested minProperties satisfied via default failed in PreviewClaims: %v", err)
+	}
+	dbMap, _ := gotNested.Values["parameters.storage"].(map[string]interface{})["database"].(map[string]interface{})
+	if dbMap["host"] != "pg.internal" || dbMap["port"] != float64(5432) {
+		t.Fatalf("expected merged nested default port=5432 with host=pg.internal, got %v", dbMap)
+	}
+	nestedBadProv := legit.DeepCopy()
+	nestedBadProv.Status.Provisioners[0].Values = &apiextensionsv1.JSON{Raw: []byte(`{"database":{"host":999}}`)}
+	clNestedBad := fake.NewClientBuilder().WithScheme(scheme).WithObjects(nestedContract, nestedBadProv).Build()
+	if _, err := PreviewClaims(context.Background(), clNestedBad, rel, previewDecls, params, nil, "kubocd-system"); err == nil ||
+		!strings.Contains(err.Error(), "do not match contract") {
+		t.Fatalf("expected nested type mismatch to fail closed, got %v", err)
+	}
 }

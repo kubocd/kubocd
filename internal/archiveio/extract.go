@@ -92,9 +92,16 @@ func validateEntryHeader(header *tar.Header, seenFiles, seenDirs map[string]stru
 // Only directories (mode 0700) and regular files (mode 0600) are permitted. Symlinks, hardlinks, special files,
 // duplicate regular file paths, and trailing data after the tar end marker are rejected.
 func ExtractToRoot(ctx context.Context, input io.Reader, root *os.Root, options ...*Limits) error {
+	_, err := ExtractToRootWithStats(ctx, input, root, options...)
+	return err
+}
+
+// ExtractToRootWithStats behaves like ExtractToRoot and also returns the archive stream,
+// content, and entry statistics consumed during extraction.
+func ExtractToRootWithStats(ctx context.Context, input io.Reader, root *os.Root, options ...*Limits) (Stats, error) {
 	reader, err := NewWithContext(ctx, input, options...)
 	if err != nil {
-		return err
+		return Stats{}, err
 	}
 	defer func() { _ = reader.Close() }()
 
@@ -103,14 +110,14 @@ func ExtractToRoot(ctx context.Context, input io.Reader, root *os.Root, options 
 	for {
 		header, err := reader.Next()
 		if errors.Is(err, io.EOF) {
-			return nil
+			return reader.Stats(), nil
 		}
 		if err != nil {
-			return err
+			return reader.Stats(), err
 		}
 		clean, err := validateEntryHeader(header, seenFiles, seenDirs)
 		if err != nil {
-			return err
+			return reader.Stats(), err
 		}
 		if clean == "." {
 			continue
@@ -119,25 +126,25 @@ func ExtractToRoot(ctx context.Context, input io.Reader, root *os.Root, options 
 		switch header.Typeflag {
 		case tar.TypeDir:
 			if err := root.MkdirAll(rel, 0o700); err != nil {
-				return err
+				return reader.Stats(), err
 			}
 		case tar.TypeReg:
 			if dir := filepath.Dir(rel); dir != "." {
 				if err := root.MkdirAll(dir, 0o700); err != nil {
-					return err
+					return reader.Stats(), err
 				}
 			}
 			out, err := root.OpenFile(rel, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 			if err != nil {
-				return err
+				return reader.Stats(), err
 			}
 			_, copyErr := io.Copy(out, reader)
 			closeErr := out.Close()
 			if copyErr != nil {
-				return copyErr
+				return reader.Stats(), copyErr
 			}
 			if closeErr != nil {
-				return closeErr
+				return reader.Stats(), closeErr
 			}
 		}
 	}

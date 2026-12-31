@@ -196,6 +196,14 @@ type releaseOperation struct {
 	helmReleaseNameByModuleName map[string]string
 	roles                       []string
 	dependencies                []string
+	config                      configstore.Configuration
+}
+
+func (r *ReleaseReconciler) opConfig(op *releaseOperation) configstore.Configuration {
+	if op != nil && op.config != nil {
+		return op.config
+	}
+	return configstore.Snapshot(r.ConfigStore)
 }
 
 // ReconcileError is a specialized error. Will allow to:
@@ -350,6 +358,7 @@ func (r *ReleaseReconciler) reconcile2(ctx context.Context, req ctrl.Request, lo
 		release:            release,
 		ociRepositoryName:  fmt.Sprintf(OciRepositoryNameFormat, release.Name),
 		helmRepositoryName: fmt.Sprintf(HelmRepositoryNameFormat, release.Name),
+		config:             configstore.Snapshot(r.ConfigStore),
 	}
 
 	// NB: path and folder are specific to this release.
@@ -473,7 +482,7 @@ func (r *ReleaseReconciler) reconcile2(ctx context.Context, req ctrl.Request, lo
 		}
 		return r.reportError(op, rerr, forceUpdate)
 	}
-	GroomRelease(release, logger, r.ConfigStore)
+	GroomRelease(release, logger, op.config)
 
 	// ----------------------------------------------------------Setup our companion OCIRepository and wait its readiness
 	ociRepository, waitMessage, reconcileError := r.handleOciRepository(op)
@@ -554,7 +563,15 @@ func (r *ReleaseReconciler) reconcile2(ctx context.Context, req ctrl.Request, lo
 		op.logger.Error(err, "Failed to read revision file")
 	}
 
-	configVersion := r.ConfigStore.Version()
+	var configVersion uint64
+	if r.ConfigStore != nil {
+		configVersion = r.ConfigStore.Version()
+		if op.config != nil && op.config.Version() != configVersion {
+			configVersion = op.config.Version()
+		}
+	} else if op.config != nil {
+		configVersion = op.config.Version()
+	}
 	packageKey := fmt.Sprintf("%s/%s/%s#%s#%d", op.release.Namespace, op.release.Name, op.release.UID, revision, configVersion)
 	if !published {
 		stagedContainer, metaSize, stageErr := r.stageAndPublishPackage(op, ociArtifact, revision, helmRepositoryFolder, metaFolder, publishedDir)
@@ -562,7 +579,7 @@ func (r *ReleaseReconciler) reconcile2(ctx context.Context, req ctrl.Request, lo
 			return r.reportError(op, stageErr, forceUpdate)
 		}
 		op.pckContainer = stagedContainer
-		if r.PackageCache != nil && r.ConfigStore.Version() == configVersion {
+		if r.PackageCache != nil && (r.ConfigStore == nil || r.ConfigStore.Version() == configVersion) {
 			r.PackageCache.Set(packageKey, op.pckContainer, op.pckContainer.CacheWeight(metaSize))
 		}
 	} else {
@@ -610,12 +627,11 @@ func (r *ReleaseReconciler) reconcile2(ctx context.Context, req ctrl.Request, lo
 				return r.reportError(op, NewReconcileError(fmt.Errorf("error while parsing status.yaml file: %w", err), true, "OCIImage"), forceUpdate)
 			}
 			op.pckContainer = &kubopackage.PckContainer{}
-			err = op.pckContainer.SetPackage(pck, status, revision, r.ConfigStore, tmpl.PackageFunctions(r.AllowDNSLookups))
+			err = op.pckContainer.SetPackage(pck, status, revision, op.config, tmpl.PackageFunctions(r.AllowDNSLookups))
 			if err != nil {
 				return r.reportError(op, NewReconcileError(fmt.Errorf("error while loading package from image: %w", err), true, "OCIImage"), forceUpdate)
 			}
-			// A package loaded while the Configs changed can hold two configurations
-			if r.PackageCache != nil && r.ConfigStore.Version() == configVersion {
+			if r.PackageCache != nil && (r.ConfigStore == nil || r.ConfigStore.Version() == configVersion) {
 				r.PackageCache.Set(packageKey, op.pckContainer, op.pckContainer.CacheWeight(originalSizes.CacheWeight+statusSizes.CacheWeight))
 			}
 		}
@@ -639,7 +655,7 @@ func (r *ReleaseReconciler) reconcile2(ctx context.Context, req ctrl.Request, lo
 		forceUpdate = true
 	}
 	// ---------------------------------------------------------- Compute context
-	theContext, contextList, reconcileError := ComputeContext(op.ctx, r, op.release, r.ConfigStore, op.pckContainer.DefaultContext)
+	theContext, contextList, reconcileError := ComputeContext(op.ctx, r, op.release, op.config, op.pckContainer.DefaultContext)
 	if reconcileError != nil {
 		return r.reportError(op, reconcileError, forceUpdate)
 	}
@@ -671,7 +687,7 @@ func (r *ReleaseReconciler) reconcile2(ctx context.Context, req ctrl.Request, lo
 		theContext = DeepCopyTree(theContext)
 	}
 	// ----------------------------------------------------------------------- Handle parameters
-	parameters, err := HandleParametersWithOptions(release, theContext, r.ConfigStore, op.pckContainer, !r.AllowDebugDumps)
+	parameters, err := HandleParametersWithOptions(release, theContext, op.config, op.pckContainer, !r.AllowDebugDumps)
 	if err != nil {
 		return r.reportError(op, NewReconcileError(err, true, "Parameters"), forceUpdate)
 	}
@@ -688,7 +704,7 @@ func (r *ReleaseReconciler) reconcile2(ctx context.Context, req ctrl.Request, lo
 		}
 	}
 	// -------------------------------------------------------------------- Build model without input
-	model, err := BuildModel(theContext, parameters, release, r.ConfigStore)
+	model, err := BuildModel(theContext, parameters, release, op.config)
 	if err != nil {
 		return r.reportError(op, NewReconcileError(err, true, "Model"), forceUpdate)
 	}
@@ -740,19 +756,7 @@ func (r *ReleaseReconciler) reconcile2(ctx context.Context, req ctrl.Request, lo
 			return r.reportError(op, reconcileError, forceUpdate)
 		}
 		if len(claimMessages) > 0 {
-			joined := truncateStatusMessage(strings.Join(claimMessages, " - "))
-			r.Event(op.release, "Warning", "UnboundClaim", joined)
-			r, err := r.updateStatus(op, kv1alpha1.ReleasePhaseWaitClaims, joined, forceUpdate)
-			if err != nil {
-				return ctrl.Result{}, err
-			}
-			if r.RequeueAfter > 0 {
-				// It is a Requeue due to update status error
-				return r, nil
-			}
-			return ctrl.Result{
-				RequeueAfter: time.Second * 5,
-			}, nil
+			return r.waitForClaims(op, claimMessages, forceUpdate)
 		}
 		inputs = append(inputs, claimInputs...)
 		refBindings = append(refBindings, claimBindings...)
@@ -767,6 +771,9 @@ func (r *ReleaseReconciler) reconcile2(ctx context.Context, req ctrl.Request, lo
 		if !reflect.DeepEqual(buildInputModelResult.WatchedInputConnections, release.Status.WatchedInputConnections) {
 			release.Status.WatchedInputConnections = buildInputModelResult.WatchedInputConnections
 			forceUpdate = true
+		}
+		if len(buildInputModelResult.ClaimMessages) > 0 {
+			return r.waitForClaims(op, buildInputModelResult.ClaimMessages, forceUpdate)
 		}
 		if !reflect.DeepEqual(buildInputModelResult.EffectiveInputConnections, release.Status.EffectiveInputConnections) {
 			release.Status.EffectiveInputConnections = buildInputModelResult.EffectiveInputConnections
@@ -875,7 +882,10 @@ func (r *ReleaseReconciler) reconcile2(ctx context.Context, req ctrl.Request, lo
 	}
 
 	// ---------------------------------------------------------- Test if our dependencies are OK. If not, set status and loop back after 5s
-	missing := r.RoleStore.MissingDependency(req.NamespacedName, op.dependencies)
+	var missing string
+	if r.RoleStore != nil {
+		missing = r.RoleStore.MissingDependency(req.NamespacedName, op.dependencies)
+	}
 	if missing != "" {
 		message := "Waiting for a required role dependency to be ready"
 		if op.release.Status.Phase != kv1alpha1.ReleasePhaseWaitDependencies || op.release.Status.Message != message {
@@ -1145,9 +1155,22 @@ func (r *ReleaseReconciler) reportError(op *releaseOperation, rErr ReconcileErro
 	return ctrl.Result{}, rErr
 }
 
+func (r *ReleaseReconciler) waitForClaims(op *releaseOperation, claimMessages []string, forceUpdate bool) (ctrl.Result, error) {
+	joined := truncateStatusMessage(strings.Join(claimMessages, " - "))
+	r.Event(op.release, "Warning", "UnboundClaim", joined)
+	res, err := r.updateStatus(op, kv1alpha1.ReleasePhaseWaitClaims, joined, forceUpdate)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	if res.RequeueAfter > 0 {
+		return res, nil
+	}
+	return ctrl.Result{RequeueAfter: time.Second * 5}, nil
+}
+
 func (r *ReleaseReconciler) updateStatus(op *releaseOperation, phase kv1alpha1.ReleasePhase, message string, force bool) (ctrl.Result, error) {
 	message = truncateStatusMessage(message)
-	if phase != kv1alpha1.ReleasePhaseReady {
+	if phase != kv1alpha1.ReleasePhaseReady && r.RoleStore != nil {
 		r.RoleStore.UnRegisterRelease(op.request.NamespacedName)
 	}
 	if (phase == kv1alpha1.ReleasePhaseError || phase == kv1alpha1.ReleasePhaseSuspended) && len(op.release.Status.Provisioners) > 0 {
@@ -1157,7 +1180,7 @@ func (r *ReleaseReconciler) updateStatus(op *releaseOperation, phase kv1alpha1.R
 	observed := op.release.Status.ObservedGeneration == op.release.Generation &&
 		readyConditionUpToDate(op.release.Status.Conditions, phase, message, op.release.Generation)
 	if op.release.Status.Phase == phase && op.release.Status.Message == message && observed && !force {
-		if phase == kv1alpha1.ReleasePhaseReady {
+		if phase == kv1alpha1.ReleasePhaseReady && r.RoleStore != nil {
 			r.RoleStore.RegisterRelease(op.request.NamespacedName, op.roles)
 		}
 		op.logger.V(1).Info("Release phase and message are already up-to-date", "phase", phase, "message", message)
@@ -1177,7 +1200,7 @@ func (r *ReleaseReconciler) updateStatus(op *releaseOperation, phase kv1alpha1.R
 		op.logger.V(1).Info("Error updating status. Hidden as first one", "phase", phase)
 		return ctrl.Result{RequeueAfter: time.Millisecond * 200}, nil
 	}
-	if phase == kv1alpha1.ReleasePhaseReady {
+	if phase == kv1alpha1.ReleasePhaseReady && r.RoleStore != nil {
 		r.RoleStore.RegisterRelease(op.request.NamespacedName, op.roles)
 	}
 	r.statusFailures.clear(op.request.NamespacedName)

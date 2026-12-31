@@ -30,9 +30,11 @@ const (
 	// digits (IEEE-754 decimal128), preventing big.Int growth while preserving
 	// exact decimal semantics for float64 template arithmetic.
 	maxDecimalSigDigits = 34
-	// maxDecimalAbsExp bounds intermediate scientific exponents so exponent
-	// arithmetic stays O(1) and cannot overflow int.
-	maxDecimalAbsExp = 1024
+	// maxDecimalAbsExp bounds intermediate scientific exponents so chained
+	// multiplications/divisions across wide dynamic ranges (for example 4x 1e-300
+	// followed by 4x 1e300) remain exact without silent intermediate zeroing,
+	// while keeping exponent arithmetic O(1) and safe from int overflow.
+	maxDecimalAbsExp = 1_000_000
 )
 
 var (
@@ -129,11 +131,8 @@ func normalizeBoundedDecimal(fnName string, neg bool, mant *big.Int, exp int) (b
 		exp += tz
 	}
 	sciExp := exp + decimalDigitCount(mant) - 1
-	if sciExp > maxDecimalAbsExp {
+	if sciExp > maxDecimalAbsExp || sciExp < -maxDecimalAbsExp {
 		return boundedDecimal{}, fmt.Errorf("%s: non-finite result", fnName)
-	}
-	if sciExp < -maxDecimalAbsExp {
-		return boundedDecimalZero(), nil
 	}
 	return boundedDecimal{neg: neg, mant: mant, exp: exp}, nil
 }
@@ -189,6 +188,9 @@ func (d boundedDecimal) toFloat64(fnName string) (float64, error) {
 	}
 	if err != nil && !errors.Is(err, strconv.ErrRange) {
 		return 0, fmt.Errorf("%s: non-finite result", fnName)
+	}
+	if f == 0 {
+		return 0, nil
 	}
 	return f, nil
 }

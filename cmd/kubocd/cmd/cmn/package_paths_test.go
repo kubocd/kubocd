@@ -105,6 +105,29 @@ func TestExtractPackageChartsEnforcesModuleCountAndCumulativeBudget(t *testing.T
 		}
 	})
 
+	t.Run("rejects cumulative decompressed stream amplification across repeated chart refs", func(t *testing.T) {
+		// StreamSize=12 KiB -> cumulative stream cap=48 KiB; 6 modules x ~10 KiB tar stream > 48 KiB must abort.
+		streamOutDir := filepath.Join(tmp, "out-stream")
+		if err := os.MkdirAll(streamOutDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		streamOutRoot, err := misc.OpenRootedDir(streamOutDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = streamOutRoot.Root.Close() }()
+		lim := archiveio.Defaults()
+		lim.StreamSize = 12 * 1024
+		refs := make(map[string]kubopackage.ChartRef, 6)
+		for i := range 6 {
+			refs[fmt.Sprintf("s%d", i)] = kubopackage.ChartRef{Name: "demo", Version: "1.0.0"}
+		}
+		err = ExtractPackageCharts(manifestRoot, streamOutRoot, &kubopackage.Status{ChartByModule: refs}, &lim)
+		if err == nil || !errors.Is(err, archiveio.ErrLimit) {
+			t.Fatalf("expected archiveio.ErrLimit on cumulative stream extraction bomb, got %v", err)
+		}
+	})
+
 	t.Run("FetchArchivesAt rejects nil module without panicking", func(t *testing.T) {
 		_, _, err := FetchArchivesAt("", &kubopackage.Package{
 			Name:    "demo",

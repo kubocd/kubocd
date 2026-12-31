@@ -26,7 +26,9 @@ import (
 	"unicode/utf8"
 )
 
-func sanitizeTarListingName(name string) string {
+// SanitizePrintableText escapes non-printable runes (including ANSI escape and
+// control characters) and invalid UTF-8 byte sequences as \xNN hex escapes.
+func SanitizePrintableText(name string) string {
 	clean := utf8.ValidString(name)
 	if clean {
 		for _, r := range name {
@@ -53,6 +55,10 @@ func sanitizeTarListingName(name string) string {
 		i += width
 	}
 	return b.String()
+}
+
+func sanitizeTarListingName(name string) string {
+	return SanitizePrintableText(name)
 }
 
 func ListTarGzContents(filename string, limits ...*archiveio.Limits) (string, error) {

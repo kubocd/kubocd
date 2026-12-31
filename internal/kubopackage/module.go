@@ -94,7 +94,7 @@ type Module struct {
 	templates *moduleTemplates
 }
 
-func (m *Module) groom(pck *Package, idx int, configStore configstore.ConfigStore, functions tmpl.Functions) error {
+func (m *Module) groom(pck *Package, idx int, configStore configstore.Configuration, functions tmpl.Functions) error {
 	if m.Name == "" {
 		m.Name = fmt.Sprintf("module%02d", idx)
 	}

@@ -18,6 +18,7 @@ package helmrepo
 
 import (
 	"errors"
+	"io"
 	"kubocd/cmd/kubocd/cmd/oci"
 	"kubocd/internal/misc"
 	"net/http"
@@ -31,6 +32,12 @@ import (
 
 	helmclient "github.com/mittwald/go-helm-client"
 )
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
+	return f(req)
+}
 
 func TestDumpChartContainsOutput(t *testing.T) {
 	root, err := misc.OpenRootedDir(t.TempDir())
@@ -295,7 +302,14 @@ func TestMultiAtMalformedHelmRepoURLs(t *testing.T) {
 		wantRedacted = "<redacted-url>"
 		chartVer     = "1.0.0"
 	)
-	gMulti := &boundedHTTPGetter{timeout: 5 * time.Second, maxBytes: 1024}
+	gMulti := &boundedHTTPGetter{
+		timeout:  5 * time.Second,
+		maxBytes: 1024,
+		transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			dnsErr := errors.New("dial tcp: lookup " + req.URL.Hostname() + ": no such host")
+			return nil, &url.Error{Op: "Get", URL: req.URL.String(), Err: dnsErr}
+		}),
+	}
 	for _, bad := range []string{
 		"https://ci:p@secret#99@charts.example.com/repo",
 		"https://ci:p@secret?99@charts.example.com/repo",
@@ -313,8 +327,12 @@ func TestMultiAtMalformedHelmRepoURLs(t *testing.T) {
 			t.Errorf("sanitizeHelmRepoURL(%q) succeeded with %q, want error", bad, clean)
 		}
 		_, err := gMulti.Get(bad)
-		if err == nil || strings.Contains(err.Error(), "secret") ||
-			strings.Contains(err.Error(), "w0rd") || strings.Contains(err.Error(), "ss.word") {
+		if err == nil ||
+			strings.Contains(err.Error(), "secret") ||
+			strings.Contains(err.Error(), "sec") ||
+			strings.Contains(err.Error(), "user") ||
+			strings.Contains(err.Error(), "w0rd") ||
+			strings.Contains(err.Error(), "ss.word") {
 			t.Errorf("boundedHTTPGetter.Get(%q) = %v, want sanitized rejection", bad, err)
 		}
 	}
@@ -368,9 +386,104 @@ func TestMultiAtMalformedHelmRepoURLs(t *testing.T) {
 		_, _ = w.Write([]byte("chart-bytes"))
 	}))
 	defer srv.Close()
-	buf, err := gMulti.Get(srv.URL + "/packages/app@1.0.0/demo.tgz")
+	gLive := &boundedHTTPGetter{timeout: 5 * time.Second, maxBytes: 1024}
+	buf, err := gLive.Get(srv.URL + "/packages/app@1.0.0/demo.tgz")
 	if err != nil || buf.String() != "chart-bytes" {
 		t.Fatalf("boundedHTTPGetter.Get(@ in path) = (%q, %v), want chart-bytes", buf, err)
+	}
+
+	// Short dotless internal DNS service names (e.g. https://charts/packages/app@1.0.0/demo.tgz)
+	// are allowed for credential-free chart downloads while redactURL stays conservative.
+	gShortHost := &boundedHTTPGetter{
+		timeout:  5 * time.Second,
+		maxBytes: 1024,
+		transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			if req.URL.Path != "/packages/app@1.0.0/demo.tgz" {
+				return &http.Response{
+					StatusCode: http.StatusNotFound,
+					Status:     "404 Not Found",
+					Body:       io.NopCloser(strings.NewReader("")),
+				}, nil
+			}
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Status:     "200 OK",
+				Body:       io.NopCloser(strings.NewReader("short-host-chart")),
+			}, nil
+		}),
+	}
+	for _, shortURL := range []string{
+		"https://charts/packages/app@1.0.0/demo.tgz",
+		"https://charts:8443/packages/app@1.0.0/demo.tgz",
+		"http://charts/packages/app@1.0.0/demo.tgz",
+	} {
+		if got := redactURL(shortURL); got != wantRedacted {
+			t.Errorf("redactURL(%q) = %q, want %s", shortURL, got, wantRedacted)
+		}
+		gotBuf, err := gShortHost.Get(shortURL)
+		if err != nil || gotBuf.String() != "short-host-chart" {
+			t.Errorf("boundedHTTPGetter.Get(%q) = (%v, %v), want short-host-chart", shortURL, gotBuf, err)
+		}
+	}
+}
+
+func TestHelmRepoHTTPQueryTokenRequiresAllowInsecureCredentials(t *testing.T) {
+	const (
+		httpRepoQueryURL = "http://charts.example.invalid/repo?token=SECRET_Q"
+		httpIndexURL     = "http://charts.example.invalid/repo/index.yaml"
+	)
+	// 1. sanitizeHelmRepoURL rejects plain HTTP URLs carrying query tokens unless allowInsecure is true.
+	_, _, err := sanitizeHelmRepoURL(httpRepoQueryURL, false)
+	if !errors.Is(err, errInsecureHelmRepoCredentials) || strings.Contains(err.Error(), "SECRET_Q") {
+		t.Fatalf("expected errInsecureHelmRepoCredentials without leak on HTTP query token, got %v", err)
+	}
+	clean, creds, err := sanitizeHelmRepoURL(httpRepoQueryURL, true)
+	if err != nil || clean != "http://charts.example.invalid/repo" ||
+		creds == nil || creds.rawQuery != "token=SECRET_Q" {
+		t.Fatalf("expected HTTP query token to succeed with allowInsecure=true, got (%q, %+v, %v)", clean, creds, err)
+	}
+
+	// 2. boundedHTTPGetter.Get rejects plain HTTP query parameters (both direct and origin-injected)
+	// before hitting the transport when allowInsecure is false.
+	transportCalls := 0
+	noNet := roundTripFunc(func(_ *http.Request) (*http.Response, error) {
+		transportCalls++
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Status:     "200 OK",
+			Body:       io.NopCloser(strings.NewReader("ok")),
+		}, nil
+	})
+	gStrict := &boundedHTTPGetter{timeout: time.Second, maxBytes: 1024, transport: noNet}
+	if _, err := gStrict.Get(httpIndexURL + "?token=SECRET_Q"); !errors.Is(err, errInsecureHelmRepoCredentials) {
+		t.Fatalf("expected direct HTTP query refusal without allowInsecure, got %v", err)
+	}
+	gInjectedStrict := &boundedHTTPGetter{
+		timeout:       time.Second,
+		maxBytes:      1024,
+		creds:         creds,
+		allowInsecure: false,
+		transport:     noNet,
+	}
+	if _, err := gInjectedStrict.Get(httpIndexURL); !errors.Is(err, errInsecureHelmRepoCredentials) {
+		t.Fatalf("expected injected HTTP query refusal without allowInsecure, got %v", err)
+	}
+	if transportCalls != 0 {
+		t.Fatalf("HTTP query token request reached transport %d times without allowInsecure", transportCalls)
+	}
+
+	// 3. With allowInsecure=true, HTTP query token succeeds end-to-end.
+	gAllowed := &boundedHTTPGetter{
+		timeout:       time.Second,
+		maxBytes:      1024,
+		creds:         creds,
+		allowInsecure: true,
+		transport:     noNet,
+	}
+	buf, err := gAllowed.Get(httpIndexURL)
+	if err != nil || buf.String() != "ok" || transportCalls != 1 {
+		t.Fatalf("expected HTTP query token with allowInsecure=true, got (%v, %v, calls=%d)",
+			buf, err, transportCalls)
 	}
 }
 

@@ -54,28 +54,42 @@ func ExtractAllFromTgz(tgzPath string, targetPath string, limits ...*archiveio.L
 }
 
 func ExtractAllAt(source misc.RootedDir, name string, target misc.RootedDir, limits ...*archiveio.Limits) error {
+	_, err := ExtractAllAtWithStats(source, name, target, limits...)
+	return err
+}
+
+func ExtractAllAtWithStats(
+	source misc.RootedDir, name string, target misc.RootedDir, limits ...*archiveio.Limits,
+) (archiveio.Stats, error) {
 	f, err := source.OpenRegular(name)
 	if err != nil {
-		return err
+		return archiveio.Stats{}, err
 	}
 	defer func() { _ = f.Close() }()
-	return ExtractAllFromReader(f, target, limits...)
+	return ExtractAllFromReaderWithStats(f, target, limits...)
 }
 
 func ExtractAllFromReader(input io.Reader, target misc.RootedDir, limits ...*archiveio.Limits) error {
+	_, err := ExtractAllFromReaderWithStats(input, target, limits...)
+	return err
+}
+
+func ExtractAllFromReaderWithStats(
+	input io.Reader, target misc.RootedDir, limits ...*archiveio.Limits,
+) (archiveio.Stats, error) {
 	if err := target.MkdirAll(".", 0o700); err != nil {
-		return err
+		return archiveio.Stats{}, err
 	}
 	root := target.Root
 	if target.Rel != "." {
 		subRoot, err := target.Root.OpenRoot(target.Rel)
 		if err != nil {
-			return err
+			return archiveio.Stats{}, err
 		}
 		defer func() { _ = subRoot.Close() }()
 		root = subRoot
 	}
-	return archiveio.ExtractToRoot(context.Background(), input, root, limits...)
+	return archiveio.ExtractToRootWithStats(context.Background(), input, root, limits...)
 }
 
 func ExtractFromTgz(tgzPath string, fileName string, writer io.Writer, limits ...*archiveio.Limits) error {

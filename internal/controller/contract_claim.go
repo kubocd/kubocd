@@ -73,14 +73,14 @@ func compileContractClaim(contract *kv1alpha1.ClusterContract) (*contractClaim, 
 		return nil, errors.New("claim: unable to parse the requirements schema")
 	}
 	if len(sch) == 0 {
-		sch = kuboschema.KuboSchema{"properties": map[string]interface{}{}}
+		sch = kuboschema.KuboSchema{schemaKeyProperties: map[string]interface{}{}}
 	}
 	goSchema, err := kuboschema.Kubo2openAPISchema(sch, false)
 	if err != nil {
 		return nil, fmt.Errorf("claim: error on the requirements schema conversion: %w", err)
 	}
 	schema := goSchema.Decoded()
-	properties, _ := schema["properties"].(map[string]interface{})
+	properties, _ := schema[schemaKeyProperties].(map[string]interface{})
 	for _, name := range slices.Sorted(maps.Keys(properties)) {
 		if _, ok := checks[name]; !ok {
 			return nil, fmt.Errorf("claim: the requirement '%s' has no check", name)

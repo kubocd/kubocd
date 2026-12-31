@@ -66,8 +66,10 @@ func ExtractPackageChartsForModules(manifest, output misc.RootedDir, status *kub
 	if err := base.Validate(); err != nil {
 		return err
 	}
-	var totalBudget, remaining, totalEntries, remainingEntries int64
+	var totalStream, remainingStream, totalBudget, remaining, totalEntries, remainingEntries int64
 	if !base.Disabled {
+		totalStream = cumulativeContentBudget(base.StreamSize)
+		remainingStream = totalStream
 		totalBudget = cumulativeContentBudget(base.ContentSize)
 		remaining = totalBudget
 		totalEntries = min(base.Entries*4, 1048576)
@@ -100,11 +102,17 @@ func ExtractPackageChartsForModules(manifest, output misc.RootedDir, status *kub
 		}
 		perChart := base
 		if !base.Disabled {
+			if remainingStream <= 0 {
+				return fmt.Errorf("%w: cumulative extracted chart stream exceeds %d bytes", archiveio.ErrLimit, totalStream)
+			}
 			if remaining <= 0 {
 				return fmt.Errorf("%w: cumulative extracted chart content exceeds %d bytes", archiveio.ErrLimit, totalBudget)
 			}
 			if remainingEntries <= 0 {
 				return fmt.Errorf("%w: cumulative extracted chart entries exceed %d", archiveio.ErrLimit, totalEntries)
+			}
+			if remainingStream < perChart.StreamSize {
+				perChart.StreamSize = remainingStream
 			}
 			if remaining < perChart.ContentSize {
 				perChart.ContentSize = remaining
@@ -115,7 +123,8 @@ func ExtractPackageChartsForModules(manifest, output misc.RootedDir, status *kub
 		}
 		archive := fmt.Sprintf("%s-%s.tgz", ref.Name, ref.Version)
 		fmt.Printf("Create %s\n", target.Path())
-		if err := tgz.ExtractAllAt(manifest, archive, target, &perChart); err != nil {
+		stats, err := tgz.ExtractAllAtWithStats(manifest, archive, target, &perChart)
+		if err != nil {
 			return err
 		}
 		if !base.Disabled {
@@ -123,8 +132,9 @@ func ExtractPackageChartsForModules(manifest, output misc.RootedDir, status *kub
 			if err != nil {
 				return err
 			}
-			remaining -= usedBytes
-			remainingEntries -= usedEntries
+			remainingStream -= stats.StreamBytes
+			remaining -= max(usedBytes, stats.ContentBytes)
+			remainingEntries -= max(usedEntries, stats.Entries)
 		}
 	}
 	return nil

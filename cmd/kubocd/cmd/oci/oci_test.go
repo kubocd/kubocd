@@ -138,3 +138,92 @@ func TestDumpChartDigestPinnedTagExtractsSafely(t *testing.T) {
 		t.Fatalf("expected extracted chart under %s: %v", expectedDir, err)
 	}
 }
+
+func TestDumpChartLongTruncatedAndTransformedTagsDoNotCollide(t *testing.T) {
+	// Normal short tags keep their exact readable <repo>-<tag> name.
+	if got := chartOutputDirName("podinfo", "6.5.0"); got != "podinfo-6.5.0" {
+		t.Fatalf("chartOutputDirName(podinfo, 6.5.0) = %q, want podinfo-6.5.0", got)
+	}
+	// Transformed tags (':' vs '-') and long tags differing past byte 128 must never collide.
+	if a, b := chartOutputDirName("demo", "v1:2"), chartOutputDirName("demo", "v1-2"); a == b {
+		t.Fatalf("transformed tag collided with literal hyphen tag: %q", a)
+	}
+	tagA := strings.Repeat("a", 125) + "1"
+	tagB := strings.Repeat("a", 125) + "2"
+	dirA := chartOutputDirName("demo", tagA)
+	dirB := chartOutputDirName("demo", tagB)
+	if dirA == dirB {
+		t.Fatalf("long truncated tags collided on %q", dirA)
+	}
+	for _, dir := range []string{dirA, dirB} {
+		if err := misc.ValidateSafePathSegment(dir); err != nil {
+			t.Fatalf("chartOutputDirName produced unsafe segment %q (len=%d): %v", dir, len(dir), err)
+		}
+	}
+
+	// Sequential dumpEntry(--chart) calls into the same output directory preserve both extracted charts.
+	root, err := misc.OpenRootedDir(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = root.Root.Close() }()
+	writeChartBlob := func(version string) digest.Digest {
+		var buf bytes.Buffer
+		gz := gzip.NewWriter(&buf)
+		tw := tar.NewWriter(gz)
+		body := []byte("apiVersion: v2\nname: demo\nversion: " + version + "\n")
+		if err := tw.WriteHeader(&tar.Header{Name: "demo/Chart.yaml", Mode: 0o600, Size: int64(len(body))}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tw.Write(body); err != nil {
+			t.Fatal(err)
+		}
+		if err := tw.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if err := gz.Close(); err != nil {
+			t.Fatal(err)
+		}
+		dg := digest.FromBytes(buf.Bytes())
+		blobPath, err := blobName(dg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := root.MkdirAll(filepath.Dir(blobPath), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := root.WriteFile(blobPath, buf.Bytes(), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return dg
+	}
+
+	dgA := writeChartBlob("1.0.1")
+	dgB := writeChartBlob("1.0.2")
+	outDir := t.TempDir()
+	for _, tc := range []struct {
+		tag string
+		dg  digest.Digest
+	}{
+		{tagA, dgA},
+		{tagB, dgB},
+	} {
+		if err := dumpEntry("fixture", global.HelmChartMediaType, tc.dg, &Operation{
+			WorkDir:   root.Path(),
+			Output:    outDir,
+			Chart:     true,
+			ImageRepo: "registry.local/org/demo",
+			ImageTag:  tc.tag,
+		}); err != nil {
+			t.Fatalf("dumpEntry(%s) failed: %v", tc.tag, err)
+		}
+	}
+	gotA, err := os.ReadFile(filepath.Join(outDir, dirA, "demo", "Chart.yaml"))
+	if err != nil || !strings.Contains(string(gotA), "1.0.1") {
+		t.Fatalf("first extracted chart was overwritten or lost: %q (%v)", gotA, err)
+	}
+	gotB, err := os.ReadFile(filepath.Join(outDir, dirB, "demo", "Chart.yaml"))
+	if err != nil || !strings.Contains(string(gotB), "1.0.2") {
+		t.Fatalf("second extracted chart invalid: %q (%v)", gotB, err)
+	}
+}
