@@ -68,6 +68,7 @@ type Operation struct {
 	Output                   string
 	extractedChartDigests    map[digest.Digest]bool
 	cumulativeChartLimits    *archiveio.Limits
+	cumulativeListLimits     *archiveio.Limits
 }
 
 func DumpOci(op *Operation) error {
@@ -98,6 +99,10 @@ func DumpOci(op *Operation) error {
 		if _, dup := seenDigests[descriptor.Digest]; dup {
 			continue
 		}
+		if totalLayers >= maxDumpOCILayers {
+			return fmt.Errorf("OCI index exceeds maximum of %d descriptors", maxDumpOCILayers)
+		}
+		totalLayers++
 		seenDigests[descriptor.Digest] = struct{}{}
 		if err := dumpEntry(fmt.Sprintf("index.descriptor#%d", idx), descriptor.MediaType, descriptor.Digest, op); err != nil {
 			return err
@@ -214,10 +219,15 @@ func dumpEntry(prefix string, mediaType string, value digest.Digest, op *Operati
 		fmt.Printf("-------------------- %s blob:%s... mediaType:'%s'\n%s\n",
 			prefix, value[:15], safeMediaType, misc.SanitizePrintableMultiline(string(yamlBytes)))
 	} else if strings.HasSuffix(mediaType, "tar+gzip") || strings.HasSuffix(mediaType, "tar.gzip") {
-		contents, err := misc.ListTarGzContentsAt(work, name, op.ArchiveLimits)
+		listLimits, err := op.nextArchiveListLimits()
 		if err != nil {
 			return err
 		}
+		contents, listStats, err := misc.ListTarGzContentsAtWithStats(work, name, listLimits)
+		if err != nil {
+			return err
+		}
+		op.consumeArchiveListStats(listStats)
 		fmt.Printf("-------------------- %s blob:%s... mediaType:'%s'\n%s\n", prefix, value[:15], safeMediaType, contents)
 		if op.Chart && op.Output != "" && mediaType == global.HelmChartMediaType {
 			if op.extractedChartDigests == nil {
@@ -231,6 +241,10 @@ func dumpEntry(prefix string, mediaType string, value digest.Digest, op *Operati
 				tagForDir = op.ImageTag + "@" + value.String()
 			}
 			op.extractedChartDigests[value] = true
+			extractLimits, err := op.nextChartExtractLimits()
+			if err != nil {
+				return err
+			}
 			dirName := chartOutputDirName(path.Base(op.ImageRepo), tagForDir)
 			target, _, err := misc.PrepareOutput(op.Output, dirName)
 			if err != nil {
@@ -241,7 +255,6 @@ func dumpEntry(prefix string, mediaType string, value digest.Digest, op *Operati
 				misc.SanitizePrintableText(path.Base(op.ImageRepo)),
 				misc.SanitizePrintableText(op.ImageTag),
 				target.Path())
-			extractLimits := op.nextChartExtractLimits()
 			stats, err := tgz.ExtractAllAtWithStats(work, name, target, extractLimits)
 			if err != nil {
 				return err
@@ -330,35 +343,57 @@ func loadBlobJSON(source misc.RootedDir, value digest.Digest, limits *archiveio.
 	return loadJSONAt(source, name, limits, object)
 }
 
-func (op *Operation) nextChartExtractLimits() *archiveio.Limits {
+func (op *Operation) nextChartExtractLimits() (*archiveio.Limits, error) {
+	return nextCumulativeArchiveLimits(op.ArchiveLimits, &op.cumulativeChartLimits, "extracted chart")
+}
+
+func (op *Operation) consumeChartExtractStats(stats archiveio.Stats) {
+	consumeCumulativeStats(op.cumulativeChartLimits, stats)
+}
+
+func (op *Operation) nextArchiveListLimits() (*archiveio.Limits, error) {
+	return nextCumulativeArchiveLimits(op.ArchiveLimits, &op.cumulativeListLimits, "listed OCI tar.gz")
+}
+
+func (op *Operation) consumeArchiveListStats(stats archiveio.Stats) {
+	consumeCumulativeStats(op.cumulativeListLimits, stats)
+}
+
+func nextCumulativeArchiveLimits(
+	rawBase *archiveio.Limits, state **archiveio.Limits, label string,
+) (*archiveio.Limits, error) {
 	base := archiveio.Defaults()
-	if op.ArchiveLimits != nil {
-		base = *op.ArchiveLimits
+	if rawBase != nil {
+		base = *rawBase
 	}
 	if base.Disabled {
-		return &base
+		return &base, nil
 	}
-	if op.cumulativeChartLimits == nil {
+	if *state == nil {
 		cum := base
 		cum.StreamSize = scaleOCIBudget(base.StreamSize, 4)
 		cum.ContentSize = scaleOCIBudget(base.ContentSize, 4)
 		cum.Entries = min(scaleOCIBudget(base.Entries, 4), 1<<20)
-		op.cumulativeChartLimits = &cum
+		*state = &cum
+	}
+	cum := *state
+	if cum.StreamSize <= 0 || cum.ContentSize <= 0 || cum.Entries <= 0 {
+		return nil, fmt.Errorf("%w: cumulative %s archive budget exceeded", archiveio.ErrLimit, label)
 	}
 	next := base
-	next.StreamSize = min(base.StreamSize, op.cumulativeChartLimits.StreamSize)
-	next.ContentSize = min(base.ContentSize, op.cumulativeChartLimits.ContentSize)
-	next.Entries = min(base.Entries, op.cumulativeChartLimits.Entries)
-	return &next
+	next.StreamSize = min(base.StreamSize, cum.StreamSize)
+	next.ContentSize = min(base.ContentSize, cum.ContentSize)
+	next.Entries = min(base.Entries, cum.Entries)
+	return &next, nil
 }
 
-func (op *Operation) consumeChartExtractStats(stats archiveio.Stats) {
-	if op.cumulativeChartLimits == nil || op.cumulativeChartLimits.Disabled {
+func consumeCumulativeStats(cum *archiveio.Limits, stats archiveio.Stats) {
+	if cum == nil || cum.Disabled {
 		return
 	}
-	op.cumulativeChartLimits.StreamSize -= stats.StreamBytes
-	op.cumulativeChartLimits.ContentSize -= stats.ContentBytes
-	op.cumulativeChartLimits.Entries -= stats.Entries
+	cum.StreamSize -= stats.StreamBytes
+	cum.ContentSize -= stats.ContentBytes
+	cum.Entries -= stats.Entries
 }
 
 func scaleOCIBudget(base, mult int64) int64 {

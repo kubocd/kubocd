@@ -14,6 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
+//nolint:goconst // test inputs read better inline
 package v1alpha1
 
 import (
@@ -393,5 +394,41 @@ func TestNonCanonicalIPv6TransportParityAcrossNormalizeAndMatchers(t *testing.T)
 	}
 	if ok, suffix := MatchOCIRedirectPrefix("[2001:db8:0:0:0:0:0:1]/corp/app:1.0.0", "[2001:db8:0:0:0:0:0:1]/corp/"); !ok || suffix != "app:1.0.0" {
 		t.Fatalf("MatchOCIRedirectPrefix rejected matching strict-HTTPS expanded IPv6 reference: (%v, %q)", ok, suffix)
+	}
+	// All strict-HTTPS alternate spellings of 2001:db8::1 (without "::1") canonicalize identically
+	// so none can bypass a strict-HTTPS PackageRedirect / ImageRedirect / allowlist rule.
+	for _, altStrict := range []string{
+		"[2001:0db8:0:0:0:0:0:1]/corp/app",
+		"[2001:db8::0:1]/corp/app",
+		"[2001:db8::0001]/corp/app",
+	} {
+		normAlt, err := NormalizePackageSource(altStrict)
+		if err != nil || normAlt != "[2001:db8:0:0:0:0:0:1]/corp/app" {
+			t.Fatalf("NormalizePackageSource(%q) = (%q, %v), want [2001:db8:0:0:0:0:0:1]/corp/app", altStrict, normAlt, err)
+		}
+		if ok, suffix := MatchOCIRedirectPrefix(altStrict+":1.0.0", "[2001:db8:0:0:0:0:0:1]/corp/"); !ok || suffix != "app:1.0.0" {
+			t.Fatalf("MatchOCIRedirectPrefix(%q) = (%v, %q), want (true, app:1.0.0)", altStrict, ok, suffix)
+		}
+		if !MatchAllowedPackageSourceForTransport(altStrict, false, []string{"[2001:db8:0:0:0:0:0:1]/corp/"}) {
+			t.Fatalf("MatchAllowedPackageSourceForTransport rejected equivalent strict-HTTPS IPv6 %q", altStrict)
+		}
+	}
+	// Strict-HTTPS public IPv4-mapped IPv6 spellings canonicalize to [::ffff:xxxx:xxxx],
+	// while raw implicit-HTTP "[0:0:0:0:0:ffff::1]" stays transport-isolated.
+	for _, alt4in6 := range []string{
+		"[::ffff:c000:201]/corp/app",
+		"[0:0:0:0:0:ffff:c000:0201]/corp/app",
+		"[::FFFF:C000:0201]/corp/app",
+	} {
+		norm4, err := NormalizePackageSource(alt4in6)
+		if err != nil || norm4 != "[::ffff:c000:0201]/corp/app" {
+			t.Fatalf("NormalizePackageSource(%q) = (%q, %v), want [::ffff:c000:0201]/corp/app", alt4in6, norm4, err)
+		}
+		if ok, suffix := MatchOCIRedirectPrefix(alt4in6+":1.0.0", "[::ffff:c000:0201]/corp/"); !ok || suffix != "app:1.0.0" {
+			t.Fatalf("MatchOCIRedirectPrefix(%q) = (%v, %q), want (true, app:1.0.0)", alt4in6, ok, suffix)
+		}
+	}
+	if ok, _ := MatchOCIRedirectPrefix("[0:0:0:0:0:ffff::1]/corp/app:1.0.0", "[::ffff:0000:0001]/corp/"); ok {
+		t.Fatal("raw implicit-HTTP [0:0:0:0:0:ffff::1] wrongly folded into strict-HTTPS [::ffff:0000:0001]")
 	}
 }

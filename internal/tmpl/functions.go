@@ -35,6 +35,7 @@ import (
 	"strings"
 	"text/template"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/Masterminds/sprig/v3"
@@ -1610,42 +1611,133 @@ func isURLQuerySafeByte(b byte) bool {
 		b == '-' || b == '_' || b == '.' || b == '~' || b == ' '
 }
 
-func escapedByteDelta(name string, b byte) int {
-	switch name {
-	case "html":
-		switch b {
-		case '&', '\'', '"':
-			return 4
-		case '<', '>':
-			return 3
-		case 0:
-			return 2
+func stringEscapedDelta(name, s string, limit int, extra *int) bool {
+	if name == "js" {
+		for i := 0; i < len(s); {
+			b := s[i]
+			if b < 0x80 {
+				switch {
+				case b == '\\' || b == '\'' || b == '"':
+					*extra++
+				case b < 0x20 || b == '<' || b == '>' || b == '&' || b == '=':
+					*extra += 5
+				}
+				i++
+			} else {
+				r, width := utf8.DecodeRuneInString(s[i:])
+				if r == utf8.RuneError && width == 1 {
+					// Invalid UTF-8 byte is replaced by \uFFFD (6 ASCII bytes).
+					*extra += 5
+				} else if !unicode.IsPrint(r) {
+					escLen := 6
+					if r >= 0x10000 {
+						escLen = 10
+					}
+					if escLen > width {
+						*extra += escLen - width
+					}
+				}
+				i += width
+			}
+			if *extra > limit {
+				return true
+			}
 		}
-	case "js":
-		if b < 0x20 || b >= 0x7f || b == '<' || b == '>' || b == '&' || b == '=' || b == '\'' || b == '"' || b == '\\' {
-			return 5
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		b := s[i]
+		if name == "html" {
+			switch b {
+			case '&', '\'', '"':
+				*extra += 4
+			case '<', '>':
+				*extra += 3
+			case 0:
+				*extra += 2
+			}
+		} else if name == "urlquery" && !isURLQuerySafeByte(b) {
+			*extra += 2
 		}
-	case "urlquery":
-		if !isURLQuerySafeByte(b) {
-			return 2
+		if *extra > limit {
+			return true
 		}
 	}
-	return 0
+	return false
+}
+
+func walkEscapedValueBound(name string, v interface{}, depth int, nodes *int, limit int, extra *int) bool {
+	if v == nil || depth > maxTemplateDepth {
+		return false
+	}
+	*nodes++
+	if *nodes > maxTemplateNodes {
+		return true
+	}
+	switch x := v.(type) {
+	case string:
+		return stringEscapedDelta(name, x, limit, extra)
+	case []string:
+		for _, item := range x {
+			if stringEscapedDelta(name, item, limit, extra) {
+				return true
+			}
+		}
+		return false
+	case []interface{}:
+		for _, item := range x {
+			if walkEscapedValueBound(name, item, depth+1, nodes, limit, extra) {
+				return true
+			}
+		}
+		return false
+	case map[string]interface{}:
+		for k, val := range x {
+			if stringEscapedDelta(name, k, limit, extra) ||
+				walkEscapedValueBound(name, val, depth+1, nodes, limit, extra) {
+				return true
+			}
+		}
+		return false
+	}
+	rv := reflect.ValueOf(v)
+	for rv.Kind() == reflect.Interface || rv.Kind() == reflect.Pointer {
+		if rv.IsNil() {
+			return false
+		}
+		rv = rv.Elem()
+	}
+	switch rv.Kind() {
+	case reflect.String:
+		return stringEscapedDelta(name, rv.String(), limit, extra)
+	case reflect.Slice, reflect.Array:
+		if rv.Type().Elem().Kind() == reflect.Uint8 {
+			return false
+		}
+		for i := 0; i < rv.Len(); i++ {
+			if walkEscapedValueBound(name, rv.Index(i).Interface(), depth+1, nodes, limit, extra) {
+				return true
+			}
+		}
+	case reflect.Map:
+		iter := rv.MapRange()
+		for iter.Next() {
+			if walkEscapedValueBound(name, iter.Key().Interface(), depth+1, nodes, limit, extra) ||
+				walkEscapedValueBound(name, iter.Value().Interface(), depth+1, nodes, limit, extra) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func exceedsEscapedTextBound(name string, args []interface{}, baseSize int) bool {
 	extra := 0
+	nodes := 0
 	limit := maxRenderedText - baseSize
 	for _, arg := range args {
-		s, ok := arg.(string)
-		if !ok {
-			continue
-		}
-		for i := 0; i < len(s); i++ {
-			extra += escapedByteDelta(name, s[i])
-			if extra > limit {
-				return true
-			}
+		if walkEscapedValueBound(name, arg, 0, &nodes, limit, &extra) {
+			return true
 		}
 	}
 	return false

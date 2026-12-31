@@ -19,6 +19,7 @@ package cmd
 
 import (
 	"context"
+	"encoding/json"
 	kv1alpha1 "kubocd/api/v1alpha1"
 	"kubocd/cmd/kubocd/cmd/cmn"
 	"kubocd/internal/archiveio"
@@ -34,6 +35,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/yaml"
 )
 
 // The registry address is closed, and the credentials come from the
@@ -217,7 +219,7 @@ l7: &l7 [*l6,*l6,*l6,*l6,*l6,*l6,*l6,*l6]
 					Controller: &isCtrl,
 				}},
 			},
-			Spec: kv1alpha1.ConnectionSpec{Contract: "pg\x1b]52;c;X\x07\u202e"},
+			Spec: kv1alpha1.ConnectionSpec{Contract: "pg\u00a0\x1b]52;c;X\x07\u202e"},
 		}
 		spoofConn := kv1alpha1.Connection{
 			ObjectMeta: metav1.ObjectMeta{
@@ -230,7 +232,7 @@ l7: &l7 [*l6,*l6,*l6,*l6,*l6,*l6,*l6,*l6]
 					Controller: &isCtrl,
 				}},
 			},
-			Spec: kv1alpha1.ConnectionSpec{Contract: "postgres"},
+			Spec: kv1alpha1.ConnectionSpec{Contract: "postgres\u00a0v1"},
 		}
 		k8sCl := fake.NewClientBuilder().WithScheme(sch).WithObjects(&relConn, &spoofConn).Build()
 		origParams := connectionsParams
@@ -276,6 +278,24 @@ l7: &l7 [*l6,*l6,*l6,*l6,*l6,*l6,*l6,*l6]
 			rendered := string(outBuf[:n])
 			if strings.ContainsRune(rendered, '\x1b') || strings.ContainsRune(rendered, '\u202e') {
 				t.Fatalf("displayLinks(%s) leaked raw ANSI/BiDi rune: %q", fmtMode, rendered)
+			}
+			if fmtMode == "json" {
+				if strings.ContainsRune(rendered, '\u00a0') {
+					t.Fatalf("displayLinks(json) leaked raw U+00A0 instead of \\u00a0: %q", rendered)
+				}
+				var parsed []Link
+				if uerr := json.Unmarshal([]byte(rendered), &parsed); uerr != nil || len(parsed) != 2 {
+					t.Fatalf("displayLinks(json) emitted invalid JSON: %v\n%s", uerr, rendered)
+				}
+			}
+			if fmtMode == "yaml" {
+				var parsed []Link
+				if uerr := yaml.Unmarshal([]byte(rendered), &parsed); uerr != nil || len(parsed) != 2 {
+					t.Fatalf("displayLinks(yaml) emitted invalid YAML: %v\n%s", uerr, rendered)
+				}
+				if parsed[0].Contract != "postgres\u00a0v1" {
+					t.Fatalf("displayLinks(yaml) corrupted U+00A0 value: got %q", parsed[0].Contract)
+				}
 			}
 		}
 	})

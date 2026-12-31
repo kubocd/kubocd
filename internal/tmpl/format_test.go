@@ -198,4 +198,29 @@ func TestTier2EscapeBuiltinsPrecheckWorstCaseExpansion(t *testing.T) {
 			t.Fatalf("plain 1 MiB html failed: len=%d err=%v", len(got), err)
 		}
 	}
+	// Positive cases for js: 800 KiB of printable UTF-8 ("é") and 1.2 MiB with 600k quotes succeed.
+	{
+		tt, err := New("", "{{ js .s }}", "", PackageFunctions(false))
+		if err != nil {
+			t.Fatal(err)
+		}
+		utf8Text := strings.Repeat("é", 400000)
+		if got, err := tt.RenderToText(map[string]interface{}{"s": utf8Text}); err != nil || got != utf8Text {
+			t.Fatalf("800 KiB printable UTF-8 js failed: len=%d err=%v", len(got), err)
+		}
+		quotedText := strings.Repeat(`"a`, 600000)
+		if got, err := tt.RenderToText(map[string]interface{}{"s": quotedText}); err != nil || len(got) != 1800000 {
+			t.Fatalf("1.2 MiB quoted js failed: len=%d err=%v", len(got), err)
+		}
+	}
+	// Container arguments (list / dict) wrapping 3.9 MiB of '&' hit pre-allocation ErrLimit across js/html/urlquery.
+	for _, expr := range []string{"{{ js (list .s) }}", "{{ html (list .s) }}", `{{ urlquery (dict "k" .s) }}`} {
+		tt, err := New("", expr, "", PackageFunctions(false))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tt.RenderToText(map[string]interface{}{"s": strings.Repeat("&", 3900000)}); !errors.Is(err, ErrLimit) {
+			t.Fatalf("%s on 3.9 MiB '&' container arg should fail with ErrLimit, got %v", expr, err)
+		}
+	}
 }

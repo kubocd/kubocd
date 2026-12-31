@@ -168,20 +168,49 @@ func hasFluxIPv6PlainHTTPMarker(lowerBracket string) bool {
 	return strings.Contains(lowerBracket, "::1") || strings.Contains(lowerBracket, "127.0.0.1")
 }
 
+// canonicalExpandedIPv6 formats an IPv6 address as 8 uncompressed lowercase hex
+// hextets ("[x:x:x:x:x:x:x:x]"), providing a unique canonical representation free
+// of "::1" and "127.0.0.1" markers for strict-HTTPS IPv6 literals whose RFC 5952
+// compressed form would introduce "::1".
+func canonicalExpandedIPv6(addr netip.Addr) string {
+	b := addr.As16()
+	return fmt.Sprintf("[%x:%x:%x:%x:%x:%x:%x:%x]",
+		uint16(b[0])<<8|uint16(b[1]),
+		uint16(b[2])<<8|uint16(b[3]),
+		uint16(b[4])<<8|uint16(b[5]),
+		uint16(b[6])<<8|uint16(b[7]),
+		uint16(b[8])<<8|uint16(b[9]),
+		uint16(b[10])<<8|uint16(b[11]),
+		uint16(b[12])<<8|uint16(b[13]),
+		uint16(b[14])<<8|uint16(b[15]),
+	)
+}
+
+// canonicalHex4In6 formats an IPv4-mapped IPv6 address in canonical hex form
+// ("[::ffff:xxxx:xxxx]"), which is accepted by OCI distribution/reference and free
+// of "::1" and "127.0.0.1" markers.
+func canonicalHex4In6(addr netip.Addr) string {
+	b := addr.As16()
+	return fmt.Sprintf("[::ffff:%02x%02x:%02x%02x]", b[12], b[13], b[14], b[15])
+}
+
 // normalizeEmittedOCIHost lowercases an OCI registry host[:port] and rewrites
-// zone-less non-4in6 bracketed IPv6 literals to RFC 5952 canonical form when
-// doing so does not introduce an implicit plain-HTTP marker ("::1" or "127.0.0.1")
-// that was absent from the raw input.
+// zone-less bracketed IPv6 literals to a deterministic canonical form without
+// introducing a Flux plain-HTTP marker ("::1" or "127.0.0.1") absent from the raw input.
 func normalizeEmittedOCIHost(hostPort string) string {
 	h := lowercaseASCII(hostPort)
 	if strings.HasPrefix(h, "[") {
 		if closeIdx := strings.IndexByte(h, ']'); closeIdx > 1 {
 			rawBracket := h[:closeIdx+1]
-			if addr, err := netip.ParseAddr(h[1:closeIdx]); err == nil && addr.Is6() && addr.Zone() == "" && !addr.Is4In6() {
+			if addr, err := netip.ParseAddr(h[1:closeIdx]); err == nil && addr.Is6() && addr.Zone() == "" {
+				if addr.Is4In6() {
+					return canonicalHex4In6(addr) + h[closeIdx+1:]
+				}
 				rfc5952 := "[" + addr.String() + "]"
 				if hasFluxIPv6PlainHTTPMarker(rawBracket) || !hasFluxIPv6PlainHTTPMarker(rfc5952) {
 					return rfc5952 + h[closeIdx+1:]
 				}
+				return canonicalExpandedIPv6(addr) + h[closeIdx+1:]
 			}
 		}
 	}
@@ -189,11 +218,10 @@ func normalizeEmittedOCIHost(hostPort string) string {
 }
 
 // canonicalOCIHostWithOptions lowercases the ASCII registry host, canonicalizes
-// zone-less non-4in6 bracketed IPv6 literals when doing so preserves Flux's
-// plain-HTTP marker state (or unconditionally when preserveTransportClass is
-// false), strips defaultPort when specified (e.g. "443" for HTTPS or "80" for
-// plain HTTP, including leading zeros), and strips a single trailing DNS root
-// dot on non-IPv4 hostnames.
+// zone-less bracketed IPv6 literals while preserving Flux's plain-HTTP marker
+// class when preserveTransportClass is true, strips defaultPort when specified
+// (e.g. "443" for HTTPS or "80" for plain HTTP, including leading zeros), and
+// strips a single trailing DNS root dot on non-IPv4 hostnames.
 func canonicalOCIHostWithOptions(hostPort, defaultPort string, preserveTransportClass bool) string {
 	h := lowercaseASCII(hostPort)
 	if strings.HasPrefix(h, "[") {
@@ -202,11 +230,21 @@ func canonicalOCIHostWithOptions(hostPort, defaultPort string, preserveTransport
 			return h
 		}
 		host := h[:closeIdx+1]
-		if addr, err := netip.ParseAddr(h[1:closeIdx]); err == nil && addr.Is6() && addr.Zone() == "" && !addr.Is4In6() {
-			rfc5952 := "[" + addr.String() + "]"
-			if !preserveTransportClass ||
-				hasFluxIPv6PlainHTTPMarker(host) == hasFluxIPv6PlainHTTPMarker(rfc5952) {
-				host = rfc5952
+		if addr, err := netip.ParseAddr(h[1:closeIdx]); err == nil && addr.Is6() && addr.Zone() == "" {
+			rawMarker := hasFluxIPv6PlainHTTPMarker(host)
+			if addr.Is4In6() {
+				hexForm := canonicalHex4In6(addr)
+				if !preserveTransportClass || rawMarker == hasFluxIPv6PlainHTTPMarker(hexForm) {
+					host = hexForm
+				}
+			} else {
+				rfc5952 := "[" + addr.String() + "]"
+				rfcMarker := hasFluxIPv6PlainHTTPMarker(rfc5952)
+				if !preserveTransportClass || rawMarker == rfcMarker {
+					host = rfc5952
+				} else if !rawMarker && rfcMarker {
+					host = canonicalExpandedIPv6(addr)
+				}
 			}
 		}
 		rem := h[closeIdx+1:]

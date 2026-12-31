@@ -36,6 +36,10 @@ const (
 	MaxMergedContextNodes = 100000
 	// MaxContextStatusBytes caps marshaled Context.status.context below etcd's 1.5 MiB request limit.
 	MaxContextStatusBytes = 1 << 20
+	// MaxContextObjectPayloadBytes caps combined Context.spec.context + Context.status.context below etcd's 1.5 MiB limit.
+	MaxContextObjectPayloadBytes = 1280 << 10
+	// MaxReleaseDebugDumpBytes caps optional Release.status.{context,parameters} debug dumps below etcd's 1.5 MiB limit.
+	MaxReleaseDebugDumpBytes = 256 << 10
 	// MaxConnectionValuesBytes caps cumulative raw Connection.spec.values decoded in one Release BuildInputModel pass.
 	MaxConnectionValuesBytes = 4 << 20
 	// MaxSpecPatchRawBytes caps the raw JSON size of a single specPatch payload.

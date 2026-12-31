@@ -401,4 +401,45 @@ func TestPreviewClaimsRejectsUntrustedUnreadyAmbiguousAndInvalidProvisioners(t *
 	if err := runSchemaPreview(asymmetricOneOfSchema, `{"host":"db.internal"}`); err != nil {
 		t.Fatalf("asymmetric oneOf with partial announced host failed PreviewClaims: %v", err)
 	}
+
+	// Definition containing if:$ref, RFC 6901 escaped definition names (~1), and non-definitions
+	// predicate $ref (#/properties/legacy) must keep predicate completeness intact while relaxing
+	// non-predicate consumers.
+	const nestedDefIfAndEscapedSchema = `{
+		"$schema": "http://json-schema.org/draft-07/schema#",
+		"definitions": {
+			"auth/tls": {"type": "object", "required": ["tlsEnabled"]},
+			"dbCfg": {
+				"type": "object",
+				"required": ["host", "password"],
+				"properties": {
+					"host": {"type": "string"},
+					"password": {"type": "string"},
+					"tlsEnabled": {"type": "boolean"},
+					"port": {"type": "integer"}
+				},
+				"if": {"$ref": "#/definitions/auth~1tls"},
+				"then": {"properties": {"port": {"minimum": 443}}}
+			}
+		},
+		"type": "object",
+		"properties": {
+			"db": {"$ref": "#/definitions/dbCfg"},
+			"legacy": {
+				"type": "object",
+				"required": ["deprecatedToken"],
+				"properties": {"deprecatedToken": {"type": "string"}}
+			},
+			"modern": {"not": {"$ref": "#/properties/legacy"}}
+		}
+	}`
+	if err := runSchemaPreview(nestedDefIfAndEscapedSchema, `{"db":{"host":"pg","port":80},"modern":{"other":"ok"}}`); err != nil {
+		t.Fatalf("nested definition if:$ref and not:#/properties/legacy failed PreviewClaims: %v", err)
+	}
+	if err := runSchemaPreview(nestedDefIfAndEscapedSchema, `{"db":{"host":"pg","tlsEnabled":true,"port":80}}`); err == nil {
+		t.Fatal("expected nested definition if:#/definitions/auth~1tls to enforce minimum:443 when tlsEnabled is announced")
+	}
+	if err := runSchemaPreview(nestedDefIfAndEscapedSchema, `{"modern":{"deprecatedToken":"x"}}`); err == nil {
+		t.Fatal("expected not:#/properties/legacy to reject announced deprecatedToken")
+	}
 }

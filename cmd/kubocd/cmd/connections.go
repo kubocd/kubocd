@@ -289,13 +289,13 @@ func displayLinks(links []Link) error {
 		if err != nil {
 			return fmt.Errorf("unable to encode links as json: %w", err)
 		}
-		fmt.Println(misc.SanitizePrintableMultiline(string(out)))
+		fmt.Println(misc.EscapeJSONNonPrintable(out))
 	case "yaml":
 		out, err := misc.MarshalYAML(links)
 		if err != nil {
 			return fmt.Errorf("unable to encode links as yaml: %w", err)
 		}
-		fmt.Print(misc.SanitizePrintableMultiline(string(out)))
+		fmt.Print(misc.SanitizeTerminalMultiline(string(out)))
 	default:
 		return fmt.Errorf("invalid output format: '%s'. Must be one of table|json|yaml",
 			misc.SanitizePrintableText(connectionsParams.output))

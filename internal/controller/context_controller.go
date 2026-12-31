@@ -178,9 +178,19 @@ func (r *ContextReconciler) reconcile2(ctx context.Context, req ctrl.Request, lo
 		if err != nil {
 			return r.reportError(op, NewReconcileError(fmt.Errorf("unable to marshal result"), false, "ContextError")) // Should not occurs
 		}
+		specBytes := 0
+		if kcontext.Spec.Context != nil {
+			specBytes = len(kcontext.Spec.Context.Raw)
+		}
 		if len(ba) > MaxContextStatusBytes {
 			return r.reportError(op, NewReconcileError(
 				fmt.Errorf("%w: merged status context exceeds %d bytes", errContextTooLarge, MaxContextStatusBytes),
+				true, reasonContextTooLarge))
+		}
+		if specBytes+len(ba) > MaxContextObjectPayloadBytes {
+			return r.reportError(op, NewReconcileError(
+				fmt.Errorf("%w: combined spec and merged status context exceeds %d bytes",
+					errContextTooLarge, MaxContextObjectPayloadBytes),
 				true, reasonContextTooLarge))
 		}
 		if _, err := misc.CountJSONBounds(ba, MaxCRDJSONDepth, MaxCRDJSONNodes); err != nil {

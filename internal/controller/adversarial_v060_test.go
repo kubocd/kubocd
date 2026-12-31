@@ -1173,4 +1173,42 @@ modules:
 	if fetcher.stagingDir != customStage {
 		t.Fatalf("fetcher.stagingDir = %q, want %q", fetcher.stagingDir, customStage)
 	}
+
+	// 5. Combined Context spec + merged status exceeding MaxContextObjectPayloadBytes fails fatally
+	// with ContextTooLarge and clears stale READY status.context so etcd Status().Update fits.
+	ctxScheme := runtime.NewScheme()
+	_ = kv1alpha1.AddToScheme(ctxScheme)
+	bigParent := &kv1alpha1.Context{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "parent-ctx", Generation: 1},
+		Spec:       kv1alpha1.ContextSpec{Context: &apiextensionsv1.JSON{Raw: []byte(`{"p":"` + strings.Repeat("p", 700<<10) + `"}`)}},
+		Status:     kv1alpha1.ContextStatus{Phase: kv1alpha1.ContextPhaseReady, ObservedGeneration: 1},
+	}
+	bigChild := &kv1alpha1.Context{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "child-ctx", Generation: 1},
+		Spec: kv1alpha1.ContextSpec{
+			Parents: []kv1alpha1.NamespacedName{{Namespace: "apps", Name: "parent-ctx"}},
+			Context: &apiextensionsv1.JSON{Raw: []byte(`{"c":"` + strings.Repeat("c", 650<<10) + `"}`)},
+		},
+		Status: kv1alpha1.ContextStatus{
+			Phase:              kv1alpha1.ContextPhaseReady,
+			ObservedGeneration: 1,
+			Context:            &apiextensionsv1.JSON{Raw: []byte(`{"old":1}`)},
+		},
+	}
+	ctxCl := fake.NewClientBuilder().WithScheme(ctxScheme).WithObjects(bigParent, bigChild).
+		WithStatusSubresource(&kv1alpha1.Context{}).Build()
+	ctxRec := &ContextReconciler{Client: ctxCl, EventRecorder: record.NewFakeRecorder(4), Logger: logr.Discard()}
+	if _, err := ctxRec.Reconcile(context.Background(), ctrl.Request{
+		NamespacedName: types.NamespacedName{Namespace: "apps", Name: "child-ctx"},
+	}); err != nil {
+		t.Fatalf("expected fatal ContextTooLarge without requeue error, got %v", err)
+	}
+	gotCtx := &kv1alpha1.Context{}
+	if err := ctxCl.Get(context.Background(), types.NamespacedName{Namespace: "apps", Name: "child-ctx"}, gotCtx); err != nil {
+		t.Fatal(err)
+	}
+	if gotCtx.Status.Phase != kv1alpha1.ContextPhaseError || gotCtx.Status.Context != nil {
+		t.Fatalf("expected ERROR Context with cleared status.context, got phase=%s ctx=%v",
+			gotCtx.Status.Phase, gotCtx.Status.Context)
+	}
 }

@@ -516,8 +516,8 @@ func (r *ReleaseReconciler) reconcile2(ctx context.Context, req ctrl.Request, lo
 	ociArtifact := ociRepository.Status.Artifact
 	revision := ociArtifact.Revision
 	// When suspended after an active revision was already served, keep the served HelmRepository,
-	// published chart directory, metadata, and delete protection bound to the active frozen revision
-	// instead of staging or evaluating an unserved floating-tag revision.
+	// delete protection, and any still-present /works emptyDir chart directory bound to the active
+	// frozen revision instead of staging or evaluating an unserved floating-tag revision.
 	if op.release.Spec.Suspended {
 		servedRev, servedErr := r.activeServedRevision(op, metaFolder)
 		if servedErr != nil {
@@ -687,6 +687,9 @@ func (r *ReleaseReconciler) reconcile2(ctx context.Context, req ctrl.Request, lo
 		if err != nil {
 			return r.reportError(op, NewReconcileError(fmt.Errorf("unable to marshal context"), false, "ContextError"), forceUpdate)
 		}
+		if len(ba) > MaxReleaseDebugDumpBytes {
+			ba = []byte(`{"truncated":true}`)
+		}
 		if op.release.Status.Context == nil || !bytes.Equal(op.release.Status.Context.Raw, ba) {
 			op.release.Status.Context = &apiextensionsv1.JSON{
 				Raw: ba,
@@ -713,6 +716,9 @@ func (r *ReleaseReconciler) reconcile2(ctx context.Context, req ctrl.Request, lo
 		ba, err := json.Marshal(&parameters)
 		if err != nil {
 			return r.reportError(op, NewReconcileError(fmt.Errorf("unable to marshal parameters"), false, "ParametersError"), forceUpdate)
+		}
+		if len(ba) > MaxReleaseDebugDumpBytes {
+			ba = []byte(`{"truncated":true}`)
 		}
 		if op.release.Status.Parameters == nil || !bytes.Equal(op.release.Status.Parameters.Raw, ba) {
 			op.release.Status.Parameters = &apiextensionsv1.JSON{

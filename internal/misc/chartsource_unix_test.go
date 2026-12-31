@@ -109,4 +109,10 @@ func TestChartSourceSymlinkedRootCopyAndRootLinkTargetNormalization(t *testing.T
 	if rel, ok := rootLinkTarget("/workspace/root", "/workspace/root//charts/demo"); !ok || rel != "charts/demo" {
 		t.Fatalf("rootLinkTarget repeated slash = (%q, %v), want (\"charts/demo\", true)", rel, ok)
 	}
+	if _, _, err := src.Resolve(""); err == nil {
+		t.Fatal("expected Resolve(\"\") to be rejected")
+	}
+	if _, _, err := src.Resolve("/Chart.yaml"); err == nil {
+		t.Fatal("expected Resolve(\"/Chart.yaml\") to be rejected")
+	}
 }

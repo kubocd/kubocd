@@ -142,6 +142,7 @@ func FetchArchivesAt(printPrefix string, pck *kubopackage.Package, assembly, wor
 			if module.Source.Oci != nil {
 				op := &oci.Operation{
 					AllowInsecureCredentials: sourceOptions(sourceOpts).AllowInsecureCredentials,
+					ArchiveLimits:            sourceOptions(sourceOpts).ArchiveLimits,
 					ImageRepo:                module.Source.Oci.Repository,
 					ImageTag:                 module.Source.Oci.Tag,
 					Insecure:                 module.Source.Oci.Insecure,
@@ -285,7 +286,7 @@ func getHelmChartArchiveFromGit(printPrefix, url, branch, tag, chartPath, module
 	}
 	archive := archiveFile.Path()
 
-	fmt.Printf("%sCloning git repository '%s'\n", printPrefix, policy.redact(url))
+	fmt.Printf("%sCloning git repository '%s'\n", printPrefix, misc.SanitizePrintableText(policy.redact(url)))
 	options := &git.CloneOptions{
 		URL:           url,
 		Progress:      io.Discard,
@@ -373,7 +374,7 @@ func isChartItem(fileName string, extraFilePrefixes []string) bool {
 func getHelmCharArchiveFromLocal(printPrefix, chartLocation, moduleName, workDir string,
 	sourceOpts ...SourceOptions) (string, error) {
 	opts := sourceOptions(sourceOpts)
-	fmt.Printf("%sFetching chart from '%s'\n", printPrefix, chartLocation)
+	fmt.Printf("%sFetching chart from '%s'\n", printPrefix, misc.SanitizePrintableText(chartLocation))
 	work, err := misc.OpenRootedDir(workDir)
 	if err != nil {
 		return "", err
@@ -397,7 +398,7 @@ func getHelmCharArchiveFromLocal(printPrefix, chartLocation, moduleName, workDir
 			return "", err
 		}
 		defer func() { _ = root.Close() }()
-		if err := source.CopyTreeWithTracker(".", root, "chart", true, newCopyTreeTracker(opts.ArchiveLimits)); err != nil {
+		if err := source.CopyTreeWithTracker(".", root, "chart", false, newCopyTreeTracker(opts.ArchiveLimits)); err != nil {
 			return "", wrapCopyTreeLimit(err)
 		}
 		if err := checkLegacyChart(chartCopy, loc1, map[string]bool{}, newCopyTreeTracker(opts.ArchiveLimits)); err != nil {

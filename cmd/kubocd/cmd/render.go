@@ -255,6 +255,7 @@ var renderCmd = &cobra.Command{
 				}
 				op := &oci.Operation{
 					AllowInsecureCredentials: renderParams.sourceOptions.AllowInsecureCredentials,
+					ArchiveLimits:            renderParams.sourceOptions.ArchiveLimits,
 					WorkDir:                  workDir,
 					ImageRepo:                strings.TrimPrefix(ociRepository.Spec.URL, "oci://"),
 					ImageTag:                 ociReference(ociRepository.Spec.Reference),

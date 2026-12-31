@@ -548,3 +548,31 @@ func TestSkipGitBlocksSymlinkPathAndDependencyBypass(t *testing.T) {
 		}
 	})
 }
+
+func TestLocalChartOptOutSupportsRelativeExternalAndDirectorySymlinks(t *testing.T) {
+	base := t.TempDir()
+	chartDir := filepath.Join(base, "charts", "app")
+	sourceChart(t, chartDir)
+	sourceWrite(t, filepath.Join(base, "shared", "rel.yaml"), "kind: Service\n")
+	sourceWrite(t, filepath.Join(base, "shared-dir", "cm.yaml"), "kind: ConfigMap\n")
+
+	relTarget, err := filepath.Rel(filepath.Join(chartDir, "templates"), filepath.Join(base, "shared", "rel.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	sourceLink(t, relTarget, filepath.Join(chartDir, "templates", "rel.yaml"))
+	sourceLink(t, filepath.Join(base, "shared-dir"), filepath.Join(chartDir, "templates", "common"))
+	sourceHelm(t, ":")
+
+	archive, err := getHelmCharArchiveFromLocal("", chartDir, "main", t.TempDir(), SourceOptions{AllowExternalLinks: true})
+	if err != nil {
+		t.Fatalf("getHelmCharArchiveFromLocal with relative/directory external symlinks failed: %v", err)
+	}
+	contents := sourceContents(t, archive)
+	if contents["main/templates/rel.yaml"] != "kind: Service\n" {
+		t.Fatalf("relative external symlink missing or wrong: %q", contents["main/templates/rel.yaml"])
+	}
+	if contents["main/templates/common/cm.yaml"] != "kind: ConfigMap\n" {
+		t.Fatalf("directory external symlink missing or wrong: %q", contents["main/templates/common/cm.yaml"])
+	}
+}

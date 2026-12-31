@@ -1728,4 +1728,105 @@ func TestAncestorDefaultsOnMarkersAndRawJSONNumberBounds(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("valid json.Number rejected: %v", err)
 	}
+
+	// 5. Shadowed intermediate defaults ({}, null, []) cannot erase an outer ancestor default
+	// targeting x-kubocd-claim or x-kubocd-connection-ref, nor can an inner default under an
+	// unrelated outer default inject into a descendant marker when the user passes parent={}.
+	for name, shadowed := range map[string]map[string]interface{}{
+		"nested empty default shadowing outer connectionRef": {
+			"$schema": draft07,
+			"type":    "object",
+			"default": map[string]interface{}{"nested": map[string]interface{}{"db": "other-ns/secret-conn"}},
+			"properties": map[string]interface{}{
+				"nested": map[string]interface{}{
+					"type":    "object",
+					"default": map[string]interface{}{},
+					"properties": map[string]interface{}{
+						"db": map[string]interface{}{
+							"type":              "string",
+							MarkerConnectionRef: map[string]interface{}{"contract": "postgres"},
+						},
+					},
+				},
+			},
+		},
+		"nested null default shadowing outer claim": {
+			"$schema": draft07,
+			"type":    "object",
+			"default": map[string]interface{}{"nested": map[string]interface{}{"db": map[string]interface{}{"connection": "prod"}}},
+			"properties": map[string]interface{}{
+				"nested": map[string]interface{}{
+					"type":    "object",
+					"default": nil,
+					"properties": map[string]interface{}{
+						"db": map[string]interface{}{
+							"type":      "string",
+							MarkerClaim: map[string]interface{}{"contract": "postgres"},
+						},
+					},
+				},
+			},
+		},
+		"nested empty array default shadowing outer array connectionRef": {
+			"$schema": draft07,
+			"type":    "object",
+			"default": map[string]interface{}{"dbs": []interface{}{"prod-secret"}},
+			"properties": map[string]interface{}{
+				"dbs": map[string]interface{}{
+					"type":    "array",
+					"default": []interface{}{},
+					"items": map[string]interface{}{
+						"type":              "string",
+						MarkerConnectionRef: map[string]interface{}{"contract": "postgres"},
+					},
+				},
+			},
+		},
+		"inner default under outer unrelated sibling default": {
+			"$schema": draft07,
+			"type":    "object",
+			"default": map[string]interface{}{"nested": map[string]interface{}{"other": 1}},
+			"properties": map[string]interface{}{
+				"nested": map[string]interface{}{
+					"type":    "object",
+					"default": map[string]interface{}{"db": "prod-secret"},
+					"properties": map[string]interface{}{
+						"other": map[string]interface{}{"type": "integer"},
+						"db": map[string]interface{}{
+							"type":              "string",
+							MarkerConnectionRef: map[string]interface{}{"contract": "postgres"},
+						},
+					},
+				},
+			},
+		},
+	} {
+		if _, err := CompileSchema(shadowed); err == nil {
+			t.Fatalf("%s: expected CompileSchema rejection", name)
+		}
+	}
+
+	// 6. Marker-free schema with a large default array (400 items x 30 properties) stays linear
+	// without multiplying MaxSchemaNodes.
+	itemProps := make(map[string]interface{}, 30)
+	for i := range 30 {
+		itemProps[fmt.Sprintf("field_%02d", i)] = map[string]interface{}{"type": "string"}
+	}
+	bigDef := make([]interface{}, 400)
+	for i := range bigDef {
+		bigDef[i] = map[string]interface{}{"field_00": "v"}
+	}
+	if _, err := CompileSchema(map[string]interface{}{
+		"$schema": draft07,
+		"type":    "object",
+		"properties": map[string]interface{}{
+			"rules": map[string]interface{}{
+				"type":    "array",
+				"default": bigDef,
+				"items":   map[string]interface{}{"type": "object", "properties": itemProps},
+			},
+		},
+	}); err != nil {
+		t.Fatalf("valid marker-free large default array schema rejected: %v", err)
+	}
 }

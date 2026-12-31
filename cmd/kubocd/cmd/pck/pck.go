@@ -53,7 +53,8 @@ func Dump(arg, workDir string, insecure, anonymous, charts bool, output string,
 			return err
 		}
 		op := &oci.Operation{AllowInsecureCredentials: allowInsecureCredentials,
-			WorkDir: work.Path(), ImageRepo: imageRepo, ImageTag: imageTag,
+			ArchiveLimits: limits,
+			WorkDir:       work.Path(), ImageRepo: imageRepo, ImageTag: imageTag,
 			Insecure: insecure, Anonymous: anonymous}
 		archive, err := oci.GetContentFromOci("", op, global.PackageContentMediaType)
 		if err != nil {

@@ -21,6 +21,9 @@ import (
 	"archive/tar"
 	"bytes"
 	"compress/gzip"
+	"errors"
+	"fmt"
+	"kubocd/internal/archiveio"
 	"kubocd/internal/global"
 	"kubocd/internal/misc"
 	"os"
@@ -336,5 +339,56 @@ func TestDumpEntryRejectsDeepJSONAndDeduplicatesChartLayers(t *testing.T) {
 	dupEntries, err := os.ReadDir(dupOut)
 	if err != nil || len(dupEntries) != 1 {
 		t.Fatalf("expected duplicate chart layer digest to extract once, got %d dirs (%v)", len(dupEntries), err)
+	}
+
+	// Exhausting 4x cumulative chart extraction budget across 5 distinct chart layers returns
+	// archiveio.ErrLimit before creating the 5th output directory.
+	limOut := t.TempDir()
+	smallLim := archiveio.Defaults()
+	smallLim.ContentSize = 32
+	limOp := &Operation{
+		WorkDir:       root.Path(),
+		Output:        limOut,
+		Chart:         true,
+		ImageRepo:     "registry.local/org/cap-demo",
+		ImageTag:      "1.0.0",
+		ArchiveLimits: &smallLim,
+	}
+	writeSizedChart := func(idx int) digest.Digest {
+		var b bytes.Buffer
+		gzw := gzip.NewWriter(&b)
+		twr := tar.NewWriter(gzw)
+		payload := []byte(fmt.Sprintf("apiVersion: v2\nname: c%d\nversion: 1.0.0\n", idx)[:32])
+		if err := twr.WriteHeader(&tar.Header{Name: "demo/Chart.yaml", Mode: 0o600, Size: int64(len(payload))}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := twr.Write(payload); err != nil {
+			t.Fatal(err)
+		}
+		_ = twr.Close()
+		_ = gzw.Close()
+		dg := digest.FromBytes(b.Bytes())
+		bp, err := blobName(dg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = root.MkdirAll(filepath.Dir(bp), 0o755)
+		if err := root.WriteFile(bp, b.Bytes(), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return dg
+	}
+	for i := range 4 {
+		if err := dumpEntry(fmt.Sprintf("l%d", i), global.HelmChartMediaType, writeSizedChart(i), limOp); err != nil {
+			t.Fatalf("layer %d within 4x budget failed: %v", i, err)
+		}
+	}
+	err = dumpEntry("l4", global.HelmChartMediaType, writeSizedChart(4), limOp)
+	if !errors.Is(err, archiveio.ErrLimit) {
+		t.Fatalf("expected archiveio.ErrLimit on 5th chart layer, got %v", err)
+	}
+	limDirs, rerr := os.ReadDir(limOut)
+	if rerr != nil || len(limDirs) != 4 {
+		t.Fatalf("expected 4 extracted dirs (no stray 5th empty dir), got %d (%v)", len(limDirs), rerr)
 	}
 }

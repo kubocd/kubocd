@@ -387,4 +387,23 @@ func TestPackageGroomEnforcesTemplateHeaderAndExpansionCaps(t *testing.T) {
 			t.Fatalf("expected undeclared parameter to fail validation when schema.parameters is {}, got res=%v err=%v", res, err)
 		}
 	})
+
+	t.Run("duplicate rendered provisioners error withholds rendered name and contract values", func(t *testing.T) {
+		pck := newMinimal()
+		pck.Provisioners = `
+- name: "{{ .Parameters.secret }}"
+  contract: "{{ .Parameters.secret }}"
+- name: "{{ .Parameters.secret }}"
+  contract: "{{ .Parameters.secret }}"
+`
+		if err := pck.Groom(nil, tmpl.PackageFunctions(false)); err != nil {
+			t.Fatal(err)
+		}
+		_, err := pck.Render(map[string]interface{}{
+			"Parameters": map[string]interface{}{"secret": "SUPER_SECRET_PROVISIONER_VAL"},
+		}, &kv1alpha1.Release{})
+		if err == nil || strings.Contains(err.Error(), "SUPER_SECRET_PROVISIONER_VAL") {
+			t.Fatalf("duplicate provisioner error leaked rendered secret or succeeded: %v", err)
+		}
+	})
 }

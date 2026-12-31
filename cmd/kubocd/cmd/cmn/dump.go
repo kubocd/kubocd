@@ -57,7 +57,7 @@ func DumpErr(output string, fileName string, ap interface{}) error {
 		}
 		fmt.Printf("Create %s\n", misc.SanitizePrintableText(target))
 	} else {
-		fmt.Print(misc.SanitizePrintableMultiline(out))
+		fmt.Print(misc.SanitizeTerminalMultiline(out))
 	}
 	return nil
 }
@@ -92,7 +92,7 @@ func DumpTxtErr(output string, fileName string, txt string) error {
 		}
 		fmt.Printf("Create %s\n", misc.SanitizePrintableText(target))
 	} else {
-		fmt.Print(misc.SanitizePrintableMultiline(out))
+		fmt.Print(misc.SanitizeTerminalMultiline(out))
 	}
 	return nil
 }

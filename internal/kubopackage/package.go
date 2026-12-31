@@ -665,7 +665,7 @@ func (pck *Package) renderProvisioners(model map[string]interface{}, renderer *t
 		totalBytes += entryBytes
 		key := provisionerKey{name: p.Name, contract: p.Contract}
 		if _, ok := declared[key]; ok {
-			return nil, fmt.Errorf("provisioners[%d]: provisioner '%s' of contract '%s' is declared twice", idx, p.Name, p.Contract)
+			return nil, fmt.Errorf("provisioners[%d]: duplicate provisioner declaration", idx)
 		}
 		declared[key] = struct{}{}
 	}

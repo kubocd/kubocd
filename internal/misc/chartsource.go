@@ -54,6 +54,9 @@ func OpenChartSource(dir string, allowExternal bool) (*ChartSource, error) {
 func (s *ChartSource) Close() error { return s.Root.Close() }
 
 func (s *ChartSource) Resolve(name string) (string, os.FileInfo, error) {
+	if name == "" || filepath.IsAbs(name) {
+		return "", nil, fmt.Errorf("chart source path %q is outside its trusted root", name)
+	}
 	return s.resolve(joinPathComponents(s.prefix, name), name, 0)
 }
 
@@ -191,7 +194,7 @@ func (s *ChartSource) copyTree(name string, dst *os.Root, target string, preserv
 	if err := tracker.chargeEntry(); err != nil {
 		return err
 	}
-	if preserveLinks && filepath.Clean(name) != "." {
+	if preserveLinks && len(active) > 0 && filepath.Clean(name) != "." {
 		linkInfo, err := s.Root.Lstat(filepath.Join(s.prefix, name))
 		if err != nil {
 			return err
