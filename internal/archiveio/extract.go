@@ -168,6 +168,7 @@ func ExtractExactFile(ctx context.Context, input io.Reader, targetPath string, d
 
 	seenFiles := make(map[string]struct{})
 	seenDirs := make(map[string]struct{})
+	var staged bytes.Buffer
 	found := false
 	for {
 		header, err := reader.Next()
@@ -182,7 +183,7 @@ func ExtractExactFile(ctx context.Context, input io.Reader, targetPath string, d
 			return err
 		}
 		if header.Typeflag == tar.TypeReg && clean == want {
-			if err := reader.CopyMetadata(dst); err != nil {
+			if err := reader.CopyMetadata(&staged); err != nil {
 				return err
 			}
 			found = true
@@ -191,7 +192,8 @@ func ExtractExactFile(ctx context.Context, input io.Reader, targetPath string, d
 	if !found {
 		return fmt.Errorf("file '%s' not found in archive", want)
 	}
-	return nil
+	_, err = io.Copy(dst, &staged)
+	return err
 }
 
 // ExtractChartMetadata validates an entire Helm chart .tgz archive under the same rules as ExtractToRoot

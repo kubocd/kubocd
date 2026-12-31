@@ -33,6 +33,7 @@ import (
 	"path"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/opencontainers/go-digest"
@@ -184,8 +185,22 @@ func FetchOciImage(printPrefix string, op *Operation) (string, error) {
 	}
 	fmt.Printf("%sPulling image '%s%s%s'\n",
 		printPrefix, misc.SanitizePrintableText(op.ImageRepo), refSep, misc.SanitizePrintableText(op.ImageTag))
-	// Pull the image
-	_, err = oras.Copy(ctx, repo, op.ImageTag, dst, op.ImageTag, oras.DefaultCopyOptions)
+	// Pull the image with bounded descriptor count and cumulative blob bytes.
+	var pulledDescriptors atomic.Int64
+	var pulledDeclaredBytes atomic.Int64
+	copyOpts := oras.DefaultCopyOptions
+	copyOpts.PreCopy = func(_ context.Context, desc v1.Descriptor) error {
+		if pulledDescriptors.Add(1) > maxDumpOCILayers {
+			return fmt.Errorf("OCI artifact exceeds maximum of %d descriptors", maxDumpOCILayers)
+		}
+		if desc.Size > 0 {
+			if total := pulledDeclaredBytes.Add(desc.Size); total > maxOCIPullTotalBytes || total < 0 {
+				return fmt.Errorf("OCI artifact exceeds maximum cumulative pull size of %d bytes", maxOCIPullTotalBytes)
+			}
+		}
+		return nil
+	}
+	_, err = oras.Copy(ctx, repo, op.ImageTag, dst, op.ImageTag, copyOpts)
 	if err != nil {
 		return loc, fmt.Errorf("fail to pull image '%s%s%s': %s",
 			misc.SanitizePrintableText(op.ImageRepo), refSep,
@@ -406,10 +421,68 @@ func scaleOCIBudget(base, mult int64) int64 {
 	return base * mult
 }
 
+func isValidASCIIRegistryHost(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c <= 0x20 || c >= 0x7f || c == '/' || c == '@' || c == '\\' {
+			return false
+		}
+	}
+	return true
+}
+
+func toUpperASCII(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= 'a' && c <= 'z' {
+			c -= 'a' - 'A'
+		}
+		b.WriteByte(c)
+	}
+	return b.String()
+}
+
+func toLowerASCII(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		b.WriteByte(c)
+	}
+	return b.String()
+}
+
+func equalFoldASCIIRegistry(a, b string) bool {
+	if len(a) != len(b) || !isValidASCIIRegistryHost(a) || !isValidASCIIRegistryHost(b) {
+		return false
+	}
+	for i := 0; i < len(a); i++ {
+		ca, cb := a[i], b[i]
+		if ca >= 'A' && ca <= 'Z' {
+			ca += 'a' - 'A'
+		}
+		if cb >= 'A' && cb <= 'Z' {
+			cb += 'a' - 'A'
+		}
+		if ca != cb {
+			return false
+		}
+	}
+	return true
+}
+
 // GetCredentials retrieves registry-scoped credentials from environment variables
 // (bound strictly to the exact registry host) or the configured Docker credential helper.
 func GetCredentials(registry string) (string, string, error) {
-	if registry == "" || strings.ContainsAny(registry, "/@ \t\r\n") {
+	if !isValidASCIIRegistryHost(registry) {
 		return "", "", fmt.Errorf("invalid OCI registry host %q", registry)
 	}
 	registryTag := foldRegistryTag(registry)
@@ -482,7 +555,7 @@ func foldRegistryTag(registry string) string {
 	tag = strings.ReplaceAll(tag, "/", "_")
 	tag = strings.ReplaceAll(tag, "-", "_")
 	tag = strings.ReplaceAll(tag, ".", "_")
-	return strings.ToUpper(tag)
+	return toUpperASCII(tag)
 }
 
 func checkRegistryEnvBinding(registry, registryTag, userEnvVar, secretEnvVar, hostEnvVar string) (bool, error) {
@@ -494,7 +567,7 @@ func checkRegistryEnvBinding(registry, registryTag, userEnvVar, secretEnvVar, ho
 			userEnvVar, secretEnvVar, hostEnvVar, registry, global.OciCredentialHostsEnvVar,
 		)
 	}
-	if expectedHost != "" && !strings.EqualFold(expectedHost, registry) {
+	if expectedHost != "" && !equalFoldASCIIRegistry(expectedHost, registry) {
 		slog.Debug("Credential environment variables host binding does not match target registry. Skipping",
 			"registry", registry, "boundHost", expectedHost, "userEnvVar", userEnvVar)
 		return false, nil
@@ -518,10 +591,11 @@ func checkRegistryEnvBinding(registry, registryTag, userEnvVar, secretEnvVar, ho
 func hasCollidingAllowedHost(registryTag, allowList string) bool {
 	seen := make(map[string]struct{})
 	for _, entry := range strings.Split(allowList, ",") {
-		host := strings.ToLower(strings.TrimSpace(entry))
-		if host == "" {
+		rawHost := strings.TrimSpace(entry)
+		if !isValidASCIIRegistryHost(rawHost) {
 			continue
 		}
+		host := toLowerASCII(rawHost)
 		if foldRegistryTag(host) == registryTag {
 			seen[host] = struct{}{}
 			if len(seen) > 1 {
@@ -534,7 +608,7 @@ func hasCollidingAllowedHost(registryTag, allowList string) bool {
 
 func registryHostAllowed(registry, allowList string) bool {
 	for _, entry := range strings.Split(allowList, ",") {
-		if strings.EqualFold(strings.TrimSpace(entry), registry) {
+		if equalFoldASCIIRegistry(strings.TrimSpace(entry), registry) {
 			return true
 		}
 	}
@@ -598,12 +672,26 @@ func GetContentFromOci(printPrefix string, op *Operation, mediaType string) (arc
 	if err = loadJSONAt(work, "oci-image/index.json", op.ArchiveLimits, index); err != nil {
 		return "", fmt.Errorf("fail to decode index.json: %v", err)
 	}
+	seenDigests := make(map[digest.Digest]struct{}, len(index.Manifests))
+	totalLayers := 0
 	for _, descriptor := range index.Manifests {
+		if _, dup := seenDigests[descriptor.Digest]; dup {
+			continue
+		}
+		if totalLayers >= maxDumpOCILayers {
+			return "", fmt.Errorf("OCI index exceeds maximum of %d descriptors", maxDumpOCILayers)
+		}
+		totalLayers++
+		seenDigests[descriptor.Digest] = struct{}{}
 		if descriptor.MediaType == "application/vnd.oci.image.manifest.v1+json" || descriptor.MediaType == "application/vnd.docker.distribution.manifest.v2+json" {
 			manifest := &v1.Manifest{}
 			if err := loadBlobJSON(work, descriptor.Digest, op.ArchiveLimits, manifest); err != nil {
 				return "", fmt.Errorf("fail to decode manifest %q: %w", descriptor.Digest, err)
 			}
+			if len(manifest.Layers) > maxDumpOCILayers-totalLayers {
+				return "", fmt.Errorf("OCI manifest exceeds maximum of %d layers", maxDumpOCILayers)
+			}
+			totalLayers += len(manifest.Layers)
 			// And dump layers
 			for _, layer := range manifest.Layers {
 				if layer.MediaType == mediaType {

@@ -99,6 +99,9 @@ var dumpOciCmd = &cobra.Command{
 	Run: func(command *cobra.Command, args []string) {
 
 		err := func() error {
+			if ociParams.chart && ociParams.output == "" {
+				return fmt.Errorf("--output is required when --chart is specified")
+			}
 			imageRepo, imageTag, err := misc.DecodeImageUrl(args[0])
 			if err != nil {
 				return err

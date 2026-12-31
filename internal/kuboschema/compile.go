@@ -95,6 +95,7 @@ type schemaNodeWork struct {
 	formatBytes    int
 	propsKeyBytes  int
 	assertionCount int
+	uniqueListWork int
 	depListBytes   map[string]int
 }
 
@@ -111,12 +112,14 @@ func (nw schemaNodeWork) literalPayloadBytes() int {
 	return total
 }
 
-func boundMulCap(a, b, capVal int) int {
+const maxSchemaWorkMulCap = max(maxValidateWorkBytes, maxSchemaUniqueListWork) + 1
+
+func boundSchemaWorkMul(a, b int) int {
 	if a <= 0 || b <= 0 {
 		return 0
 	}
-	if a > capVal/b {
-		return capVal
+	if a > maxSchemaWorkMulCap/b {
+		return maxSchemaWorkMulCap
 	}
 	return a * b
 }
@@ -753,8 +756,8 @@ func (s *Schema) walkValidateObjectProperties(
 		return err
 	}
 	if len(doc) > 0 && nw.propsKeyBytes > 0 && docKeyBytes > 0 {
-		left := boundMulCap(len(doc), nw.propsKeyBytes, maxValidateWorkBytes+1)
-		right := boundMulCap(len(props), docKeyBytes, maxValidateWorkBytes+1)
+		left := boundSchemaWorkMul(len(doc), nw.propsKeyBytes)
+		right := boundSchemaWorkMul(len(props), docKeyBytes)
 		if err := state.chargeWorkBytes(min(left, right)); err != nil {
 			return err
 		}
@@ -1014,13 +1017,14 @@ const (
 	schemaKeyDependencies      = "dependencies"
 	schemaKeyEnum              = "enum"
 	schemaKeyDefault           = "default"
+	schemaKeyDefs              = "$defs"
 )
 
 var mapOfSubschemasKeywords = map[string]bool{
 	schemaKeyProperties:        true,
 	schemaKeyPatternProperties: true,
 	"definitions":              true,
-	"$defs":                    true,
+	schemaKeyDefs:              true,
 }
 
 func childKindForSchemaKey(key string) schemaNodeKind {
@@ -1094,24 +1098,29 @@ type schemaRegexBudget struct {
 	runes            int
 	parseCost        int
 	literalBytes     int
+	uniqueListWork   int
+	poolNodes        int
 	instCache        map[string]int
 	runeCache        map[string]int
 	parseCostCache   map[string]int
 	patternPropKeys  map[string]struct{}
 	nodeWork         map[uintptr]schemaNodeWork
 	refTargets       map[string]interface{}
+	compiledPool     *schemaRegexBudget
+	seenCompiledRefs map[string]bool
 }
 
 func (b *schemaRegexBudget) check(label, pattern string, isPatternProperty bool) error {
 	if b != nil {
 		b.count++
 		if b.count > MaxSchemaRegexes {
-			return fmt.Errorf("schema exceeds maximum of %d regular expressions", MaxSchemaRegexes)
+			return fmt.Errorf("%w: schema exceeds maximum of %d regular expressions", misc.ErrRegexLimit, MaxSchemaRegexes)
 		}
 		if isPatternProperty {
 			b.patternPropCount++
 			if b.patternPropCount > MaxSchemaPatternProperties {
-				return fmt.Errorf("schema exceeds maximum of %d patternProperties regular expressions", MaxSchemaPatternProperties)
+				return fmt.Errorf("%w: schema exceeds maximum of %d patternProperties regular expressions",
+					misc.ErrRegexLimit, MaxSchemaPatternProperties)
 			}
 		}
 	}
@@ -1155,13 +1164,16 @@ func (b *schemaRegexBudget) check(label, pattern string, isPatternProperty bool)
 	}
 	if b != nil {
 		if insts > MaxSchemaRegexTotalInsts-b.insts {
-			return fmt.Errorf("schema exceeds maximum total regular expression complexity of %d instructions", MaxSchemaRegexTotalInsts)
+			return fmt.Errorf("%w: schema exceeds maximum total regular expression complexity of %d instructions",
+				misc.ErrRegexLimit, MaxSchemaRegexTotalInsts)
 		}
 		if runes > MaxSchemaRegexTotalRunes-b.runes {
-			return fmt.Errorf("schema exceeds maximum total regular expression complexity of %d rune-table entries", MaxSchemaRegexTotalRunes)
+			return fmt.Errorf("%w: schema exceeds maximum total regular expression complexity of %d rune-table entries",
+				misc.ErrRegexLimit, MaxSchemaRegexTotalRunes)
 		}
 		if parseCost > MaxSchemaRegexTotalParseCost-b.parseCost {
-			return fmt.Errorf("schema exceeds maximum total regular expression parse cost of %d", MaxSchemaRegexTotalParseCost)
+			return fmt.Errorf("%w: schema exceeds maximum total regular expression parse cost of %d",
+				misc.ErrRegexLimit, MaxSchemaRegexTotalParseCost)
 		}
 		b.insts += insts
 		b.runes += runes
@@ -1204,13 +1216,22 @@ func validateDecodedSchemaWithBudget(root map[string]interface{}) (schemaRegexSu
 	expansions := 0
 	expandedNodes := 0
 	refTargets := make(map[string]interface{})
-	expandedRegexes := schemaRegexBudget{
+	compiledPool := &schemaRegexBudget{
 		instCache:       instCache,
 		runeCache:       runeCache,
 		parseCostCache:  parseCostCache,
 		patternPropKeys: patternPropKeys,
 		nodeWork:        nodeWork,
-		refTargets:      refTargets,
+	}
+	expandedRegexes := schemaRegexBudget{
+		instCache:        instCache,
+		runeCache:        runeCache,
+		parseCostCache:   parseCostCache,
+		patternPropKeys:  patternPropKeys,
+		nodeWork:         nodeWork,
+		refTargets:       refTargets,
+		compiledPool:     compiledPool,
+		seenCompiledRefs: make(map[string]bool),
 	}
 	if err := checkRefGraph(
 		root, root, nodeSchemaObject, 0,
@@ -1223,10 +1244,10 @@ func validateDecodedSchemaWithBudget(root map[string]interface{}) (schemaRegexSu
 		return schemaRegexSummary{}, err
 	}
 	return schemaRegexSummary{
-		nodes:                max(nodes, expandedNodes),
-		weightInsts:          max(rawRegexes.insts, expandedRegexes.insts),
-		weightRunes:          max(rawRegexes.runes, expandedRegexes.runes),
-		expandedLiteralBytes: expandedRegexes.literalBytes,
+		nodes:                max(nodes, expandedNodes, nodes+compiledPool.poolNodes),
+		weightInsts:          max(rawRegexes.insts+compiledPool.insts, expandedRegexes.insts),
+		weightRunes:          max(rawRegexes.runes+compiledPool.runes, expandedRegexes.runes),
+		expandedLiteralBytes: max(expandedRegexes.literalBytes, compiledPool.literalBytes),
 		instCache:            instCache,
 		runeCache:            runeCache,
 		parseCostCache:       parseCostCache,
@@ -1307,6 +1328,16 @@ func sumStringSliceWorkBytes(items []interface{}) int {
 	return total
 }
 
+func sumUniqueStringListBytes(items []interface{}) int {
+	total := 0
+	for _, item := range items {
+		if s, ok := item.(string); ok {
+			total += len(s) + 8
+		}
+	}
+	return total
+}
+
 func recordSchemaLiteralWorkBytes(v map[string]interface{}, regexes *schemaRegexBudget) {
 	if regexes == nil || regexes.nodeWork == nil {
 		return
@@ -1325,10 +1356,16 @@ func recordSchemaLiteralWorkBytes(v map[string]interface{}, regexes *schemaRegex
 	if rawEnum, hasEnum := v[schemaKeyEnum]; hasEnum {
 		if encoded, err := json.Marshal(rawEnum); err == nil {
 			nw.enumConstBytes += 2*len(encoded) + 128
+			if enumSlice, isSlice := rawEnum.([]interface{}); isSlice && len(enumSlice) > 1 {
+				nw.uniqueListWork += boundSchemaWorkMul(len(enumSlice), len(encoded))
+			}
 		}
 	}
 	if req, hasReq := v["required"].([]interface{}); hasReq {
 		nw.requiredBytes = sumStringSliceWorkBytes(req)
+		if len(req) > 1 {
+			nw.uniqueListWork += boundSchemaWorkMul(len(req), sumUniqueStringListBytes(req))
+		}
 	}
 	if pat, hasPat := v["pattern"].(string); hasPat {
 		nw.patternBytes = len(pat) + 64
@@ -1352,7 +1389,7 @@ func recordSchemaLiteralWorkBytes(v map[string]interface{}, regexes *schemaRegex
 		}
 	}
 	if nw.assertionCount > 0 || nw.enumConstBytes > 0 || nw.requiredBytes > 0 || nw.patternBytes > 0 ||
-		nw.formatBytes > 0 || nw.propsKeyBytes > 0 || len(nw.depListBytes) > 0 {
+		nw.formatBytes > 0 || nw.propsKeyBytes > 0 || nw.uniqueListWork > 0 || len(nw.depListBytes) > 0 {
 		regexes.nodeWork[reflect.ValueOf(v).Pointer()] = nw
 	}
 }
@@ -1362,12 +1399,7 @@ func validateSchemaUniqueListBudgets(v map[string]interface{}) error {
 		if len(req) > maxSchemaUniqueListItems {
 			return fmt.Errorf("schema required exceeds maximum of %d items", maxSchemaUniqueListItems)
 		}
-		totalBytes := 0
-		for _, item := range req {
-			if s, ok := item.(string); ok {
-				totalBytes += len(s) + 8
-			}
-		}
+		totalBytes := sumUniqueStringListBytes(req)
 		if len(req) > 1 && totalBytes > 0 && len(req) > maxSchemaUniqueListWork/totalBytes {
 			return errors.New("schema required exceeds compile-time uniqueness budget")
 		}
@@ -1901,11 +1933,58 @@ func chargeExpandedSchemaBudgets(v map[string]interface{}, regexes *schemaRegexB
 		}
 	}
 	if regexes.nodeWork != nil {
-		if lit := regexes.nodeWork[reflect.ValueOf(v).Pointer()].literalPayloadBytes(); lit > 0 {
+		nw := regexes.nodeWork[reflect.ValueOf(v).Pointer()]
+		if lit := nw.literalPayloadBytes(); lit > 0 {
 			if lit > maxSchemaJSONBytes-regexes.literalBytes {
 				return fmt.Errorf("schema reference expansion exceeds maximum expanded literal size of %d bytes", maxSchemaJSONBytes)
 			}
 			regexes.literalBytes += lit
+		}
+		if nw.uniqueListWork > 0 {
+			if nw.uniqueListWork > maxSchemaUniqueListWork-regexes.uniqueListWork {
+				return errors.New("schema reference expansion exceeds compile-time uniqueness budget")
+			}
+			regexes.uniqueListWork += nw.uniqueListWork
+		}
+	}
+	return nil
+}
+
+func chargeCompiledRefSubtree(node interface{}, kind schemaNodeKind, depth int, pool *schemaRegexBudget) error {
+	if pool == nil || kind == nodeLiteralData {
+		return nil
+	}
+	if depth > MaxSchemaDepth {
+		return fmt.Errorf("schema reference expansion exceeds maximum depth of %d", MaxSchemaDepth)
+	}
+	pool.poolNodes++
+	if pool.poolNodes > MaxSchemaNodes {
+		return fmt.Errorf("schema reference expansion exceeds maximum node limit of %d", MaxSchemaNodes)
+	}
+	switch v := node.(type) {
+	case map[string]interface{}:
+		if kind == nodeSchemaObject {
+			if err := chargeExpandedSchemaBudgets(v, pool); err != nil {
+				return err
+			}
+		}
+		for _, k := range slices.Sorted(maps.Keys(v)) {
+			if kind == nodeSchemaObject && k == schemaKeyDefs {
+				// gojsonschema Draft-07 only parses "definitions" eagerly; "$defs" entries
+				// are compiled only when directly targeted by their own $ref.
+				continue
+			}
+			child := v[k]
+			childKind := nextChildKind(kind, k, child)
+			if err := chargeCompiledRefSubtree(child, childKind, depth+1, pool); err != nil {
+				return err
+			}
+		}
+	case []interface{}:
+		for _, item := range v {
+			if err := chargeCompiledRefSubtree(item, nodeSchemaObject, depth+1, pool); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
@@ -1957,7 +2036,7 @@ func checkRefGraph(
 			child := v[k]
 			childKind := nextChildKind(kind, k, child)
 			childTrack := trackBudget
-			if kind == nodeSchemaObject && (k == "definitions" || k == "$defs") {
+			if kind == nodeSchemaObject && (k == "definitions" || k == schemaKeyDefs) {
 				childTrack = false
 			}
 			if err := checkRefGraph(
@@ -2013,6 +2092,12 @@ func expandLocalRef(
 	*expansions++
 	if *expansions > MaxRefExpansions {
 		return fmt.Errorf("schema $ref expansion exceeds maximum limit of %d", MaxRefExpansions)
+	}
+	if regexes != nil && regexes.compiledPool != nil && !regexes.seenCompiledRefs[canonicalPtr] {
+		regexes.seenCompiledRefs[canonicalPtr] = true
+		if err := chargeCompiledRefSubtree(target, nodeSchemaObject, 0, regexes.compiledPool); err != nil {
+			return err
+		}
 	}
 	activePointers[canonicalPtr] = true
 	if targetPtr != 0 {

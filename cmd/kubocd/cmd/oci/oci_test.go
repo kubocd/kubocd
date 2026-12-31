@@ -23,12 +23,14 @@ import (
 	"compress/gzip"
 	"errors"
 	"fmt"
+	"io"
 	"kubocd/internal/archiveio"
 	"kubocd/internal/global"
 	"kubocd/internal/misc"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/opencontainers/go-digest"
@@ -390,5 +392,35 @@ func TestDumpEntryRejectsDeepJSONAndDeduplicatesChartLayers(t *testing.T) {
 	limDirs, rerr := os.ReadDir(limOut)
 	if rerr != nil || len(limDirs) != 4 {
 		t.Fatalf("expected 4 extracted dirs (no stray 5th empty dir), got %d (%v)", len(limDirs), rerr)
+	}
+}
+
+func TestOCICredentialsRejectUnicodeCaseFoldAndEnforceCumulativePullCap(t *testing.T) {
+	t.Setenv("KCD_OCI_REGISTRY_EXAMPLE_COM_USER", "alice")
+	t.Setenv("KCD_OCI_REGISTRY_EXAMPLE_COM_SECRET", "s3cr3t")
+	t.Setenv("KCD_OCI_REGISTRY_EXAMPLE_COM_HOST", "registry.example.com")
+
+	// Unicode Long S (U+017F) and Kelvin Sign (U+212A) must never match ASCII registry credentials.
+	for _, spoof := range []string{"regi\u017ftry.example.com", "\u212a8s.io"} {
+		if u, s, err := GetCredentials(spoof); err == nil || u != "" || s != "" {
+			t.Fatalf("GetCredentials(%q) = (%q, %q, %v), want ASCII rejection", spoof, u, s, err)
+		}
+	}
+	// Mixed-case ASCII continues to match exact bound host.
+	u, s, err := GetCredentials("Registry.Example.COM")
+	if err != nil || u != "alice" || s != "s3cr3t" {
+		t.Fatalf("GetCredentials mixed-case ASCII = (%q, %q, %v), want alice/s3cr3t", u, s, err)
+	}
+
+	// Shared cumulative pull budget aborts across multiple blobs.
+	var cum atomic.Int64
+	cum.Store(10)
+	r1 := &limitedOCIReadCloser{body: io.NopCloser(strings.NewReader("123456")), left: 100, cumulativeLeft: &cum}
+	if _, rerr := io.ReadAll(r1); rerr != nil {
+		t.Fatalf("first blob within cumulative budget failed: %v", rerr)
+	}
+	r2 := &limitedOCIReadCloser{body: io.NopCloser(strings.NewReader("123456")), left: 100, cumulativeLeft: &cum}
+	if _, rerr := io.ReadAll(r2); rerr == nil {
+		t.Fatal("expected cumulative OCI pull cap rejection on second blob")
 	}
 }

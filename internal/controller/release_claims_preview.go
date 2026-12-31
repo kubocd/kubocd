@@ -172,14 +172,21 @@ func pruneEmptyDefaultLists(m map[string]interface{}) map[string]interface{} {
 	return out
 }
 
-const strictRefDefPrefix = "__kubocd_strict_ref_"
+const (
+	strictRefDefPrefix  = "__kubocd_strict_ref_"
+	partialRefDefPrefix = "__kubocd_partial_ref_"
+)
 
 type strictPredicateRewriter struct {
-	rawRoot    map[string]interface{}
-	strictDefs map[string]interface{}
-	byRef      map[string]string
-	inProgress map[string]bool
-	seq        int
+	rawRoot       map[string]interface{}
+	strictDefs    map[string]interface{}
+	byRef         map[string]string
+	inProgress    map[string]bool
+	partialDefs   map[string]interface{}
+	byPartialRef  map[string]string
+	partialInProg map[string]bool
+	seq           int
+	partialRefSeq int
 }
 
 func resolveLocalJSONPointer(root map[string]interface{}, ref string) (map[string]interface{}, string, bool) {
@@ -306,10 +313,13 @@ func stripCompletenessSlice(raw interface{}, depth int, rw *strictPredicateRewri
 
 func stripCompleteness(schema map[string]interface{}, depth int) map[string]interface{} {
 	rw := &strictPredicateRewriter{
-		rawRoot:    schema,
-		strictDefs: make(map[string]interface{}),
-		byRef:      make(map[string]string),
-		inProgress: make(map[string]bool),
+		rawRoot:       schema,
+		strictDefs:    make(map[string]interface{}),
+		byRef:         make(map[string]string),
+		inProgress:    make(map[string]bool),
+		partialDefs:   make(map[string]interface{}),
+		byPartialRef:  make(map[string]string),
+		partialInProg: make(map[string]bool),
 	}
 	partial := stripCompletenessNode(schema, depth, rw)
 	for _, defsKey := range []string{schemaKeyDefinitions, schemaKeyDefs} {
@@ -327,12 +337,15 @@ func stripCompleteness(schema map[string]interface{}, depth int) map[string]inte
 		}
 		partial[defsKey] = clonedDefs
 	}
-	if len(rw.strictDefs) > 0 {
+	if len(rw.strictDefs) > 0 || len(rw.partialDefs) > 0 {
 		defsMap, ok := partial[schemaKeyDefinitions].(map[string]interface{})
 		if !ok {
-			defsMap = make(map[string]interface{}, len(rw.strictDefs))
+			defsMap = make(map[string]interface{}, len(rw.strictDefs)+len(rw.partialDefs))
 		} else {
 			defsMap = maps.Clone(defsMap)
+		}
+		for k, v := range rw.partialDefs {
+			defsMap[k] = v
 		}
 		for k, v := range rw.strictDefs {
 			defsMap[k] = v
@@ -342,8 +355,27 @@ func stripCompleteness(schema map[string]interface{}, depth int) map[string]inte
 	return partial
 }
 
+func refTraversesRelaxedCombinator(canonRef string) bool {
+	return strings.Contains(canonRef, "/oneOf/") || strings.Contains(canonRef, "/anyOf/")
+}
+
 func stripCompletenessNode(schema map[string]interface{}, depth int, rw *strictPredicateRewriter) map[string]interface{} {
 	partial := maps.Clone(schema)
+	if ref, ok := partial["$ref"].(string); ok && rw != nil {
+		if target, canonRef, resolved := resolveLocalJSONPointer(rw.rawRoot, ref); resolved &&
+			refTraversesRelaxedCombinator(canonRef) && !rw.partialInProg[canonRef] {
+			defName, exists := rw.byPartialRef[canonRef]
+			if !exists {
+				defName = fmt.Sprintf("%s%d", partialRefDefPrefix, rw.partialRefSeq)
+				rw.partialRefSeq++
+				rw.byPartialRef[canonRef] = defName
+				rw.partialInProg[canonRef] = true
+				rw.partialDefs[defName] = stripCompletenessNode(target, depth+1, rw)
+				delete(rw.partialInProg, canonRef)
+			}
+			partial["$ref"] = "#/definitions/" + defName
+		}
+	}
 	delete(partial, "required")
 	delete(partial, "minProperties")
 	if deps, ok := partial["dependencies"].(map[string]interface{}); ok {

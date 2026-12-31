@@ -18,6 +18,7 @@ limitations under the License.
 package cmd
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	kv1alpha1 "kubocd/api/v1alpha1"
@@ -32,6 +33,7 @@ import (
 	"strings"
 	"testing"
 
+	sourcev1 "github.com/fluxcd/source-controller/api/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -299,4 +301,21 @@ l7: &l7 [*l6,*l6,*l6,*l6,*l6,*l6,*l6,*l6]
 			}
 		}
 	})
+}
+
+func TestCheckRenderVerificationEscapesTerminalSequences(t *testing.T) {
+	var warn bytes.Buffer
+	ociRepo := &sourcev1.OCIRepository{
+		Spec: sourcev1.OCIRepositorySpec{
+			URL:       "oci://registry.example/org/pkg",
+			Reference: &sourcev1.OCIRepositoryRef{Tag: "1.0.0\x1b]52;c;X\x07\u202e"},
+			Verify:    &sourcev1.OCIRepositoryVerification{Provider: "cosign"},
+		},
+	}
+	if err := checkRenderVerification(ociRepo, true, &warn); err != nil {
+		t.Fatal(err)
+	}
+	if strings.ContainsRune(warn.String(), '\x1b') || strings.ContainsRune(warn.String(), '\u202e') {
+		t.Fatalf("checkRenderVerification leaked raw terminal/BiDi rune: %q", warn.String())
+	}
 }

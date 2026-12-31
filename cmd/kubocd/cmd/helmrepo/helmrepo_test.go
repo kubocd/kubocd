@@ -27,6 +27,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -569,5 +570,37 @@ func TestHelmRepoRedirectQueryTLSGateOpaqueURLAndLongOutputName(t *testing.T) {
 			t.Fatalf("PrepareOutput(%q) failed: %v", d, err)
 		}
 		_ = rd.Root.Close()
+	}
+
+	// 4. boundedRoundTripper enforces shared cumulativeLeft across multiple responses.
+	var cum atomic.Int64
+	cum.Store(10)
+	rt := &boundedRoundTripper{
+		maxBytes:       100,
+		cumulativeLeft: &cum,
+		base: roundTripFunc(func(_ *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Body:       io.NopCloser(strings.NewReader("123456")),
+			}, nil
+		}),
+	}
+	req1, _ := http.NewRequest(http.MethodGet, "https://registry.example/v2/org/chart/blobs/1", nil)
+	resp1, err := rt.RoundTrip(req1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.ReadAll(resp1.Body); err != nil {
+		t.Fatalf("first OCI blob within cumulative budget failed: %v", err)
+	}
+	_ = resp1.Body.Close()
+	resp2, err := rt.RoundTrip(req1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = io.ReadAll(resp2.Body)
+	_ = resp2.Body.Close()
+	if err == nil {
+		t.Fatal("expected cumulative helm OCI pull cap rejection on second blob")
 	}
 }

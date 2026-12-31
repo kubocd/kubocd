@@ -374,4 +374,17 @@ func TestReadMetadataMultiChunkBoundaryWithoutSpinOrOffByOne(t *testing.T) {
 			}
 		}
 	}
+
+	// ExtractExactFile must not flush unvalidated bytes to dst if a trailing entry fails validation.
+	corruptRaw := testarchive.Raw(t,
+		testarchive.Entry{Name: "original.yaml", Data: "apiVersion: v1alpha1\n"},
+		testarchive.Entry{Name: "original.yaml", Data: "duplicate\n"},
+	)
+	var sink bytes.Buffer
+	if err := ExtractExactFile(t.Context(), bytes.NewReader(testarchive.Gzip(t, corruptRaw)), "original.yaml", &sink); err == nil {
+		t.Fatal("expected duplicate entry in ExtractExactFile to fail")
+	}
+	if sink.Len() != 0 {
+		t.Fatalf("ExtractExactFile wrote %d unvalidated bytes to dst before archive EOF validation", sink.Len())
+	}
 }

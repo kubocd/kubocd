@@ -16,6 +16,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
+//nolint:goconst // test inputs read better inline
 package misc
 
 import (
@@ -114,5 +115,51 @@ func TestChartSourceSymlinkedRootCopyAndRootLinkTargetNormalization(t *testing.T
 	}
 	if _, _, err := src.Resolve("/Chart.yaml"); err == nil {
 		t.Fatal("expected Resolve(\"/Chart.yaml\") to be rejected")
+	}
+
+	// CopyTree(preserveLinks=true) materializes symlinks that would escape dst rather than planting escaping links,
+	// DecodeOCIReference rejects percent-encoded traversal/punctuation, ValidateK8sName caps length,
+	// and MergeMapsInPlace does not mutate nested maps in b.
+	subChart := filepath.Join(base, "sub-chart")
+	if err := os.MkdirAll(subChart, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(base, "outside-sib.txt"), []byte("ok"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("../outside-sib.txt", filepath.Join(subChart, "esc.txt")); err != nil {
+		t.Fatal(err)
+	}
+	baseSrc, err := OpenChartSource(base, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = baseSrc.Close() }()
+	if err := baseSrc.CopyTree("sub-chart", dstRoot, "sub-out", true); err != nil {
+		t.Fatalf("CopyTree on escaping internal symlink failed: %v", err)
+	}
+	escInfo, err := dstRoot.Lstat("sub-out/esc.txt")
+	if err != nil || escInfo.Mode()&os.ModeSymlink != 0 {
+		t.Fatalf("expected escaping symlink to be materialized as regular file inside dstRoot: mode=%v err=%v", escInfo, err)
+	}
+
+	for _, badOCI := range []string{"registry.corp/approved/%2e%2e/evil:1.0", "registry.corp/org/app;evil:1.0"} {
+		if _, _, _, err := DecodeOCIReference(badOCI); err == nil {
+			t.Fatalf("DecodeOCIReference(%q) should reject non-OCI path characters", badOCI)
+		}
+	}
+	if _, _, _, err := DecodeOCIReference("registry.corp/Org/App_1.0-rc:1.0"); err != nil {
+		t.Fatalf("DecodeOCIReference rejected valid mixed-case OCI path: %v", err)
+	}
+	if ValidateK8sName(strings.Repeat("a", 254)) || !ValidateK8sName(strings.Repeat("a", 63)) {
+		t.Fatal("ValidateK8sName failed length boundary check")
+	}
+	mA := map[string]interface{}{}
+	mB := map[string]interface{}{"db": map[string]interface{}{"host": "prod"}}
+	mC := map[string]interface{}{"db": map[string]interface{}{"port": 5432}}
+	mA = MergeMapsInPlace(mA, mB)
+	_ = MergeMapsInPlace(mA, mC)
+	if _, mutated := mB["db"].(map[string]interface{})["port"]; mutated {
+		t.Fatal("MergeMapsInPlace mutated nested map owned by b")
 	}
 }

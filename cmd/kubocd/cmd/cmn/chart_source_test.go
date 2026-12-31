@@ -575,4 +575,45 @@ func TestLocalChartOptOutSupportsRelativeExternalAndDirectorySymlinks(t *testing
 	if contents["main/templates/common/cm.yaml"] != "kind: ConfigMap\n" {
 		t.Fatalf("directory external symlink missing or wrong: %q", contents["main/templates/common/cm.yaml"])
 	}
+
+	// Git twin with AllowExternalLinks materializes both nested and top-level directory symlinks,
+	// and chartSourceDedupeKey normalizes "./charts/app/" to match "charts/app".
+	gitRepo, gitWork := filepath.Join(base, "git-repo"), t.TempDir()
+	gitChart := filepath.Join(gitRepo, "charts", "app")
+	sourceChart(t, gitChart)
+	sourceWrite(t, filepath.Join(base, "shared-crds", "crd.yaml"), "kind: CustomResourceDefinition\n")
+	clonedChartDir := filepath.Join(gitWork, "git-workdir", "repo", "charts", "app")
+	relCommon, err := filepath.Rel(filepath.Join(clonedChartDir, "templates"), filepath.Join(base, "shared-dir"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	relCrds, err := filepath.Rel(clonedChartDir, filepath.Join(base, "shared-crds"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	sourceLink(t, relCommon, filepath.Join(gitChart, "templates", "common"))
+	sourceLink(t, relCrds, filepath.Join(gitChart, "crds"))
+	sourceRepo(t, gitRepo)
+
+	gitArchive, err := getHelmChartArchiveFromGit("", gitRepo, "main", "", "charts/app", "main",
+		gitWork, nil, SourceOptions{AllowExternalLinks: true})
+	if err != nil {
+		t.Fatalf("getHelmChartArchiveFromGit with external directory symlinks failed: %v", err)
+	}
+	gitContents := sourceContents(t, gitArchive)
+	if gitContents["main/templates/common/cm.yaml"] != "kind: ConfigMap\n" ||
+		gitContents["main/crds/crd.yaml"] != "kind: CustomResourceDefinition\n" {
+		t.Fatalf("git external directory symlinks missing: %+v", gitContents)
+	}
+
+	mA, mB := &kubopackage.Module{}, &kubopackage.Module{}
+	specA := "type: HelmChart\nsource:\n  git:\n    url: " + gitRepo + "\n    branch: main\n    path: charts/app\n"
+	specB := "type: HelmChart\nsource:\n  git:\n    url: " + gitRepo + "\n    branch: main\n    path: ./charts/app/\n"
+	_ = yaml.Unmarshal([]byte(specA), mA)
+	_ = yaml.Unmarshal([]byte(specB), mB)
+	kA, errA := chartSourceDedupeKey(mA, base)
+	kB, errB := chartSourceDedupeKey(mB, base)
+	if errA != nil || errB != nil || kA == "" || kA != kB {
+		t.Fatalf("chartSourceDedupeKey git path normalization mismatch: (%q,%v) vs (%q,%v)", kA, errA, kB, errB)
+	}
 }

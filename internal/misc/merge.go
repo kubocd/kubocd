@@ -70,6 +70,8 @@ func mergeMapsInPlace(a, b map[string]interface{}, depth int, seenA, seenB map[u
 					continue
 				}
 			}
+			a[k] = mergeMapsInPlace(make(map[string]interface{}, len(vMap)), vMap, depth+1, seenA, seenB)
+			continue
 		}
 		a[k] = v
 	}

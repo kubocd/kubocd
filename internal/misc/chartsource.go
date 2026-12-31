@@ -176,14 +176,34 @@ func (t *CopyTreeTracker) chargeEntry() error {
 }
 
 func (s *ChartSource) CopyTree(name string, dst *os.Root, target string, preserveLinks bool) error {
-	return s.copyTree(name, dst, target, preserveLinks, nil, nil)
+	return s.copyTree(name, dst, target, target, preserveLinks, nil, nil)
 }
 
-func (s *ChartSource) CopyTreeWithTracker(name string, dst *os.Root, target string, preserveLinks bool, tracker *CopyTreeTracker) error {
-	return s.copyTree(name, dst, target, preserveLinks, nil, tracker)
+func (s *ChartSource) CopyTreeWithTracker(
+	name string, dst *os.Root, target string, preserveLinks bool, tracker *CopyTreeTracker,
+) error {
+	return s.copyTree(name, dst, target, target, preserveLinks, nil, tracker)
 }
 
-func (s *ChartSource) copyTree(name string, dst *os.Root, target string, preserveLinks bool, active []os.FileInfo, tracker *CopyTreeTracker) error {
+func isConfinedRelativeLink(rootTarget, target, link string) bool {
+	if filepath.IsAbs(link) {
+		return false
+	}
+	relTarget, err := filepath.Rel(rootTarget, target)
+	if err != nil || !filepath.IsLocal(relTarget) {
+		return false
+	}
+	return filepath.IsLocal(filepath.Clean(filepath.Join(filepath.Dir(relTarget), link)))
+}
+
+func (s *ChartSource) copyTree(
+	name string,
+	dst *os.Root,
+	rootTarget, target string,
+	preserveLinks bool,
+	active []os.FileInfo,
+	tracker *CopyTreeTracker,
+) error {
 	resolved, info, err := s.Resolve(name)
 	if err != nil {
 		return err
@@ -195,16 +215,25 @@ func (s *ChartSource) copyTree(name string, dst *os.Root, target string, preserv
 		return err
 	}
 	if preserveLinks && len(active) > 0 && filepath.Clean(name) != "." {
-		linkInfo, err := s.Root.Lstat(filepath.Join(s.prefix, name))
+		parentResolved, _, perr := s.Resolve(filepath.Dir(name))
+		if perr != nil {
+			return perr
+		}
+		entryInParent := filepath.Join(parentResolved, filepath.Base(name))
+		linkInfo, err := s.Root.Lstat(entryInParent)
 		if err != nil {
 			return err
 		}
 		if linkInfo.Mode()&os.ModeSymlink != 0 {
-			link, err := s.Root.Readlink(filepath.Join(s.prefix, name))
+			link, err := s.Root.Readlink(entryInParent)
 			if err != nil {
 				return err
 			}
-			return dst.Symlink(link, target)
+			// Only emit a symlink into dst when its target stays confined inside the copied rootTarget;
+			// otherwise materialize the already-validated resolved target directly.
+			if isConfinedRelativeLink(rootTarget, target, link) {
+				return dst.Symlink(link, target)
+			}
 		}
 	}
 	if !info.IsDir() {
@@ -231,7 +260,7 @@ func (s *ChartSource) copyTree(name string, dst *os.Root, target string, preserv
 		if s.SkipGit && strings.EqualFold(entry.Name(), ".git") {
 			continue
 		}
-		if err := s.copyTree(filepath.Join(name, entry.Name()), dst,
+		if err := s.copyTree(filepath.Join(name, entry.Name()), dst, rootTarget,
 			filepath.Join(target, entry.Name()), preserveLinks, active, tracker); err != nil {
 			return err
 		}

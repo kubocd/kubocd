@@ -401,6 +401,34 @@ func TestPreviewClaimsRejectsUntrustedUnreadyAmbiguousAndInvalidProvisioners(t *
 	if err := runSchemaPreview(asymmetricOneOfSchema, `{"host":"db.internal"}`); err != nil {
 		t.Fatalf("asymmetric oneOf with partial announced host failed PreviewClaims: %v", err)
 	}
+}
+
+func TestPreviewClaimsNestedPredicateRefsAndOneOfRefs(t *testing.T) {
+	scheme := runtime.NewScheme()
+	if err := kv1alpha1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	rel := &kv1alpha1.Release{ObjectMeta: metav1.ObjectMeta{Name: "hive", Namespace: "apps"}}
+	params := map[string]interface{}{"storage": map[string]interface{}{"provisioner": "storage"}}
+	runSchemaPreview := func(schemaRaw, announcedRaw string) error {
+		cc := &kv1alpha1.ClusterContract{
+			ObjectMeta: metav1.ObjectMeta{Name: "s3-v1"},
+			Spec:       kv1alpha1.ClusterContractSpec{Schema: &apiextensionsv1.JSON{Raw: []byte(schemaRaw)}},
+		}
+		prov := &kv1alpha1.Release{
+			ObjectMeta: metav1.ObjectMeta{Name: "storage", Namespace: "kubocd-system", Generation: 1},
+			Status: kv1alpha1.ReleaseStatus{
+				Phase: kv1alpha1.ReleasePhaseReady, ObservedGeneration: 1,
+				Provisioners: []kv1alpha1.ReleaseProvisioner{{
+					Name: "storage", Contract: "s3-v1", Namespaces: []string{"apps"},
+					Values: &apiextensionsv1.JSON{Raw: []byte(announcedRaw)},
+				}},
+			},
+		}
+		c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(cc, prov).Build()
+		_, perr := PreviewClaims(context.Background(), c, rel, previewDecls, params, nil, "kubocd-system")
+		return perr
+	}
 
 	// Definition containing if:$ref, RFC 6901 escaped definition names (~1), and non-definitions
 	// predicate $ref (#/properties/legacy) must keep predicate completeness intact while relaxing
@@ -441,5 +469,31 @@ func TestPreviewClaimsRejectsUntrustedUnreadyAmbiguousAndInvalidProvisioners(t *
 	}
 	if err := runSchemaPreview(nestedDefIfAndEscapedSchema, `{"modern":{"deprecatedToken":"x"}}`); err == nil {
 		t.Fatal("expected not:#/properties/legacy to reject announced deprecatedToken")
+	}
+
+	// Local $ref pointing directly into a oneOf branch (#/properties/tls/oneOf/0) stays resolvable
+	// after oneOf is relaxed to anyOf for partial preview validation.
+	const refIntoOneOfSchema = `{
+		"$schema": "http://json-schema.org/draft-07/schema#",
+		"type": "object",
+		"properties": {
+			"tls": {
+				"oneOf": [
+					{
+						"type": "object",
+						"required": ["host", "secretName"],
+						"properties": {
+							"host": {"type": "string"},
+							"secretName": {"type": "string"}
+						}
+					},
+					{"type": "boolean"}
+				]
+			},
+			"backupTls": {"$ref": "#/properties/tls/oneOf/0"}
+		}
+	}`
+	if err := runSchemaPreview(refIntoOneOfSchema, `{"backupTls":{"host":"s3.internal"}}`); err != nil {
+		t.Fatalf("$ref into relaxed oneOf branch failed PreviewClaims: %v", err)
 	}
 }

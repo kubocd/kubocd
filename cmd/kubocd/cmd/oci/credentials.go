@@ -24,6 +24,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"oras.land/oras-go/v2/registry/remote/auth"
@@ -31,8 +32,9 @@ import (
 )
 
 const (
-	ociHTTPTimeout      = 5 * time.Minute
-	maxOCIResponseBytes = 256 << 20 // 256 MiB
+	ociHTTPTimeout       = 5 * time.Minute
+	maxOCIResponseBytes  = 256 << 20 // 256 MiB per individual HTTP response
+	maxOCIPullTotalBytes = 512 << 20 // 512 MiB cumulative across an OCI client pull
 )
 
 const CredentialHelp = "Allow OCI authentication over HTTP, including token services and redirects. " +
@@ -63,8 +65,14 @@ func NewRegistryClient(registry string, plainHTTP, anonymous bool, options Crede
 	if plainHTTP && configured && !options.AllowInsecureCredentials {
 		return nil, errors.New(credentialTLSMessage)
 	}
-	policy := credentialTransport{base: retry.NewTransport(http.DefaultTransport), configured: configured,
-		allow: options.AllowInsecureCredentials}
+	cumulativeLeft := new(atomic.Int64)
+	cumulativeLeft.Store(maxOCIPullTotalBytes)
+	policy := credentialTransport{
+		base:           retry.NewTransport(http.DefaultTransport),
+		configured:     configured,
+		allow:          options.AllowInsecureCredentials,
+		cumulativeLeft: cumulativeLeft,
+	}
 	var header http.Header
 	if !configured {
 		header = auth.DefaultClient.Header.Clone()
@@ -77,9 +85,10 @@ func NewRegistryClient(registry string, plainHTTP, anonymous bool, options Crede
 }
 
 type credentialTransport struct {
-	base       http.RoundTripper
-	configured bool
-	allow      bool
+	base           http.RoundTripper
+	configured     bool
+	allow          bool
+	cumulativeLeft *atomic.Int64
 }
 
 func (t credentialTransport) RoundTrip(req *http.Request) (*http.Response, error) {
@@ -91,13 +100,14 @@ func (t credentialTransport) RoundTrip(req *http.Request) (*http.Response, error
 	if err != nil || resp == nil || resp.Body == nil {
 		return resp, err
 	}
-	resp.Body = &limitedOCIReadCloser{body: resp.Body, left: maxOCIResponseBytes}
+	resp.Body = &limitedOCIReadCloser{body: resp.Body, left: maxOCIResponseBytes, cumulativeLeft: t.cumulativeLeft}
 	return resp, nil
 }
 
 type limitedOCIReadCloser struct {
-	body io.ReadCloser
-	left int64
+	body           io.ReadCloser
+	left           int64
+	cumulativeLeft *atomic.Int64
 }
 
 func (l *limitedOCIReadCloser) Read(p []byte) (int, error) {
@@ -114,6 +124,9 @@ func (l *limitedOCIReadCloser) Read(p []byte) (int, error) {
 	}
 	n, err := l.body.Read(p)
 	l.left -= int64(n)
+	if n > 0 && l.cumulativeLeft != nil && l.cumulativeLeft.Add(-int64(n)) < 0 {
+		return 0, fmt.Errorf("cumulative OCI pull responses exceed %d bytes", maxOCIPullTotalBytes)
+	}
 	return n, err
 }
 

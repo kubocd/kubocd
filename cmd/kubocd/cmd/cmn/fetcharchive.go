@@ -88,10 +88,7 @@ func chartSourceDedupeKey(module *kubopackage.Module, packageFolder string) (str
 		return "local:" + filepath.Clean(absPath), nil
 	}
 	if module.Source.Git != nil {
-		gitPath := module.Source.Git.Path
-		if gitPath == "" {
-			gitPath = "."
-		}
+		gitPath := filepath.Clean(module.Source.Git.Path)
 		extras := strings.Join(module.Source.Git.ExtraFilePrefixes, "\x00")
 		return strings.Join([]string{
 			"git-src",
@@ -335,8 +332,30 @@ func getHelmChartArchiveFromGit(printPrefix, url, branch, tag, chartPath, module
 	if err := updateChartDependencies(chartLocation); err != nil {
 		return "", err
 	}
+	archiveAllowExternal := opts.AllowExternalLinks
+	if opts.AllowExternalLinks {
+		if err := os.MkdirAll(stageLocation, 0o700); err != nil {
+			return "", err
+		}
+		src, err := misc.OpenChartSource(chartLocation, true)
+		if err != nil {
+			return "", err
+		}
+		defer func() { _ = src.Close() }()
+		src.SkipGit = true
+		stageRoot, err := os.OpenRoot(stageLocation)
+		if err != nil {
+			return "", err
+		}
+		defer func() { _ = stageRoot.Close() }()
+		if err := src.CopyTreeWithTracker(".", stageRoot, ".", false, newCopyTreeTracker(opts.ArchiveLimits)); err != nil {
+			return "", wrapCopyTreeLimit(err)
+		}
+		chartLocation = stageLocation
+		archiveAllowExternal = false
+	}
 	if err := archiveChart(chartLocation, destination, archiveName, moduleName, extraFilePrefixes,
-		true, opts.AllowExternalLinks, opts.ArchiveLimits); err != nil {
+		true, archiveAllowExternal, opts.ArchiveLimits); err != nil {
 		return "", err
 	}
 	return archive, nil

@@ -514,7 +514,8 @@ func checkRenderVerification(ociRepository *sourcev1.OCIRepository, skipVerify b
 		sep = "@"
 	}
 	_, _ = fmt.Fprintf(warnOut,
-		"WARNING: skipping OCI signature verification for %s%s%s (--skipVerify)\n", ociRepository.Spec.URL, sep, ref)
+		"WARNING: skipping OCI signature verification for %s%s%s (--skipVerify)\n",
+		misc.SanitizePrintableText(ociRepository.Spec.URL), sep, misc.SanitizePrintableText(ref))
 	return nil
 }
 

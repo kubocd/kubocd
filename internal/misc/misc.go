@@ -68,7 +68,7 @@ func CountNonZero(vals ...interface{}) int {
 var k8sNameRegex = regexp.MustCompile(`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`)
 
 func ValidateK8sName(name string) bool {
-	return k8sNameRegex.MatchString(name)
+	return len(name) <= MaxSafeOutputDirNameLen && k8sNameRegex.MatchString(name)
 }
 
 // In case we are sure than any is marshal-able

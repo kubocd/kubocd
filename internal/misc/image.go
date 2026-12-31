@@ -172,6 +172,11 @@ func isAllDigits(s string) bool {
 	return true
 }
 
+func isValidOCIRepoPathSegmentChar(c byte) bool {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+		(c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-'
+}
+
 func isValidOCIRepoPath(p string) bool {
 	if p == "" || strings.HasPrefix(p, "/") || strings.HasSuffix(p, "/") || strings.ContainsAny(p, "[]") {
 		return false
@@ -179,6 +184,11 @@ func isValidOCIRepoPath(p string) bool {
 	for _, seg := range strings.Split(p, "/") {
 		if seg == "" || seg == "." || seg == ".." {
 			return false
+		}
+		for i := 0; i < len(seg); i++ {
+			if !isValidOCIRepoPathSegmentChar(seg[i]) {
+				return false
+			}
 		}
 	}
 	return true

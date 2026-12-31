@@ -1575,13 +1575,21 @@ func TestStaticBoolIfSkipsUnreachableBranchRegexBudget(t *testing.T) {
 
 func TestSchemaCumulativeRegexParseCostCap(t *testing.T) {
 	const draft07 = "http://json-schema.org/draft-07/schema#"
-	// Each pattern stays below DefaultMaxRegexProgInst (600) individually,
-	// while 64 copies exceed MaxSchemaRegexTotalParseCost (262,144) fast.
-	props := make(map[string]interface{}, 64)
-	for i := range 64 {
+	singlePat := "[" + strings.Repeat(`\p{L}`, 16) + "]00"
+	if _, err := CompileSchema(map[string]interface{}{
+		"$schema": draft07,
+		"type":    "string",
+		"pattern": singlePat,
+	}); err != nil {
+		t.Fatalf("single bounded Unicode-class pattern should compile cleanly: %v", err)
+	}
+	// Each pattern collapses to one character class (~1,350 runes, <10 insts, parseCost ~16,400 <= 65,536),
+	// while 20 distinct copies (~328,000 parseCost) exceed MaxSchemaRegexTotalParseCost (262,144).
+	props := make(map[string]interface{}, 20)
+	for i := range 20 {
 		props[fmt.Sprintf("f%03d", i)] = map[string]interface{}{
 			"type":    "string",
-			"pattern": strings.Repeat(`[\p{L}\p{N}]`, 8) + fmt.Sprintf("{1,60}%02d", i%100),
+			"pattern": "[" + strings.Repeat(`\p{L}`, 16) + fmt.Sprintf("]%02d", i),
 		}
 	}
 	start := time.Now()
@@ -1590,8 +1598,8 @@ func TestSchemaCumulativeRegexParseCostCap(t *testing.T) {
 		"type":       "object",
 		"properties": props,
 	})
-	if !errors.Is(err, misc.ErrRegexLimit) {
-		t.Fatalf("expected misc.ErrRegexLimit on cumulative regex parse-cost bomb, got %v", err)
+	if !errors.Is(err, misc.ErrRegexLimit) || !strings.Contains(err.Error(), "parse cost") {
+		t.Fatalf("expected misc.ErrRegexLimit cumulative parse-cost rejection, got %v", err)
 	}
 	if elapsed := time.Since(start); elapsed > 2*time.Second {
 		t.Fatalf("cumulative regex parse-cost check took %v, expected < 2s", elapsed)
@@ -1828,5 +1836,29 @@ func TestAncestorDefaultsOnMarkersAndRawJSONNumberBounds(t *testing.T) {
 		},
 	}); err != nil {
 		t.Fatalf("valid marker-free large default array schema rejected: %v", err)
+	}
+
+	// 7. Distinct $ref pointers into successive ancestors of an unreferenced definitions chain
+	// (#/definitions/c, #/definitions/c/not, ...) cannot bypass cumulative regex or literal budgets.
+	leaf := map[string]interface{}{
+		"const": strings.Repeat("L", 160<<10),
+	}
+	chain := leaf
+	refs := make([]interface{}, 0, 30)
+	ptr := "#/definitions/c"
+	for range 30 {
+		refs = append(refs, map[string]interface{}{"$ref": ptr})
+		ptr += "/not"
+		chain = map[string]interface{}{"not": chain}
+	}
+	if _, err := CompileSchema(map[string]interface{}{
+		"$schema": draft07,
+		"type":    "object",
+		"definitions": map[string]interface{}{
+			"c":    chain,
+			"bomb": map[string]interface{}{"allOf": refs},
+		},
+	}); err == nil {
+		t.Fatal("expected distinct-pointer definitions chain literal amplification to be rejected")
 	}
 }

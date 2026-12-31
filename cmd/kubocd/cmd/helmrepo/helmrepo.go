@@ -38,6 +38,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	helmclient "github.com/mittwald/go-helm-client"
@@ -305,9 +306,12 @@ func (g *boundedHTTPGetter) redirectPolicy(sentAuth bool) func(*http.Request, []
 	}
 }
 
+const helmOCIManifestOverheadBytes = 4 << 20 // 4 MiB manifest/config/token allowance per OCI chart pull
+
 type boundedRoundTripper struct {
-	base     http.RoundTripper
-	maxBytes int64
+	base           http.RoundTripper
+	maxBytes       int64
+	cumulativeLeft *atomic.Int64
 }
 
 func (rt *boundedRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
@@ -322,18 +326,25 @@ func (rt *boundedRoundTripper) RoundTrip(req *http.Request) (*http.Response, err
 	if err != nil {
 		return nil, err
 	}
-	if resp.ContentLength > rt.maxBytes {
+	if resp.ContentLength > rt.maxBytes ||
+		(rt.cumulativeLeft != nil && resp.ContentLength > 0 && resp.ContentLength > rt.cumulativeLeft.Load()) {
 		_ = resp.Body.Close()
 		return nil, fmt.Errorf("helm OCI response exceeds %d bytes", rt.maxBytes)
 	}
-	resp.Body = &boundedReadCloser{rc: resp.Body, remaining: rt.maxBytes, maxBytes: rt.maxBytes}
+	resp.Body = &boundedReadCloser{
+		rc:             resp.Body,
+		remaining:      rt.maxBytes,
+		maxBytes:       rt.maxBytes,
+		cumulativeLeft: rt.cumulativeLeft,
+	}
 	return resp, nil
 }
 
 type boundedReadCloser struct {
-	rc        io.ReadCloser
-	remaining int64
-	maxBytes  int64
+	rc             io.ReadCloser
+	remaining      int64
+	maxBytes       int64
+	cumulativeLeft *atomic.Int64
 }
 
 func (b *boundedReadCloser) Read(p []byte) (int, error) {
@@ -353,6 +364,9 @@ func (b *boundedReadCloser) Read(p []byte) (int, error) {
 	}
 	n, err := b.rc.Read(p)
 	b.remaining -= int64(n)
+	if n > 0 && b.cumulativeLeft != nil && b.cumulativeLeft.Add(-int64(n)) < 0 {
+		return 0, fmt.Errorf("helm OCI response exceeds %d bytes", b.maxBytes)
+	}
 	return n, err
 }
 
@@ -361,11 +375,15 @@ func (b *boundedReadCloser) Close() error {
 }
 
 type boundedOCIGetter struct {
-	inner    getter.Getter
-	maxBytes int64
+	inner          getter.Getter
+	maxBytes       int64
+	cumulativeLeft *atomic.Int64
 }
 
 func (g *boundedOCIGetter) Get(href string, options ...getter.Option) (*bytes.Buffer, error) {
+	if g.cumulativeLeft != nil {
+		g.cumulativeLeft.Store(g.maxBytes + helmOCIManifestOverheadBytes)
+	}
 	buf, err := g.inner.Get(href, options...)
 	if err != nil {
 		return nil, err
@@ -398,18 +416,25 @@ func newOCIRedirectPolicy() func(*http.Request, []*http.Request) error {
 }
 
 func newBoundedOCIHTTPClient(maxBytes int64) *http.Client {
+	return newBoundedOCIHTTPClientWithBudget(maxBytes, nil)
+}
+
+func newBoundedOCIHTTPClientWithBudget(maxBytes int64, cumulativeLeft *atomic.Int64) *http.Client {
 	return &http.Client{
 		Timeout: helmRepoTimeout,
 		Transport: &boundedRoundTripper{
-			base:     http.DefaultTransport,
-			maxBytes: maxBytes,
+			base:           http.DefaultTransport,
+			maxBytes:       maxBytes,
+			cumulativeLeft: cumulativeLeft,
 		},
 		CheckRedirect: newOCIRedirectPolicy(),
 	}
 }
 
 func newBoundedOCIGetter(maxBytes int64, options ...getter.Option) (getter.Getter, error) {
-	httpClient := newBoundedOCIHTTPClient(maxBytes)
+	cumulativeLeft := new(atomic.Int64)
+	cumulativeLeft.Store(maxBytes + helmOCIManifestOverheadBytes)
+	httpClient := newBoundedOCIHTTPClientWithBudget(maxBytes, cumulativeLeft)
 	// Force an anonymous ORAS authorizer so an untrusted HTTP(S) Helm repository
 	// index.yaml redirecting to oci:// can never wield ambient Docker, Helm, or
 	// OS-keychain credentials.
@@ -432,7 +457,7 @@ func newBoundedOCIGetter(maxBytes int64, options ...getter.Option) (getter.Gette
 	if err != nil {
 		return nil, err
 	}
-	return &boundedOCIGetter{inner: inner, maxBytes: maxBytes}, nil
+	return &boundedOCIGetter{inner: inner, maxBytes: maxBytes, cumulativeLeft: cumulativeLeft}, nil
 }
 
 func helmRepoProviders(creds *helmRepoCredentials, allowInsecure bool) getter.Providers {
