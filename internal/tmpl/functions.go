@@ -2639,42 +2639,50 @@ const errRegexReplaceComplexity = "regexReplaceAll: input and pattern complexity
 func chargeRegexReplaceMatchWork(
 	state *PackageState,
 	metrics misc.RegexMetrics,
-	remaining, passes, dollars, subexps, workLimit, tickDivisor int,
-	workUsed *int,
+	remaining, passes, dollars, costPerDollar, workLimit, tickDivisor int,
+	workUsed, pendingTickWork *int,
 ) error {
-	stepWork := 0
+	addedWork := 0
 	if metrics.HasUnboundedRestartRisk {
 		if metrics.Insts > 0 && remaining > ((workLimit-*workUsed)/passes)/metrics.Insts {
 			return &limitError{msg: errRegexReplaceComplexity}
 		}
-		stepWork = remaining * metrics.Insts
+		addedWork += remaining * metrics.Insts * passes
 	} else if metrics.HasBranchOrOptional {
-		stepWork = metrics.Insts * metrics.Insts
+		stepWork := metrics.Insts * metrics.Insts
 		if stepWork > (workLimit-*workUsed)/passes {
 			return &limitError{msg: errRegexReplaceComplexity}
 		}
+		addedWork += stepWork * passes
 	}
-	if stepWork > 0 {
-		*workUsed += stepWork * passes
-		if state != nil {
-			if err := state.chargeTicks(max(1, (stepWork*passes)/tickDivisor)); err != nil {
-				return err
-			}
-		}
-	}
+	*workUsed += addedWork
 	if dollars > 0 {
-		expandWork := boundMultiply(dollars, subexps+1)
-		if expandWork > workLimit-*workUsed {
+		if dollars > (workLimit-*workUsed)/costPerDollar {
 			return &limitError{msg: errRegexReplaceComplexity}
 		}
+		expandWork := dollars * costPerDollar
 		*workUsed += expandWork
-		if state != nil {
-			if err := state.chargeTicks(max(1, expandWork/tickDivisor)); err != nil {
+		addedWork += expandWork
+	}
+	if addedWork > 0 && state != nil {
+		*pendingTickWork += addedWork
+		if *pendingTickWork >= tickDivisor {
+			ticks := *pendingTickWork / tickDivisor
+			*pendingTickWork %= tickDivisor
+			if err := state.chargeTicks(ticks); err != nil {
 				return err
 			}
 		}
 	}
 	return nil
+}
+
+func regexSubexpCostPerDollar(re *regexp.Regexp) int {
+	subexpNameBytes := 0
+	for _, name := range re.SubexpNames() {
+		subexpNameBytes += len(name)
+	}
+	return re.NumSubexp() + 1 + subexpNameBytes
 }
 
 func regexReplaceAllWithState(state *PackageState, pattern, source, replacement string) (res string, err error) {
@@ -2698,7 +2706,8 @@ func regexReplaceAllWithState(state *PackageState, pattern, source, replacement 
 	}
 	workLimit, tickDivisor := regexBudgetParams(metrics)
 	workUsed := len(source) * metrics.Insts * effectiveRegexPasses(metrics, passes)
-	subexps := re.NumSubexp()
+	pendingTickWork := 0
+	costPerDollar := regexSubexpCostPerDollar(re)
 	expansion, matched, matches := 0, 0, 0
 	defer func() {
 		if r := recover(); r != nil {
@@ -2723,7 +2732,7 @@ func regexReplaceAllWithState(state *PackageState, pattern, source, replacement 
 		}
 		remaining := max(1, len(source)-matched)
 		if workErr := chargeRegexReplaceMatchWork(
-			state, metrics, remaining, passes, dollars, subexps, workLimit, tickDivisor, &workUsed,
+			state, metrics, remaining, passes, dollars, costPerDollar, workLimit, tickDivisor, &workUsed, &pendingTickWork,
 		); workErr != nil {
 			panic(regexAbortError{err: workErr})
 		}
@@ -2737,6 +2746,11 @@ func regexReplaceAllWithState(state *PackageState, pattern, source, replacement 
 		}
 		return ""
 	})
+	if pendingTickWork > 0 && state != nil {
+		if err := state.chargeTicks(1); err != nil {
+			return "", err
+		}
+	}
 	// Literal replacement bytes already cover $$, even for an empty match.
 	total := boundAdd(expansion, len(source)-matched)
 	if total > maxRenderedText {

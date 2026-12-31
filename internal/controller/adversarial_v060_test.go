@@ -1467,15 +1467,28 @@ func TestPatchConnectionClearsStaleAllowedNamespacesGrant(t *testing.T) {
 		t.Fatalf("expected patchConnection to overwrite drifted grant back to [team-a], got %v", afterPatch.Spec.AllowedNamespaces)
 	}
 
-	// Named-subexpression $-expansion work in regexReplaceAll hits deterministic ErrLimit immediately.
-	subexpRenderer := tmpl.NewPackageRenderer()
-	subexpBomb, err := tmpl.New("",
+	// Named-subexpression $-expansion work in regexReplaceAll hits deterministic ErrLimit immediately
+	// (including <=32-inst simple regexes and long subexp names), while linear 50k backreferences still succeed.
+	for _, bomb := range []string{
 		`{{- $p := repeat 149 "(?P<a>)" -}}{{- $r := repeat 2097152 "$z" -}}{{- $_ := regexReplaceAll $p "" $r -}}`,
-		"", tmpl.PackageFunctions(false))
+		`{{- $p := printf "%s%s" (repeat 14 "(?P<a>") (repeat 14 ")") -}}{{- $r := repeat 2097152 "$z" -}}{{- $_ := regexReplaceAll $p "" $r -}}`,
+		`{{- $n := repeat 136 "a" -}}{{- $g := printf "(?P<%s>" $n -}}{{- $p := printf "%s%s" (repeat 14 $g) (repeat 14 ")") -}}{{- $tok := printf "$%sb" (repeat 135 "a") -}}{{- $r := repeat 30614 $tok -}}{{- $_ := regexReplaceAll $p "" $r -}}`,
+	} {
+		subexpRenderer := tmpl.NewPackageRenderer()
+		subexpBomb, err := tmpl.New("", bomb, "", tmpl.PackageFunctions(false))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := subexpRenderer.RenderToText(subexpBomb, nil); !errors.Is(err, tmpl.ErrLimit) {
+			t.Fatalf("expected deterministic tmpl.ErrLimit on named-subexp $-expansion bomb, got %v", err)
+		}
+	}
+	linearRenderer := tmpl.NewPackageRenderer()
+	linearTmpl, err := tmpl.New("", `{{ regexReplaceAll "([a-z])" (repeat 50000 "a") "$1" }}`, "", tmpl.PackageFunctions(false))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := subexpRenderer.RenderToText(subexpBomb, nil); !errors.Is(err, tmpl.ErrLimit) {
-		t.Fatalf("expected deterministic tmpl.ErrLimit on named-subexp $-expansion bomb, got %v", err)
+	if out, err := linearRenderer.RenderToText(linearTmpl, nil); err != nil || len(out) != 50000 {
+		t.Fatalf("50k linear backreference regexReplaceAll regressed: len=%d err=%v", len(out), err)
 	}
 }

@@ -1043,6 +1043,14 @@ func TestGetPackageRedirectForTransportIPv6AndRawAllowedPackageSources(t *testin
 						},
 					},
 					{
+						OldPrefix: "[2001:db8::100]:443/v6org/",
+						NewPrefix: "",
+						OciAddOn: v1alpha1.OciAddOn{
+							Insecure:  false,
+							SecretRef: &fluxmeta.LocalObjectReference{Name: "v6-https-cosign"},
+						},
+					},
+					{
 						OldPrefix: "",
 						NewPrefix: "",
 						OciAddOn:  v1alpha1.OciAddOn{Insecure: false},
@@ -1064,6 +1072,12 @@ func TestGetPackageRedirectForTransportIPv6AndRawAllowedPackageSources(t *testin
 		spec443, url443 := portGuardStore.GetPackageRedirectForTransport(cand, true)
 		if spec443 == nil || spec443.SecretRef == nil || spec443.SecretRef.Name != "org-https-cosign" {
 			t.Fatalf("explicit :443 HTTPS rule bypassed via insecure:true on %q: (%+v, %q)", cand, spec443, url443)
+		}
+	}
+	for _, v6Cand := range []string{"[2001:db8:0:0:0:0:0:100]/v6org/app:1.0.0", "[2001:db8:0:0:0:0:0:100]:80/v6org/app:1.0.0"} {
+		specV6443, urlV6443 := portGuardStore.GetPackageRedirectForTransport(v6Cand, true)
+		if specV6443 == nil || specV6443.SecretRef == nil || specV6443.SecretRef.Name != "v6-https-cosign" {
+			t.Fatalf("strict-eligible IPv6 :443 HTTPS rule bypassed via insecure:true on %q: (%+v, %q)", v6Cand, specV6443, urlV6443)
 		}
 	}
 }

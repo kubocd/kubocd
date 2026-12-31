@@ -229,6 +229,7 @@ func TestGitShortHostSSHAtInPathAndHTTPQueryTokenGates(t *testing.T) {
 		"ssh://tok@en/pass@10.0.0.1",
 		"ssh://git@en/pass@git.test./repo.git",
 		"ssh://tok@en/pass@git.test.",
+		"ssh://git@en/pass@git.test",
 	} {
 		if _, err := newGitCredentialPolicy(badSSH); err == nil {
 			t.Fatalf("expected malformed SSH userinfo %q to be rejected", badSSH)
@@ -255,8 +256,17 @@ func TestGitShortHostSSHAtInPathAndHTTPQueryTokenGates(t *testing.T) {
 			t.Fatalf("newGitCredentialPolicy(%q) failed: %v", goodSSH, err)
 		}
 		wantRedacted := strings.Replace(goodSSH, "ssh://git@", "ssh://", 1)
-		if gotRedacted := p.redact("Cloning " + goodSSH); gotRedacted != "Cloning "+wantRedacted {
-			t.Fatalf("policy.redact(%q) = %q, want %q", goodSSH, gotRedacted, "Cloning "+wantRedacted)
+		for _, tmplFmt := range []string{
+			"Cloning %s",
+			"fatal: repository '%s' not found",
+			"clone failed (%s)",
+			"%s: permission denied",
+		} {
+			inMsg := fmt.Sprintf(tmplFmt, goodSSH)
+			wantMsg := fmt.Sprintf(tmplFmt, wantRedacted)
+			if gotRedacted := p.redact(inMsg); gotRedacted != wantMsg {
+				t.Fatalf("policy.redact(%q) = %q, want %q", inMsg, gotRedacted, wantMsg)
+			}
 		}
 	}
 	const localAtFile = "file:///tmp/repo@v1/demo.git"

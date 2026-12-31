@@ -470,7 +470,7 @@ func OCIPrefixRequiresExactCrossTransportPort(oldPrefix string, targetInsecure b
 	if targetInsecure {
 		return true
 	}
-	if defaultPortForOCIHost(hostPort, false) != "443" {
+	if defaultPortForOCIHost(hostPort, false) != "443" && !isStrictEligibleIPv6Host(hostPort) {
 		return true
 	}
 	_, isDefault := normalizeCanonicalOCIPort(port, "443")

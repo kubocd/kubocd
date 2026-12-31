@@ -226,15 +226,17 @@ func isBenignPasswordlessSSH(u *url.URL) bool {
 		}
 		_, ipErr := netip.ParseAddr(reparsed.Hostname())
 		isIP := ipErr == nil
-		hasPort := reparsed.Port() != ""
-		isDomain := hasASCIILetterTLD(reparsed.Hostname())
+		hasPort := reparsed.Port() != "" || strings.Contains(reparsed.Host, ":")
+		candHostname := strings.TrimRight(reparsed.Hostname(), ".")
+		isDomain := hasASCIILetterTLD(candHostname)
 		if hasSlash {
 			if !isDefaultGitUser || hasPort || isIP || isDomain {
 				return false
 			}
 			continue
 		}
-		if hasPort || isIP || (!isDefaultGitUser && isDomain) {
+		isDotGitLeaf := strings.HasSuffix(strings.ToLower(candHostname), ".git")
+		if hasPort || isIP || (isDomain && (!isDefaultGitUser || !isDotGitLeaf)) {
 			return false
 		}
 	}
@@ -711,25 +713,32 @@ func cloneGitWithCredentials(
 	return nil
 }
 
+const gitUploadPackQuery = "service=git-upload-pack"
+
 func (p *gitCredentialPolicy) redact(text string) string {
 	secrets := append([]string(nil), p.secrets...)
 	malformed := false
 	var verifiedCleanURLs map[string]bool
 	text = gitDiagnosticURL.ReplaceAllStringFunc(text, func(raw string) string {
+		if origU, origErr := url.Parse(raw); origErr == nil &&
+			origU.RawQuery != "" && origU.RawQuery != gitUploadPackQuery {
+			secrets = append(secrets, extractURLQuerySecrets(origU)...)
+		}
+		raw, suffix := splitDiagnosticURLTrailingPunct(raw)
 		u, err := url.Parse(raw)
 		if err != nil {
 			malformed = true
-			return raw
+			return raw + suffix
 		}
 		if u.User != nil {
 			secrets = append(secrets, extractURLUserSecrets(u)...)
 		}
-		if u.RawQuery != "" && u.RawQuery != "service=git-upload-pack" {
+		if u.RawQuery != "" && u.RawQuery != gitUploadPackQuery {
 			secrets = append(secrets, extractURLQuerySecrets(u)...)
 		}
 		if hasMalformedGitUserinfo(raw, u) {
 			malformed = true
-			return raw
+			return raw + suffix
 		}
 		benignSSH := isBenignPasswordlessSSH(u)
 		if u.User != nil {
@@ -737,7 +746,7 @@ func (p *gitCredentialPolicy) redact(text string) string {
 		}
 		// Strip query strings and fragments to prevent leaking URL query tokens,
 		// preserving only the fixed Git Smart HTTP discovery query when present alone.
-		if u.RawQuery != "service=git-upload-pack" {
+		if u.RawQuery != gitUploadPackQuery {
 			u.RawQuery = ""
 			u.ForceQuery = false
 		}
@@ -750,7 +759,7 @@ func (p *gitCredentialPolicy) redact(text string) string {
 			}
 			verifiedCleanURLs[sanitized] = true
 		}
-		return sanitized
+		return sanitized + suffix
 	})
 	if malformed || unresolvedGitUserinfo(text, verifiedCleanURLs) {
 		return "Git clone failed"
@@ -783,6 +792,23 @@ func (p *gitCredentialPolicy) redact(text string) string {
 
 func isASCIILetter(b byte) bool {
 	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+func splitDiagnosticURLTrailingPunct(raw string) (trimmed, suffix string) {
+	schemeIdx := strings.Index(raw, "://")
+	if schemeIdx < 0 {
+		return raw, ""
+	}
+	afterScheme := raw[schemeIdx+3:]
+	slashIdx := strings.IndexByte(afterScheme, '/')
+	if slashIdx < 0 {
+		return raw, ""
+	}
+	cand := strings.TrimRight(raw, "'.,;:)")
+	if len(cand) < schemeIdx+3+slashIdx+1 {
+		return raw, ""
+	}
+	return cand, raw[len(cand):]
 }
 
 func countQuoteDelimiters(s string, closer byte) int {
