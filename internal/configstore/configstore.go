@@ -84,6 +84,7 @@ type configuration struct {
 	trustedRoleNamespaces    map[string]bool
 	trustedRoleNamespaceList []string
 	allowedPackageSources    []string
+	rawAllowedPackageSources []string
 	packageRedirects         []*v1alpha1.PackageRedirectSpec
 	imageRedirects           []*v1alpha1.ImageRedirectSpec
 	defaultContexts          []v1alpha1.NamespacedName
@@ -216,7 +217,7 @@ func (cfg *configuration) IsPackageSourceAllowed(repository string) bool {
 }
 
 func (cfg *configuration) IsPackageSourceAllowedForTransport(repository string, insecure bool) bool {
-	return v1alpha1.MatchAllowedPackageSourceForTransport(repository, insecure, cfg.allowedPackageSources)
+	return v1alpha1.MatchAllowedPackageSourceForTransport(repository, insecure, cfg.rawAllowedPackageSources)
 }
 
 // GetPackageRedirect returns the matching redirect specification and rewritten
@@ -234,32 +235,38 @@ func (cfg *configuration) GetPackageRedirect(oldUrl string) (packageRedirectSpec
 func (cfg *configuration) GetPackageRedirectForTransport(oldUrl string, insecure bool) (packageRedirectSpec *v1alpha1.PackageRedirectSpec, newUrl string) {
 	prepared := v1alpha1.PrepareOCIRedirectTarget(oldUrl, insecure)
 	var (
-		oppPrepared    v1alpha1.PreparedOCIRedirectTarget
-		oppPreparedSet bool
+		strippedOld       string
+		targetPrepared    v1alpha1.PreparedOCIRedirectTarget
+		targetPreparedSet bool
 	)
+	ensureTargetPrepared := func(targetInsecure bool) {
+		if !targetPreparedSet {
+			strippedOld = v1alpha1.StripDefaultOCIPortForTransport(oldUrl, insecure)
+			targetPrepared = v1alpha1.PrepareOCIRedirectTarget(strippedOld, targetInsecure)
+			targetPreparedSet = true
+		}
+	}
 	for _, redirect := range cfg.packageRedirects {
+		if redirect.NewPrefix == "" {
+			if redirect.Insecure == insecure {
+				if matched, _ := prepared.MatchPrefix(redirect.OldPrefix); !matched {
+					continue
+				}
+				return redirect.DeepCopy(), v1alpha1.LowercaseOCIHost(oldUrl)
+			}
+			ensureTargetPrepared(redirect.Insecure)
+			if matched, _ := targetPrepared.MatchPrefix(redirect.OldPrefix); !matched {
+				continue
+			}
+			return redirect.DeepCopy(), strippedOld
+		}
 		matched, suffix := prepared.MatchPrefix(redirect.OldPrefix)
+		if !matched && redirect.Insecure != insecure {
+			ensureTargetPrepared(redirect.Insecure)
+			matched, suffix = targetPrepared.MatchPrefix(redirect.OldPrefix)
+		}
 		if !matched {
 			continue
-		}
-		if redirect.NewPrefix == "" {
-			if redirect.Insecure != insecure {
-				if !oppPreparedSet {
-					oppPrepared = v1alpha1.PrepareOCIRedirectTarget(oldUrl, redirect.Insecure)
-					oppPreparedSet = true
-				}
-				if targetMatched, _ := oppPrepared.MatchPrefix(redirect.OldPrefix); !targetMatched {
-					canonOld := v1alpha1.CanonicalizeOCIHostForTransport(oldUrl, insecure)
-					if canonOld == v1alpha1.LowercaseOCIHost(oldUrl) {
-						continue
-					}
-					if targetMatched, _ := v1alpha1.PrepareOCIRedirectTarget(canonOld, redirect.Insecure).MatchPrefix(redirect.OldPrefix); !targetMatched {
-						continue
-					}
-					return redirect.DeepCopy(), canonOld
-				}
-			}
-			return redirect.DeepCopy(), v1alpha1.LowercaseOCIHost(oldUrl)
 		}
 		rewritten, err := v1alpha1.ApplyOCIRedirectPrefix(redirect.OldPrefix, redirect.NewPrefix, suffix)
 		if err != nil {
@@ -336,6 +343,7 @@ func configurationsEqual(a, b *configuration) bool {
 	if !reflect.DeepEqual(a.clusterRoles, b.clusterRoles) ||
 		!reflect.DeepEqual(a.trustedRoleNamespaces, b.trustedRoleNamespaces) ||
 		!reflect.DeepEqual(a.allowedPackageSources, b.allowedPackageSources) ||
+		!slices.Equal(a.rawAllowedPackageSources, b.rawAllowedPackageSources) ||
 		!reflect.DeepEqual(a.packageRedirects, b.packageRedirects) ||
 		!reflect.DeepEqual(a.imageRedirects, b.imageRedirects) ||
 		!reflect.DeepEqual(a.defaultContexts, b.defaultContexts) ||
@@ -361,6 +369,7 @@ func newConfiguration(configList *v1alpha1.ConfigList, defaultNamespace string) 
 		clusterRoles:             make(map[string]bool),
 		trustedRoleNamespaces:    make(map[string]bool),
 		allowedPackageSources:    make([]string, 0),
+		rawAllowedPackageSources: make([]string, 0),
 		packageRedirects:         make([]*v1alpha1.PackageRedirectSpec, 0, 10),
 		imageRedirects:           make([]*v1alpha1.ImageRedirectSpec, 0, 10),
 		defaultContexts:          make([]v1alpha1.NamespacedName, 0, 10),
@@ -392,6 +401,7 @@ func newConfiguration(configList *v1alpha1.ConfigList, defaultNamespace string) 
 				return nil, fmt.Errorf("config '%s': %w", config.Name, err)
 			}
 			cfg.allowedPackageSources = append(cfg.allowedPackageSources, norm)
+			cfg.rawAllowedPackageSources = append(cfg.rawAllowedPackageSources, src)
 		}
 		for idx, redirect := range config.Spec.PackageRedirects {
 			if redirect == nil {

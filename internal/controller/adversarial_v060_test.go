@@ -1385,8 +1385,16 @@ func TestBuildInputModelSortsWatchedConnectionsAndChartIndexHandlesC1ControlRune
 	}
 	if err := ValidateReleaseDerivedPackageNames(
 		&kv1alpha1.Release{ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "demo"}},
-		&kubopackage.Package{Modules: []*kubopackage.Module{{Name: "app"}}},
+		&kubopackage.Package{Modules: []*kubopackage.Module{{Name: "app"}, {Name: "app.v1"}, {Name: "noname"}}},
 	); err != nil {
 		t.Fatalf("valid derived child names failed: %v", err)
+	}
+	for _, badMod := range []string{"My_App", "app-", "app."} {
+		if err := ValidateReleaseDerivedPackageNames(
+			&kv1alpha1.Release{ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "demo"}},
+			&kubopackage.Package{Modules: []*kubopackage.Module{{Name: badMod}}},
+		); err == nil {
+			t.Fatalf("expected ValidateReleaseDerivedPackageNames to reject non-DNS1123 module %q", badMod)
+		}
 	}
 }

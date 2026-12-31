@@ -370,6 +370,22 @@ func isStrictEligibleIPv6Host(hostPort string) bool {
 	return !unmapped.IsLoopback() && (!unmapped.Is4() || !unmapped.IsPrivate())
 }
 
+func isZoneLessIPv6LoopbackHost(hostPort string) bool {
+	lower := lowercaseASCII(hostPort)
+	if !strings.HasPrefix(lower, "[") {
+		return false
+	}
+	closeIdx := strings.IndexByte(lower, ']')
+	if closeIdx <= 1 {
+		return false
+	}
+	addr, err := netip.ParseAddr(lower[1:closeIdx])
+	if err != nil || !addr.Is6() || addr.Zone() != "" {
+		return false
+	}
+	return addr.Unmap().IsLoopback()
+}
+
 func defaultPortForOCIHost(hostPort string, insecure bool) string {
 	if insecure {
 		return "80"
@@ -400,6 +416,16 @@ func CanonicalizeOCIHostForTransport(raw string, insecure bool) string {
 	return canonicalizeOCIHostWithOptions(raw, defaultPortForOCIHost(host, insecure), !insecure)
 }
 
+// StripDefaultOCIPortForTransport lowercases the OCI registry host and strips
+// the effective default port for insecure (:80 for plain HTTP, :443 for strict
+// HTTPS hosts) and any trailing DNS root dot while preserving the input IPv6
+// Flux plain-HTTP marker class (never compressing expanded IPv6 into "::1").
+func StripDefaultOCIPortForTransport(raw string, insecure bool) string {
+	stripped := StripOCIScheme(raw)
+	host, _, _ := strings.Cut(stripped, "/")
+	return canonicalizeOCIHostWithOptions(raw, defaultPortForOCIHost(host, insecure), true)
+}
+
 func lowercaseASCII(s string) string {
 	var b strings.Builder
 	for i := 0; i < len(s); i++ {
@@ -426,15 +452,16 @@ func lowercaseASCII(s string) string {
 // or heap allocation on the target reference.
 // +kubebuilder:object:generate=false
 type PreparedOCIRedirectTarget struct {
-	cleanRef              string
-	refAfterSlash         string
-	refSlashSuffix        string
-	refHasSlash           bool
-	insecure              bool
-	refImplicitPlainHTTP  bool
-	canonRefDefaultPort   string
-	canonRefNoDefaultPort string
-	canonRefStrictIPv6    string
+	cleanRef                    string
+	refAfterSlash               string
+	refSlashSuffix              string
+	refHasSlash                 bool
+	insecure                    bool
+	refImplicitPlainHTTP        bool
+	canonRefDefaultPort         string
+	canonRefNoDefaultPort       string
+	canonRefStrictIPv6          string
+	canonRefNoDefaultStrictIPv6 string
 }
 
 // PrepareOCIRedirectTarget precomputes host normalization and transport-aware
@@ -456,22 +483,27 @@ func PrepareOCIRedirectTarget(ref string, insecure bool) PreparedOCIRedirectTarg
 	canonNoDefault := canonicalOCIHostWithOptions(refHost, "", !insecure)
 	canonDefault := canonNoDefault
 	canonStrictIPv6 := ""
+	canonNoDefaultStrictIPv6 := ""
 	if insecure || !refImplicit {
 		canonDefault = canonicalOCIHostWithOptions(refHost, defaultPort, !insecure)
 	}
 	if !insecure && !refImplicit {
 		canonStrictIPv6 = canonicalOCIHostWithOptions(refHost, "443", false)
 	}
+	if !insecure && !hasFluxIPv6PlainHTTPMarker(lowercaseASCII(refHost)) {
+		canonNoDefaultStrictIPv6 = canonicalOCIHostWithOptions(refHost, "", false)
+	}
 	return PreparedOCIRedirectTarget{
-		cleanRef:              cleanRef,
-		refAfterSlash:         refAfterSlash,
-		refSlashSuffix:        refSlashSuffix,
-		refHasSlash:           refHasSlash,
-		insecure:              insecure,
-		refImplicitPlainHTTP:  refImplicit,
-		canonRefDefaultPort:   canonDefault,
-		canonRefNoDefaultPort: canonNoDefault,
-		canonRefStrictIPv6:    canonStrictIPv6,
+		cleanRef:                    cleanRef,
+		refAfterSlash:               refAfterSlash,
+		refSlashSuffix:              refSlashSuffix,
+		refHasSlash:                 refHasSlash,
+		insecure:                    insecure,
+		refImplicitPlainHTTP:        refImplicit,
+		canonRefDefaultPort:         canonDefault,
+		canonRefNoDefaultPort:       canonNoDefault,
+		canonRefStrictIPv6:          canonStrictIPv6,
+		canonRefNoDefaultStrictIPv6: canonNoDefaultStrictIPv6,
 	}
 }
 
@@ -481,6 +513,9 @@ func (t PreparedOCIRedirectTarget) matchesPrefixHost(normPrefixHost string) bool
 	}
 	if !t.refImplicitPlainHTTP && isStrictEligibleIPv6Host(normPrefixHost) {
 		return t.canonRefStrictIPv6 == canonicalOCIHostWithOptions(normPrefixHost, "443", false)
+	}
+	if t.canonRefNoDefaultStrictIPv6 != "" && isZoneLessIPv6LoopbackHost(normPrefixHost) {
+		return t.canonRefNoDefaultStrictIPv6 == canonicalOCIHostWithOptions(normPrefixHost, "", false)
 	}
 	if t.refImplicitPlainHTTP || hasImplicitPlainHTTPInFluxHost(normPrefixHost) {
 		return t.canonRefNoDefaultPort == canonicalOCIHostWithOptions(normPrefixHost, "", true)
@@ -644,11 +679,16 @@ func MatchAllowedPackageSourceForTransport(repository string, insecure bool, all
 	if _, err := NormalizePackageSource(repository); err != nil {
 		return false
 	}
+	repoHost, _, _ := strings.Cut(StripOCIScheme(repository), "/")
 	repoImplicit := !insecure && HasImplicitPlainHTTPInFlux(repository)
 	canonRepo := CanonicalizeOCIHostForTransport(repository, insecure)
 	canonRepoStrict := ""
+	canonRepoNoDefaultStrict := ""
 	if !insecure && !repoImplicit {
 		canonRepoStrict = canonicalizeOCIHostWithOptions(repository, "443", false)
+	}
+	if !insecure && !hasFluxIPv6PlainHTTPMarker(lowercaseASCII(repoHost)) {
+		canonRepoNoDefaultStrict = canonicalizeOCIHostWithOptions(repository, "", false)
 	}
 	for _, entry := range allowed {
 		normEntry, err := NormalizePackageSource(entry)
@@ -661,6 +701,9 @@ func MatchAllowedPackageSourceForTransport(repository string, insecure bool, all
 		if !insecure && !repoImplicit && isStrictEligibleIPv6Host(entryHost) {
 			targetRepo = canonRepoStrict
 			canonEntry = canonicalizeOCIHostWithOptions(normEntry, "443", false)
+		} else if canonRepoNoDefaultStrict != "" && isZoneLessIPv6LoopbackHost(entryHost) {
+			targetRepo = canonRepoNoDefaultStrict
+			canonEntry = canonicalizeOCIHostWithOptions(normEntry, "", false)
 		}
 		if matchAllowedCanonicalEntry(targetRepo, canonEntry) {
 			return true

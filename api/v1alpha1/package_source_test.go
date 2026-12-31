@@ -491,4 +491,21 @@ func TestOneWayStrictHTTPSIPv6MatchesRFC5952RulesAndDelimiterSuffixRejection(t *
 	if ok, _ := MatchOCIRedirectPrefix("[::ffff:127.0.0.1]:5000/org/app:1.0", "[::ffff:7f00:0001]:5000/org/"); ok {
 		t.Fatal("implicit-HTTP [::ffff:127.0.0.1]:5000 wrongly matched strict-HTTPS [::ffff:7f00:0001]:5000 redirect")
 	}
+
+	// Expanded markerless IPv6 loopback ("[0:0:0:0:0:0:0:1]:5000", "[::0:1]:5000") matches "[::1]:5000" one-way
+	// without folding :443 on loopback and without allowing "[::1]:5000" to match "[0:0:0:0:0:0:0:1]:5000".
+	for _, loopAlt := range []string{"[0:0:0:0:0:0:0:1]:5000/org/app", "[::0:1]:5000/org/app", "[::0001]:5000/org/app"} {
+		if ok, suffix := MatchOCIRedirectPrefix(loopAlt+":1.0", "[::1]:5000/org/"); !ok || suffix != "app:1.0" {
+			t.Fatalf("MatchOCIRedirectPrefix(%q, [::1]:5000/org/) = (%v, %q), want (true, app:1.0)", loopAlt, ok, suffix)
+		}
+		if !MatchAllowedPackageSource(loopAlt, []string{"[::1]:5000/org/"}) {
+			t.Fatalf("MatchAllowedPackageSource(%q, [::1]:5000/org/) = false, want true", loopAlt)
+		}
+	}
+	if ok, _ := MatchOCIRedirectPrefix("[::1]:5000/org/app:1.0", "[0:0:0:0:0:0:0:1]:5000/org/"); ok {
+		t.Fatal("implicit-HTTP [::1]:5000 wrongly matched markerless [0:0:0:0:0:0:0:1]:5000")
+	}
+	if ok, _ := MatchOCIRedirectPrefix("[0:0:0:0:0:0:0:1]:443/org/app:1.0", "[::1]/org/"); ok {
+		t.Fatal("loopback :443 wrongly folded into portless [::1]")
+	}
 }

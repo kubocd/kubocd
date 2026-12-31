@@ -272,19 +272,19 @@ func atPlace(place string, rErr ReconcileError) ReconcileError {
 // ValidateReleaseSpecStatic validates static Release spec bounds shared between
 // ReleaseReconciler and offline CLI rendering (kubocd render).
 func ValidateReleaseSpecStatic(release *kv1alpha1.Release) ReconcileError {
-	if release.Name != "" {
+	if release.Name != "" && !strings.ContainsAny(release.Name, "/\\") && release.Name != "." && release.Name != ".." {
 		ociName := fmt.Sprintf(OciRepositoryNameFormat, release.Name)
-		if len(ociName) > validation.DNS1123SubdomainMaxLength {
+		if errs := validation.IsDNS1123Subdomain(ociName); len(errs) > 0 {
 			return NewReconcileError(
-				fmt.Errorf("derived OCIRepository name '%s' exceeds maximum length of %d characters",
-					ociName, validation.DNS1123SubdomainMaxLength),
+				fmt.Errorf("derived OCIRepository name '%s' is not a valid DNS-1123 subdomain: %s",
+					ociName, strings.Join(errs, ", ")),
 				true, "InvalidName")
 		}
 		hrRepoName := fmt.Sprintf(HelmRepositoryNameFormat, release.Name)
-		if len(hrRepoName) > validation.DNS1123SubdomainMaxLength {
+		if errs := validation.IsDNS1123Subdomain(hrRepoName); len(errs) > 0 {
 			return NewReconcileError(
-				fmt.Errorf("derived HelmRepository name '%s' exceeds maximum length of %d characters",
-					hrRepoName, validation.DNS1123SubdomainMaxLength),
+				fmt.Errorf("derived HelmRepository name '%s' is not a valid DNS-1123 subdomain: %s",
+					hrRepoName, strings.Join(errs, ", ")),
 				true, "InvalidName")
 		}
 	}
@@ -336,10 +336,13 @@ func ValidateReleaseDerivedPackageNames(
 		return nil
 	}
 	for _, module := range pck.Modules {
+		if module == nil {
+			continue
+		}
 		hrName := BuildHelmReleaseName(release.Name, module.Name)
-		if len(hrName) > validation.DNS1123SubdomainMaxLength {
-			return fmt.Errorf("derived HelmRelease name '%s' for module '%s' exceeds maximum length of %d characters",
-				hrName, module.Name, validation.DNS1123SubdomainMaxLength)
+		if errs := validation.IsDNS1123Subdomain(hrName); len(errs) > 0 {
+			return fmt.Errorf("derived HelmRelease name '%s' for module '%s' is not a valid DNS-1123 subdomain: %s",
+				hrName, module.Name, strings.Join(errs, ", "))
 		}
 	}
 	return nil

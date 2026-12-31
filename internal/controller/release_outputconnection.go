@@ -205,7 +205,7 @@ func (r *ReleaseReconciler) handleOutputConnection(op *releaseOperation, connect
 		Name:      connection.Name,
 		Namespace: connection.Namespace,
 		Phase:     phase,
-		Message:   r.outputConnectionMessage(op, connection),
+		Message:   truncateStatusMessage(r.outputConnectionMessage(op, connection)),
 	}
 	return connection, nil
 }

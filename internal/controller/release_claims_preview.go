@@ -487,36 +487,47 @@ func validateAnnouncedValues(values, schema map[string]interface{}, provisioner,
 // announcedValues reads the values a trusted READY provisioner of the contract serving the namespace announces.
 func announcedValues(ctx context.Context, reader client.Reader, namespace, provisioner, contract string,
 	trustedNamespaces map[string]bool) (map[string]interface{}, error) {
-	releases := &kv1alpha1.ReleaseList{}
-	if err := reader.List(ctx, releases); err != nil {
-		return nil, fmt.Errorf("could not list the releases: %s", apiError(err))
+	nsSet := make(map[string]struct{}, len(trustedNamespaces)+1)
+	if namespace != "" {
+		nsSet[namespace] = struct{}{}
+	}
+	for ns, ok := range trustedNamespaces {
+		if ok && ns != "" {
+			nsSet[ns] = struct{}{}
+		}
 	}
 	var matched map[string]interface{}
 	matchCount := 0
-	for i := range releases.Items {
-		r := &releases.Items[i]
-		if r.Namespace != namespace && !trustedNamespaces[r.Namespace] {
-			continue
+	for _, ns := range slices.Sorted(maps.Keys(nsSet)) {
+		releases := &kv1alpha1.ReleaseList{}
+		if err := reader.List(ctx, releases, client.InNamespace(ns)); err != nil {
+			return nil, fmt.Errorf("could not list the releases: %s", apiError(err))
 		}
-		if !r.DeletionTimestamp.IsZero() || r.Spec.Suspended ||
-			r.Status.Phase != kv1alpha1.ReleasePhaseReady || r.Status.ObservedGeneration != r.Generation {
-			continue
-		}
-		for _, p := range r.Status.Provisioners {
-			if p.Name != provisioner || p.Contract != contract || !slices.Contains(p.Namespaces, namespace) {
+		for i := range releases.Items {
+			r := &releases.Items[i]
+			if r.Namespace != ns {
 				continue
 			}
-			values := make(map[string]interface{})
-			if p.Values != nil {
-				if err := json.Unmarshal(p.Values.Raw, &values); err != nil {
-					return nil, fmt.Errorf("the values of provisioner '%s' are not a map", provisioner)
+			if !r.DeletionTimestamp.IsZero() || r.Spec.Suspended ||
+				r.Status.Phase != kv1alpha1.ReleasePhaseReady || r.Status.ObservedGeneration != r.Generation {
+				continue
+			}
+			for _, p := range r.Status.Provisioners {
+				if p.Name != provisioner || p.Contract != contract || !slices.Contains(p.Namespaces, namespace) {
+					continue
 				}
+				values := make(map[string]interface{})
+				if p.Values != nil {
+					if err := json.Unmarshal(p.Values.Raw, &values); err != nil {
+						return nil, fmt.Errorf("the values of provisioner '%s' are not a map", provisioner)
+					}
+				}
+				matchCount++
+				if matchCount > 1 {
+					return nil, fmt.Errorf("multiple provisioners named '%s' of contract '%s' serve namespace '%s'", provisioner, contract, namespace)
+				}
+				matched = values
 			}
-			matchCount++
-			if matchCount > 1 {
-				return nil, fmt.Errorf("multiple provisioners named '%s' of contract '%s' serve namespace '%s'", provisioner, contract, namespace)
-			}
-			matched = values
 		}
 	}
 	if matchCount == 0 {

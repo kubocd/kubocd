@@ -162,8 +162,10 @@ func (store *roleStore) RegisterRelease(namespacedName types.NamespacedName, rol
 	slices.Sort(cloned)
 	cloned = slices.Compact(cloned)
 	if len(cloned) > MaxReleaseRoles {
-		cloned = cloned[:MaxReleaseRoles]
+		cloned = slices.Clone(cloned[:MaxReleaseRoles])
 		truncated = true
+	} else if cap(cloned) > MaxReleaseRoles {
+		cloned = slices.Clone(cloned)
 	}
 	if truncated {
 		store.logger.Info("clamped oversized or invalid release role list", "release", namespacedName, "kept", len(cloned))

@@ -823,6 +823,7 @@ func TestSyncFromSerializesListAndPublish(t *testing.T) {
 	}
 }
 
+//nolint:goconst // test table literals read clearer inline
 func TestGetPackageRedirectForTransportDefaultPortAddonsOnlyNoBypass(t *testing.T) {
 	store := loadedStore(t, &v1alpha1.ConfigList{
 		Items: []v1alpha1.Config{{
@@ -896,5 +897,68 @@ func TestGetPackageRedirectForTransportDefaultPortAddonsOnlyNoBypass(t *testing.
 	// Explicit :443 on an implicit-HTTP RFC 1918 host is non-default and must NOT fold into portless plain HTTP :80.
 	if specImplicit, _ := store.GetPackageRedirectForTransport("10.0.0.5:443/org/pkg:1.0.0", false); specImplicit != nil {
 		t.Fatalf("non-default :443 on RFC 1918 host wrongly folded into plain HTTP: %+v", specImplicit)
+	}
+
+	// Cross-transport :443 + insecure=true MUST still match Rule 1 (HTTPS team-cosign), never bypassing into Rule 2.
+	spec443Insec, url443Insec := store.GetPackageRedirectForTransport("registry.internal:443/team/app:1.0.0", true)
+	if spec443Insec == nil || spec443Insec.SecretRef == nil || spec443Insec.SecretRef.Name != "team-cosign" {
+		t.Fatalf(":443 with insecure=true bypassed HTTPS Rule 1: spec=%+v url=%q", spec443Insec, url443Insec)
+	}
+
+	// Cross-transport :80 + insecure=false MUST still match preserve.local HTTP rule.
+	spec80Sec, url80Sec := store.GetPackageRedirectForTransport("preserve.local:80/org/pkg:1.0.0", false)
+	if spec80Sec == nil || spec80Sec.SecretRef == nil || spec80Sec.SecretRef.Name != "preserve-cosign" {
+		t.Fatalf(":80 with insecure=false bypassed HTTP rule: spec=%+v url=%q", spec80Sec, url80Sec)
+	}
+
+	// Expanded strict-HTTPS IPv6 with :80 (insecure=true) upgraded to HTTPS strips :80 WITHOUT compressing into ::1,
+	// and catch-all oldPrefix=="" also strips input default :80 on HTTPS upgrade.
+	ipv6Store := loadedStore(t, &v1alpha1.ConfigList{
+		Items: []v1alpha1.Config{{
+			ObjectMeta: metav1.ObjectMeta{Name: "ipv6-cfg"},
+			Spec: v1alpha1.ConfigSpec{
+				AllowedPackageSources: []string{"[::ffff:127.0.0.1]:5000/org/"},
+				PackageRedirects: []*v1alpha1.PackageRedirectSpec{
+					{
+						OldPrefix: "[2001:db8:0:0:0:0:0:100]/team/",
+						NewPrefix: "",
+						OciAddOn: v1alpha1.OciAddOn{
+							Insecure:  false,
+							SecretRef: &fluxmeta.LocalObjectReference{Name: "ipv6-cosign"},
+						},
+					},
+					{
+						OldPrefix: "",
+						NewPrefix: "",
+						OciAddOn:  v1alpha1.OciAddOn{Insecure: false},
+					},
+				},
+			},
+		}},
+	})
+	specV6, urlV6 := ipv6Store.GetPackageRedirectForTransport("[2001:db8:0:0:0:0:0:100]:80/team/app:1.0.0", true)
+	if specV6 == nil || specV6.SecretRef == nil || specV6.SecretRef.Name != "ipv6-cosign" ||
+		urlV6 != "[2001:db8:0:0:0:0:0:100]/team/app:1.0.0" {
+		t.Fatalf("expanded IPv6 :80 -> HTTPS redirect = (%+v, %q), want expanded strict-HTTPS URL", specV6, urlV6)
+	}
+	_, catchURL := ipv6Store.GetPackageRedirectForTransport("other.internal:80/pkg:1.0.0", true)
+	if catchURL != "other.internal/pkg:1.0.0" {
+		t.Fatalf("catch-all HTTPS redirect failed to strip :80: %q", catchURL)
+	}
+	if !ipv6Store.IsPackageSourceAllowed("[::ffff:127.0.0.1]:5000/org/app") ||
+		!ipv6Store.IsPackageSourceAllowed("[::ffff:7f00:0001]:5000/org/app") {
+		t.Fatal("ConfigStore.IsPackageSourceAllowed dropped raw IPv6 marker fallback")
+	}
+	verBefore := ipv6Store.Version()
+	if err := ipv6Store.AddConfigs(&v1alpha1.ConfigList{
+		Items: []v1alpha1.Config{{
+			ObjectMeta: metav1.ObjectMeta{Name: "ipv6-cfg"},
+			Spec:       v1alpha1.ConfigSpec{AllowedPackageSources: []string{"[::ffff:7f00:0001]:5000/org/"}},
+		}},
+	}, defaultNamespace); err != nil {
+		t.Fatal(err)
+	}
+	if ipv6Store.Version() == verBefore || ipv6Store.IsPackageSourceAllowed("[::ffff:127.0.0.1]:5000/org/app") {
+		t.Fatal("tightening [::ffff:127.0.0.1] to strict-HTTPS [::ffff:7f00:0001] did not update ConfigStore")
 	}
 }

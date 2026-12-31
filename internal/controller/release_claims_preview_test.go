@@ -19,6 +19,7 @@ package controller
 
 import (
 	"context"
+	"errors"
 	kv1alpha1 "kubocd/api/v1alpha1"
 	"kubocd/internal/kuboschema"
 	"reflect"
@@ -30,6 +31,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 )
 
 func previewClient(t *testing.T) client.Client {
@@ -596,5 +598,49 @@ func TestPreviewClaimsNestedPredicateRefsAndOneOfRefs(t *testing.T) {
 	}`
 	if err := runSchemaPreview(refWithSiblingInIfSchema, `{"a":{"x":"hi"},"z":"ok-1"}`); err != nil {
 		t.Fatalf("strict $ref node with sibling subschema targeting oneOf failed PreviewClaims: %v", err)
+	}
+
+	// announcedValues scopes ReleaseList queries to target and trusted namespaces so namespace-scoped
+	// tenant RBAC (forbidding cluster-wide unscoped LIST) succeeds in kubocd render.
+	nsScopedSch := runtime.NewScheme()
+	_ = kv1alpha1.AddToScheme(nsScopedSch)
+	provReady := &kv1alpha1.Release{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "team-a", Name: "pg-op", Generation: 1},
+		Status: kv1alpha1.ReleaseStatus{
+			Phase:              kv1alpha1.ReleasePhaseReady,
+			ObservedGeneration: 1,
+			Provisioners: []kv1alpha1.ReleaseProvisioner{{
+				Name:       "pg-prov",
+				Contract:   "pg-c",
+				Namespaces: []string{"team-a"},
+				Values:     &apiextensionsv1.JSON{Raw: []byte(`{"host":"pg.team-a"}`)},
+			}},
+		},
+	}
+	contractObj := &kv1alpha1.ClusterContract{
+		ObjectMeta: metav1.ObjectMeta{Name: "pg-c", UID: "uid-pg-c", Generation: 1},
+		Spec: kv1alpha1.ClusterContractSpec{
+			Schema: &apiextensionsv1.JSON{Raw: []byte(`{"type":"object","properties":{"host":{"type":"string"}}}`)},
+		},
+		Status: kv1alpha1.ClusterContractStatus{Phase: kv1alpha1.ContractPhaseReady, ObservedGeneration: 1},
+	}
+	nsOnlyReader := interceptor.NewClient(
+		fake.NewClientBuilder().WithScheme(nsScopedSch).WithObjects(provReady, contractObj).Build(),
+		interceptor.Funcs{
+			List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+				lo := &client.ListOptions{}
+				lo.ApplyOptions(opts)
+				if _, isRel := list.(*kv1alpha1.ReleaseList); isRel && lo.Namespace == "" {
+					return errors.New("cluster-wide Release list forbidden for namespace-scoped tenant")
+				}
+				return c.List(ctx, list, opts...)
+			},
+		},
+	)
+	nsDecls := []kuboschema.ClaimDecl{{Path: []string{"db"}, Contract: "pg-c", Required: true}}
+	nsParams := map[string]interface{}{"db": map[string]interface{}{"provisioner": "pg-prov"}}
+	consumerRel := &kv1alpha1.Release{ObjectMeta: metav1.ObjectMeta{Namespace: "team-a", Name: "app"}}
+	if _, perr := PreviewClaims(context.Background(), nsOnlyReader, consumerRel, nsDecls, nsParams, nil); perr != nil {
+		t.Fatalf("PreviewClaims failed under namespace-scoped ReleaseList RBAC: %v", perr)
 	}
 }

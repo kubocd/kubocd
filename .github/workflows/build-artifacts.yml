@@ -12,7 +12,8 @@ on:
   workflow_dispatch:
 
 # Required protected environment configuration (Settings > Environments > release, restricted to branch main and v* release tags,
-# coupled with a Repository Tag Protection Ruleset restricting refs/tags/v* creation, update, and deletion to repository admins):
+# coupled with a Repository Tag Protection Ruleset blocking non-admin updates/deletions on final refs/tags/v* tags while permitting
+# automated creation from the protected release workflow or admin pre-tagging before release dispatch):
 #   - Variable REGISTRY            e.g. quay.io/kubocd   (becomes $(REGISTRY))
 #   - Secrets  REGISTRY_USERNAME, REGISTRY_PASSWORD      (push to that registry)
 #   - Private-repo signing secret: COSIGN_PRIVATE_KEY (optional COSIGN_PASSWORD and Variable COSIGN_PUBLIC_KEY)

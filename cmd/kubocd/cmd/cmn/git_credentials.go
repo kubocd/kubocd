@@ -165,6 +165,50 @@ func stripMalformedUserinfo(rawURL string, u *url.URL, hadUser bool) (string, bo
 	return stripAtFallback(prefix, rest), true
 }
 
+const defaultGitSSHUser = "git"
+
+func isBenignPasswordlessSSH(u *url.URL) bool {
+	if u == nil || !strings.EqualFold(u.Scheme, "ssh") || u.User == nil {
+		return false
+	}
+	if _, hasPass := u.User.Password(); hasPass {
+		return false
+	}
+	if u.Path == "" || strings.Contains(u.RawQuery, "@") || strings.Contains(u.Fragment, "@") {
+		return false
+	}
+	if !strings.Contains(u.Path, "@") {
+		return true
+	}
+	host := u.Hostname()
+	if strings.Contains(host, ".") {
+		return true
+	}
+	if _, err := netip.ParseAddr(host); err == nil {
+		return true
+	}
+	for idx := 0; idx < len(u.Path); idx++ {
+		if u.Path[idx] != '@' {
+			continue
+		}
+		afterAt := u.Path[idx+1:]
+		candHost, candPath, hasSlash := strings.Cut(afterAt, "/")
+		if !hasSlash || candHost == "" || candPath == "" {
+			continue
+		}
+		reparsed, err := url.Parse("ssh://" + afterAt)
+		if err != nil || reparsed.Host == "" || reparsed.User != nil {
+			continue
+		}
+		_, isIP := netip.ParseAddr(reparsed.Hostname())
+		if u.User.Username() != defaultGitSSHUser ||
+			strings.Contains(reparsed.Hostname(), ".") || reparsed.Port() != "" || isIP == nil {
+			return false
+		}
+	}
+	return true
+}
+
 // StripURLCredentials removes embedded credentials from rawURL. For ssh:// URLs,
 // a non-secret login username (such as git@) is preserved while any password is removed.
 // When secret userinfo is paired with another '@' that cannot be separated unambiguously
@@ -178,8 +222,7 @@ func StripURLCredentials(rawURL string) string {
 		if u.User != nil {
 			_, hasPass := u.User.Password()
 			isSSH := strings.EqualFold(u.Scheme, "ssh")
-			benignPasswordlessSSH := isSSH && !hasPass &&
-				u.Path != "" && !strings.Contains(u.RawQuery, "@") && !strings.Contains(u.Fragment, "@")
+			benignPasswordlessSSH := isBenignPasswordlessSSH(u)
 			hadSecretUserinfo := !benignPasswordlessSSH
 			sshUser := ""
 			if isSSH {
@@ -226,9 +269,7 @@ func StripURLCredentials(rawURL string) string {
 
 func hasMalformedGitUserinfo(rawURL string, u *url.URL) bool {
 	if u.User != nil {
-		_, hasPass := u.User.Password()
-		if strings.EqualFold(u.Scheme, "ssh") && !hasPass &&
-			u.Path != "" && !strings.Contains(u.RawQuery, "@") && !strings.Contains(u.Fragment, "@") {
+		if isBenignPasswordlessSSH(u) {
 			return false
 		}
 		uCopy := *u

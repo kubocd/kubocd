@@ -220,15 +220,23 @@ func TestGitShortHostSSHAtInPathAndHTTPQueryTokenGates(t *testing.T) {
 	for _, badSSH := range []string{
 		"ssh://s3cr3tToken#pass@git.test/repo.git",
 		"ssh://tok@en#sec@git.test/repo.git",
+		"ssh://tok@en/pass@git.test/repo.git",
+		"ssh://tok@en/pass@gitlab/org/repo.git",
 	} {
 		if _, err := newGitCredentialPolicy(badSSH); err == nil {
 			t.Fatalf("expected malformed SSH userinfo %q to be rejected", badSSH)
 		}
 		stripped := StripURLCredentials(badSSH)
 		if strings.Contains(stripped, "s3cr3tToken") ||
-			strings.Contains(stripped, "tok") || strings.Contains(stripped, "sec") {
+			strings.Contains(stripped, "tok") ||
+			strings.Contains(stripped, "pass") ||
+			strings.Contains(stripped, "sec") {
 			t.Fatalf("StripURLCredentials(%q) leaked malformed secret: %q", badSSH, stripped)
 		}
+	}
+	const sshShortHostDirAt = "ssh://git@gitlab/team@work/repo.git"
+	if got := StripURLCredentials(sshShortHostDirAt); got != sshShortHostDirAt {
+		t.Fatalf("StripURLCredentials(%q) = %q, want preserved", sshShortHostDirAt, got)
 	}
 	const localAtFile = "file:///tmp/repo@v1/demo.git"
 	if got := StripURLCredentials(localAtFile); got != localAtFile {
