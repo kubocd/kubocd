@@ -161,6 +161,15 @@ var renderCmd = &cobra.Command{
 			if err != nil {
 				return fmt.Errorf("error loading release: %w", err)
 			}
+			if output != "" {
+				if err := misc.ValidateSafeOutputDirName(release.Name); err != nil {
+					return fmt.Errorf(
+						"error ensuring output file exists: invalid output name: "+
+							"must stay a single segment within its trusted parent: %w",
+						err,
+					)
+				}
+			}
 			if rerr := controller.ValidateReleaseSpecStatic(release); rerr != nil {
 				return fmt.Errorf("invalid release: %w", rerr.GetBaseError())
 			}

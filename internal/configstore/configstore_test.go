@@ -890,9 +890,56 @@ func TestGetPackageRedirectForTransportDefaultPortAddonsOnlyNoBypass(t *testing.
 		t.Fatalf("GetPackageRedirectForTransport(:443 -> HTTP) url=%q, want preserve.local/org/pkg:1.0.0", gotURL443)
 	}
 
-	// Explicit :443 pinned in oldPrefix still does NOT fold a portless HTTPS input into plain HTTP :80.
+	// Explicit :443 pinned in oldPrefix still does NOT fold a portless HTTPS input into plain HTTP :80,
+	// while literal pinned.local:443 matches and preserves :443.
 	if specPinned, _ := store.GetPackageRedirectForTransport("pinned.local/org/pkg:1.0.0", false); specPinned != nil {
 		t.Fatalf("explicit :443 oldPrefix wrongly folded portless input into plain HTTP: %+v", specPinned)
+	}
+	specPinnedExact, urlPinnedExact := store.GetPackageRedirectForTransport("pinned.local:443/org/pkg:1.0.0", false)
+	if specPinnedExact == nil || urlPinnedExact != "pinned.local:443/org/pkg:1.0.0" {
+		t.Fatalf("literal pinned.local:443 failed addons-only explicit-port match: (%+v, %q)", specPinnedExact, urlPinnedExact)
+	}
+	// Explicit :80 plain-HTTP rule must NEVER match portless or :443 HTTPS inputs (no silent HTTPS-to-HTTP downgrade),
+	// while explicit :80 addons-only HTTPS upgrade matches literal :80 input.
+	portGuardStore := loadedStore(t, &v1alpha1.ConfigList{
+		Items: []v1alpha1.Config{{
+			ObjectMeta: metav1.ObjectMeta{Name: "port-guard"},
+			Spec: v1alpha1.ConfigSpec{
+				PackageRedirects: []*v1alpha1.PackageRedirectSpec{
+					{
+						OldPrefix: "corp.local:80/org/",
+						NewPrefix: "",
+						OciAddOn:  v1alpha1.OciAddOn{Insecure: true},
+					},
+					{
+						OldPrefix: "corp.local:80/up/",
+						NewPrefix: "",
+						OciAddOn: v1alpha1.OciAddOn{
+							Insecure:  false,
+							SecretRef: &fluxmeta.LocalObjectReference{Name: "up-cosign"},
+						},
+					},
+					{
+						OldPrefix: "corp.local/org/",
+						NewPrefix: "",
+						OciAddOn: v1alpha1.OciAddOn{
+							Insecure:  false,
+							SecretRef: &fluxmeta.LocalObjectReference{Name: "corp-cosign"},
+						},
+					},
+				},
+			},
+		}},
+	})
+	for _, httpsIn := range []string{"corp.local/org/app:1.0.0", "corp.local:443/org/app:1.0.0"} {
+		specHTTPS, _ := portGuardStore.GetPackageRedirectForTransport(httpsIn, false)
+		if specHTTPS == nil || specHTTPS.Insecure || specHTTPS.SecretRef == nil || specHTTPS.SecretRef.Name != "corp-cosign" {
+			t.Fatalf("HTTPS input %q wrongly downgraded by explicit :80 rule: %+v", httpsIn, specHTTPS)
+		}
+	}
+	specUp, urlUp := portGuardStore.GetPackageRedirectForTransport("corp.local:80/up/app:1.0.0", true)
+	if specUp == nil || specUp.SecretRef == nil || specUp.SecretRef.Name != "up-cosign" || urlUp != "corp.local:80/up/app:1.0.0" {
+		t.Fatalf("literal :80 addons-only HTTPS upgrade failed: (%+v, %q)", specUp, urlUp)
 	}
 	// Explicit :443 on an implicit-HTTP RFC 1918 host is non-default and must NOT fold into portless plain HTTP :80.
 	if specImplicit, _ := store.GetPackageRedirectForTransport("10.0.0.5:443/org/pkg:1.0.0", false); specImplicit != nil {
@@ -905,12 +952,14 @@ func TestGetPackageRedirectForTransportDefaultPortAddonsOnlyNoBypass(t *testing.
 		t.Fatalf(":443 with insecure=true bypassed HTTPS Rule 1: spec=%+v url=%q", spec443Insec, url443Insec)
 	}
 
-	// Cross-transport :80 + insecure=false MUST still match preserve.local HTTP rule.
+	// Explicit :80 + insecure=false MUST still match preserve.local HTTP rule.
 	spec80Sec, url80Sec := store.GetPackageRedirectForTransport("preserve.local:80/org/pkg:1.0.0", false)
 	if spec80Sec == nil || spec80Sec.SecretRef == nil || spec80Sec.SecretRef.Name != "preserve-cosign" {
 		t.Fatalf(":80 with insecure=false bypassed HTTP rule: spec=%+v url=%q", spec80Sec, url80Sec)
 	}
+}
 
+func TestGetPackageRedirectForTransportIPv6AndRawAllowedPackageSources(t *testing.T) {
 	// Expanded strict-HTTPS IPv6 with :80 (insecure=true) upgraded to HTTPS strips :80 WITHOUT compressing into ::1,
 	// and catch-all oldPrefix=="" also strips input default :80 on HTTPS upgrade.
 	ipv6Store := loadedStore(t, &v1alpha1.ConfigList{

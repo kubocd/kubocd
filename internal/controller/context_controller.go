@@ -31,6 +31,7 @@ import (
 	"github.com/go-logr/logr"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	"k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/client-go/tools/record"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -110,7 +111,7 @@ func (r *ContextReconciler) reconcile2(ctx context.Context, req ctrl.Request, lo
 		for i := range kcontext.Spec.Parents {
 			parents[i] = kcontext.Spec.Parents[i].String()
 		}
-		kcontext.Status.Parents = strings.Join(parents, ",")
+		kcontext.Status.Parents = truncateUTF8(strings.Join(parents, ","), maxStatusMessageBytes)
 
 		cycle, fetchedParents, walkErr := parentCycle(ctx, r, kcontext)
 		if walkErr != nil {
@@ -353,6 +354,11 @@ func groomContext(kcontext *kv1alpha1.Context, logger logr.Logger) ReconcileErro
 			logger.V(1).Info("Set namespace for child", "childName", child.Name, "childNamespace", kcontext.ObjectMeta.Namespace)
 			child.Namespace = kcontext.ObjectMeta.Namespace
 		}
+		if len(validation.IsDNS1123Subdomain(child.Name)) > 0 || len(validation.IsDNS1123Label(child.Namespace)) > 0 {
+			return NewReconcileError(
+				fmt.Errorf("spec.parents[%d] has an invalid name or namespace", i),
+				true, "InvalidParents")
+		}
 	}
 	// Check context is a valid map. A Context without one merges nothing.
 	if kcontext.Spec.Context == nil {
@@ -474,5 +480,8 @@ func (r *ContextReconciler) updatePhase(op *contextOperation, phase kv1alpha1.Co
 	op.logger.V(1).Info("Updating phase", "newPhase", phase, "oldPhase", op.kcontext.Status.Phase, "force", force)
 	op.kcontext.Status.Phase = phase
 	op.kcontext.Status.ObservedGeneration = op.kcontext.Generation
-	return r.Status().Update(op.ctx, op.kcontext)
+	if err := r.Status().Update(op.ctx, op.kcontext); err != nil {
+		return fmt.Errorf("could not update the Context status: %s", apiError(err))
+	}
+	return nil
 }

@@ -1397,4 +1397,54 @@ func TestBuildInputModelSortsWatchedConnectionsAndChartIndexHandlesC1ControlRune
 			t.Fatalf("expected ValidateReleaseDerivedPackageNames to reject non-DNS1123 module %q", badMod)
 		}
 	}
+	if rerr := ValidateReleaseSpecStatic(&kv1alpha1.Release{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "../victim"},
+	}); rerr == nil || !rerr.IsFatal() || rerr.GetEventReason() != "InvalidName" {
+		t.Fatalf("expected ValidateReleaseSpecStatic to reject path-traversal Release.Name directly, got %v", rerr)
+	}
+	if rerr := groomContext(&kv1alpha1.Context{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "ctx"},
+		Spec:       kv1alpha1.ContextSpec{Parents: []kv1alpha1.NamespacedName{{Name: strings.Repeat("p", 300)}}},
+	}, logr.Discard()); rerr == nil || !rerr.IsFatal() || rerr.GetEventReason() != "InvalidParents" {
+		t.Fatalf("expected groomContext to reject oversized parent name fatally, got %v", rerr)
+	}
+	// regexReplaceAll charges ticks for oversized replacement scans so zero-match loops hit deterministic ErrLimit.
+	repRenderer := tmpl.NewPackageRenderer()
+	repBomb, err := tmpl.New("",
+		`{{- $r := repeat 4194304 "a" -}}{{- range until 80 -}}{{- $_ := regexReplaceAll "x" "" $r -}}{{- end -}}`,
+		"", tmpl.PackageFunctions(false))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := repRenderer.RenderToText(repBomb, nil); !errors.Is(err, tmpl.ErrLimit) {
+		t.Fatalf("expected deterministic tmpl.ErrLimit on oversized regexReplaceAll replacement loop, got %v", err)
+	}
+}
+
+func TestPatchConnectionClearsStaleAllowedNamespacesGrant(t *testing.T) {
+	staleConn := &kv1alpha1.Connection{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "kcd-demo-db", UID: "conn-uid-1", ResourceVersion: "1"},
+		Spec:       kv1alpha1.ConnectionSpec{Contract: "pg", Values: &apiextensionsv1.JSON{Raw: []byte(`{"host":"old"}`)}},
+	}
+	liveConn := staleConn.DeepCopy()
+	liveConn.ResourceVersion = "2"
+	liveConn.Spec.AllowedNamespaces = kv1alpha1.AllowedNamespaces{"team-b"}
+	connSch := runtime.NewScheme()
+	if err := kv1alpha1.AddToScheme(connSch); err != nil {
+		t.Fatal(err)
+	}
+	fc := fake.NewClientBuilder().WithScheme(connSch).WithObjects(liveConn).Build()
+	rec := &ReleaseReconciler{Client: fc, APIReader: fc}
+	if _, err := patchConnection(rec, &releaseOperation{ctx: context.Background()}, staleConn.DeepCopy(), &kubopackage.OutputRendered{
+		Name: "db", Contract: "pg", Values: map[string]any{"host": "pg"},
+	}, nil); err != nil {
+		t.Fatalf("patchConnection failed against concurrent same-UID update: %v", err)
+	}
+	var afterPatch kv1alpha1.Connection
+	if err := fc.Get(context.Background(), types.NamespacedName{Namespace: "apps", Name: "kcd-demo-db"}, &afterPatch); err != nil {
+		t.Fatal(err)
+	}
+	if len(afterPatch.Spec.AllowedNamespaces) != 0 {
+		t.Fatalf("expected patchConnection to emit allowedNamespaces:null and clear stale grant, got %v", afterPatch.Spec.AllowedNamespaces)
+	}
 }

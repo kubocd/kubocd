@@ -222,6 +222,11 @@ func TestGitShortHostSSHAtInPathAndHTTPQueryTokenGates(t *testing.T) {
 		"ssh://tok@en#sec@git.test/repo.git",
 		"ssh://tok@en/pass@git.test/repo.git",
 		"ssh://tok@en/pass@gitlab/org/repo.git",
+		"ssh://tok@en/pass@git.test/repo%25name.git",
+		"ssh://tok@en/pass@github.com:org/repo.git",
+		"ssh://tok@en/pass@git.test/",
+		"ssh://tok@en/pass@git.test:22",
+		"ssh://tok@en/pass@10.0.0.1",
 	} {
 		if _, err := newGitCredentialPolicy(badSSH); err == nil {
 			t.Fatalf("expected malformed SSH userinfo %q to be rejected", badSSH)
@@ -234,9 +239,17 @@ func TestGitShortHostSSHAtInPathAndHTTPQueryTokenGates(t *testing.T) {
 			t.Fatalf("StripURLCredentials(%q) leaked malformed secret: %q", badSSH, stripped)
 		}
 	}
-	const sshShortHostDirAt = "ssh://git@gitlab/team@work/repo.git"
-	if got := StripURLCredentials(sshShortHostDirAt); got != sshShortHostDirAt {
-		t.Fatalf("StripURLCredentials(%q) = %q, want preserved", sshShortHostDirAt, got)
+	for _, goodSSH := range []string{
+		"ssh://git@gitlab/team@work/repo.git",
+		"ssh://git@gitlab/org/app@v1.0/repo.git",
+		"ssh://git@gitlab/org/chart@1.2.3/repo.git",
+	} {
+		if got := StripURLCredentials(goodSSH); got != goodSSH {
+			t.Fatalf("StripURLCredentials(%q) = %q, want preserved", goodSSH, got)
+		}
+		if _, err := newGitCredentialPolicy(goodSSH); err != nil {
+			t.Fatalf("newGitCredentialPolicy(%q) failed: %v", goodSSH, err)
+		}
 	}
 	const localAtFile = "file:///tmp/repo@v1/demo.git"
 	if got := StripURLCredentials(localAtFile); got != localAtFile {

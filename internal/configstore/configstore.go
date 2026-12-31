@@ -238,6 +238,8 @@ func (cfg *configuration) GetPackageRedirectForTransport(oldUrl string, insecure
 		strippedOld       string
 		targetPrepared    v1alpha1.PreparedOCIRedirectTarget
 		targetPreparedSet bool
+		exactPrepared     v1alpha1.PreparedOCIRedirectTarget
+		exactPreparedSet  bool
 	)
 	ensureTargetPrepared := func(targetInsecure bool) {
 		if !targetPreparedSet {
@@ -246,10 +248,23 @@ func (cfg *configuration) GetPackageRedirectForTransport(oldUrl string, insecure
 			targetPreparedSet = true
 		}
 	}
+	ensureExactPrepared := func(targetInsecure bool) {
+		if !exactPreparedSet {
+			exactPrepared = v1alpha1.PrepareOCIRedirectTargetExactPort(oldUrl, targetInsecure)
+			exactPreparedSet = true
+		}
+	}
 	for _, redirect := range cfg.packageRedirects {
 		if redirect.NewPrefix == "" {
 			if redirect.Insecure == insecure {
 				if matched, _ := prepared.MatchPrefix(redirect.OldPrefix); !matched {
+					continue
+				}
+				return redirect.DeepCopy(), v1alpha1.LowercaseOCIHost(oldUrl)
+			}
+			if v1alpha1.OCIPrefixHasExplicitPort(redirect.OldPrefix) {
+				ensureExactPrepared(redirect.Insecure)
+				if matched, _ := exactPrepared.MatchPrefix(redirect.OldPrefix); !matched {
 					continue
 				}
 				return redirect.DeepCopy(), v1alpha1.LowercaseOCIHost(oldUrl)
@@ -262,8 +277,13 @@ func (cfg *configuration) GetPackageRedirectForTransport(oldUrl string, insecure
 		}
 		matched, suffix := prepared.MatchPrefix(redirect.OldPrefix)
 		if !matched && redirect.Insecure != insecure {
-			ensureTargetPrepared(redirect.Insecure)
-			matched, suffix = targetPrepared.MatchPrefix(redirect.OldPrefix)
+			if v1alpha1.OCIPrefixHasExplicitPort(redirect.OldPrefix) {
+				ensureExactPrepared(redirect.Insecure)
+				matched, suffix = exactPrepared.MatchPrefix(redirect.OldPrefix)
+			} else {
+				ensureTargetPrepared(redirect.Insecure)
+				matched, suffix = targetPrepared.MatchPrefix(redirect.OldPrefix)
+			}
 		}
 		if !matched {
 			continue

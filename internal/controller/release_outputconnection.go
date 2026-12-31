@@ -247,7 +247,11 @@ func patchConnection(r *ReleaseReconciler, op *releaseOperation, connection *kv1
 	// Store original generation to detect changes
 	originalGeneration := connection.Generation
 
-	patch := mergeFromWithUID(connection)
+	base := connection.DeepCopy()
+	if len(allowedNamespaces) == 0 && len(base.Spec.AllowedNamespaces) == 0 {
+		base.Spec.AllowedNamespaces = kv1alpha1.AllowedNamespaces{"_"}
+	}
+	patch := mergeFromWithUID(base)
 
 	err := PopulateConnection(connection, outputRendered, allowedNamespaces)
 	if err != nil {

@@ -2642,6 +2642,9 @@ func regexReplaceAllWithState(state *PackageState, pattern, source, replacement 
 	if err != nil {
 		return "", err
 	}
+	if err := state.chargeTicks(len(replacement) / 4096); err != nil {
+		return "", err
+	}
 	dollars := strings.Count(replacement, "$")
 	passes := 1
 	if dollars > 0 {

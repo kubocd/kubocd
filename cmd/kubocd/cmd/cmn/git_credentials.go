@@ -167,6 +167,21 @@ func stripMalformedUserinfo(rawURL string, u *url.URL, hadUser bool) (string, bo
 
 const defaultGitSSHUser = "git"
 
+func hasASCIILetterTLD(host string) bool {
+	dotIdx := strings.LastIndexByte(host, '.')
+	if dotIdx <= 0 || dotIdx == len(host)-1 {
+		return false
+	}
+	tld := host[dotIdx+1:]
+	for i := 0; i < len(tld); i++ {
+		c := tld[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') {
+			return true
+		}
+	}
+	return false
+}
+
 func isBenignPasswordlessSSH(u *url.URL) bool {
 	if u == nil || !strings.EqualFold(u.Scheme, "ssh") || u.User == nil {
 		return false
@@ -177,7 +192,8 @@ func isBenignPasswordlessSSH(u *url.URL) bool {
 	if u.Path == "" || strings.Contains(u.RawQuery, "@") || strings.Contains(u.Fragment, "@") {
 		return false
 	}
-	if !strings.Contains(u.Path, "@") {
+	rawPath := u.EscapedPath()
+	if !strings.Contains(rawPath, "@") {
 		return true
 	}
 	host := u.Hostname()
@@ -187,22 +203,37 @@ func isBenignPasswordlessSSH(u *url.URL) bool {
 	if _, err := netip.ParseAddr(host); err == nil {
 		return true
 	}
-	for idx := 0; idx < len(u.Path); idx++ {
-		if u.Path[idx] != '@' {
+	isDefaultGitUser := u.User.Username() == defaultGitSSHUser
+	for idx := 0; idx < len(rawPath); idx++ {
+		if rawPath[idx] != '@' {
 			continue
 		}
-		afterAt := u.Path[idx+1:]
-		candHost, candPath, hasSlash := strings.Cut(afterAt, "/")
-		if !hasSlash || candHost == "" || candPath == "" {
+		afterAt := rawPath[idx+1:]
+		candHost, _, hasSlash := strings.Cut(afterAt, "/")
+		if strings.Contains(candHost, "@") {
 			continue
 		}
-		reparsed, err := url.Parse("ssh://" + afterAt)
+		if candHost == "" {
+			if !isDefaultGitUser {
+				return false
+			}
+			continue
+		}
+		reparsed, err := url.Parse("ssh://" + candHost)
 		if err != nil || reparsed.Host == "" || reparsed.User != nil {
+			return false
+		}
+		_, ipErr := netip.ParseAddr(reparsed.Hostname())
+		isIP := ipErr == nil
+		hasPort := reparsed.Port() != ""
+		isDomain := hasASCIILetterTLD(reparsed.Hostname())
+		if hasSlash {
+			if !isDefaultGitUser || hasPort || isIP || isDomain {
+				return false
+			}
 			continue
 		}
-		_, isIP := netip.ParseAddr(reparsed.Hostname())
-		if u.User.Username() != defaultGitSSHUser ||
-			strings.Contains(reparsed.Hostname(), ".") || reparsed.Port() != "" || isIP == nil {
+		if hasPort || isIP || (!isDefaultGitUser && isDomain) {
 			return false
 		}
 	}

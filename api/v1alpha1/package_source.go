@@ -426,6 +426,22 @@ func StripDefaultOCIPortForTransport(raw string, insecure bool) string {
 	return canonicalizeOCIHostWithOptions(raw, defaultPortForOCIHost(host, insecure), true)
 }
 
+// OCIPrefixHasExplicitPort reports whether oldPrefix specifies an explicit
+// ":port" on its registry authority segment.
+func OCIPrefixHasExplicitPort(oldPrefix string) bool {
+	clean := StripOCIScheme(oldPrefix)
+	if clean == "" {
+		return false
+	}
+	hostPort, _, _ := strings.Cut(clean, "/")
+	if strings.HasPrefix(hostPort, "[") {
+		closeIdx := strings.IndexByte(hostPort, ']')
+		return closeIdx > 1 && len(hostPort) > closeIdx+2 && hostPort[closeIdx+1] == ':'
+	}
+	_, port, hasColon := strings.Cut(hostPort, ":")
+	return hasColon && port != ""
+}
+
 func lowercaseASCII(s string) string {
 	var b strings.Builder
 	for i := 0; i < len(s); i++ {
@@ -462,6 +478,7 @@ type PreparedOCIRedirectTarget struct {
 	canonRefNoDefaultPort       string
 	canonRefStrictIPv6          string
 	canonRefNoDefaultStrictIPv6 string
+	exactPortOnly               bool
 }
 
 // PrepareOCIRedirectTarget precomputes host normalization and transport-aware
@@ -507,7 +524,51 @@ func PrepareOCIRedirectTarget(ref string, insecure bool) PreparedOCIRedirectTarg
 	}
 }
 
+// PrepareOCIRedirectTargetExactPort precomputes host normalization for ref
+// without eliding any default port (:80 or :443) while preserving IPv6
+// transport-class isolation for targetInsecure.
+func PrepareOCIRedirectTargetExactPort(ref string, targetInsecure bool) PreparedOCIRedirectTarget {
+	cleanRef := StripOCIScheme(ref)
+	refHost, refAfterSlash, refHasSlash := strings.Cut(cleanRef, "/")
+	refSlashSuffix := ""
+	if refHasSlash {
+		refSlashSuffix = cleanRef[len(refHost):]
+	}
+	refImplicit := !targetInsecure && hasImplicitPlainHTTPInFluxHost(refHost)
+	canonNoDefault := canonicalOCIHostWithOptions(refHost, "", !targetInsecure)
+	canonStrictIPv6 := ""
+	canonNoDefaultStrictIPv6 := ""
+	if !targetInsecure && !refImplicit {
+		canonStrictIPv6 = canonicalOCIHostWithOptions(refHost, "", false)
+	}
+	if !targetInsecure && !hasFluxIPv6PlainHTTPMarker(lowercaseASCII(refHost)) {
+		canonNoDefaultStrictIPv6 = canonicalOCIHostWithOptions(refHost, "", false)
+	}
+	return PreparedOCIRedirectTarget{
+		cleanRef:                    cleanRef,
+		refAfterSlash:               refAfterSlash,
+		refSlashSuffix:              refSlashSuffix,
+		refHasSlash:                 refHasSlash,
+		insecure:                    false,
+		refImplicitPlainHTTP:        refImplicit,
+		canonRefDefaultPort:         canonNoDefault,
+		canonRefNoDefaultPort:       canonNoDefault,
+		canonRefStrictIPv6:          canonStrictIPv6,
+		canonRefNoDefaultStrictIPv6: canonNoDefaultStrictIPv6,
+		exactPortOnly:               true,
+	}
+}
+
 func (t PreparedOCIRedirectTarget) matchesPrefixHost(normPrefixHost string) bool {
+	if t.exactPortOnly {
+		if !t.refImplicitPlainHTTP && isStrictEligibleIPv6Host(normPrefixHost) {
+			return t.canonRefStrictIPv6 == canonicalOCIHostWithOptions(normPrefixHost, "", false)
+		}
+		if t.canonRefNoDefaultStrictIPv6 != "" && isZoneLessIPv6LoopbackHost(normPrefixHost) {
+			return t.canonRefNoDefaultStrictIPv6 == canonicalOCIHostWithOptions(normPrefixHost, "", false)
+		}
+		return t.canonRefNoDefaultPort == canonicalOCIHostWithOptions(normPrefixHost, "", true)
+	}
 	if t.insecure {
 		return t.canonRefDefaultPort == canonicalOCIHostWithOptions(normPrefixHost, "80", false)
 	}

@@ -643,4 +643,29 @@ func TestPreviewClaimsNestedPredicateRefsAndOneOfRefs(t *testing.T) {
 	if _, perr := PreviewClaims(context.Background(), nsOnlyReader, consumerRel, nsDecls, nsParams, nil); perr != nil {
 		t.Fatalf("PreviewClaims failed under namespace-scoped ReleaseList RBAC: %v", perr)
 	}
+
+	// OpenAPI-style local $ref outside Draft-07 definitions (#/components/schemas/...) is stripped cleanly.
+	const componentsRefSchema = `{
+		"$schema": "http://json-schema.org/draft-07/schema#",
+		"type": "object",
+		"components": {
+			"schemas": {
+				"dbCfg": {
+					"type": "object",
+					"required": ["host", "password"],
+					"minProperties": 2,
+					"properties": {
+						"host": {"type": "string"},
+						"password": {"type": "string"}
+					}
+				}
+			}
+		},
+		"properties": {
+			"db": {"$ref": "#/components/schemas/dbCfg"}
+		}
+	}`
+	if err := runSchemaPreview(componentsRefSchema, `{"db":{"host":"pg.internal"}}`); err != nil {
+		t.Fatalf("OpenAPI #/components/schemas $ref failed PreviewClaims: %v", err)
+	}
 }

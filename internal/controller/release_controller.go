@@ -272,7 +272,7 @@ func atPlace(place string, rErr ReconcileError) ReconcileError {
 // ValidateReleaseSpecStatic validates static Release spec bounds shared between
 // ReleaseReconciler and offline CLI rendering (kubocd render).
 func ValidateReleaseSpecStatic(release *kv1alpha1.Release) ReconcileError {
-	if release.Name != "" && !strings.ContainsAny(release.Name, "/\\") && release.Name != "." && release.Name != ".." {
+	if release.Name != "" {
 		ociName := fmt.Sprintf(OciRepositoryNameFormat, release.Name)
 		if errs := validation.IsDNS1123Subdomain(ociName); len(errs) > 0 {
 			return NewReconcileError(
