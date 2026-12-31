@@ -1447,4 +1447,35 @@ func TestPatchConnectionClearsStaleAllowedNamespacesGrant(t *testing.T) {
 	if len(afterPatch.Spec.AllowedNamespaces) != 0 {
 		t.Fatalf("expected patchConnection to emit allowedNamespaces:null and clear stale grant, got %v", afterPatch.Spec.AllowedNamespaces)
 	}
+
+	// Also overwrite drifted extra grants when desired allowedNamespaces is non-empty and matches the stale cached copy.
+	staleNonEmpty := afterPatch.DeepCopy()
+	staleNonEmpty.Spec.AllowedNamespaces = kv1alpha1.AllowedNamespaces{"team-a"}
+	afterPatch.Spec.AllowedNamespaces = kv1alpha1.AllowedNamespaces{"team-a", "team-b"}
+	if err := fc.Update(context.Background(), &afterPatch); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := patchConnection(rec, &releaseOperation{ctx: context.Background()}, staleNonEmpty, &kubopackage.OutputRendered{
+		Name: "db", Contract: "pg", Values: map[string]any{"host": "pg-rotated"},
+	}, kv1alpha1.AllowedNamespaces{"team-a"}); err != nil {
+		t.Fatalf("patchConnection non-empty grant overwrite failed: %v", err)
+	}
+	if err := fc.Get(context.Background(), types.NamespacedName{Namespace: "apps", Name: "kcd-demo-db"}, &afterPatch); err != nil {
+		t.Fatal(err)
+	}
+	if len(afterPatch.Spec.AllowedNamespaces) != 1 || afterPatch.Spec.AllowedNamespaces[0] != "team-a" {
+		t.Fatalf("expected patchConnection to overwrite drifted grant back to [team-a], got %v", afterPatch.Spec.AllowedNamespaces)
+	}
+
+	// Named-subexpression $-expansion work in regexReplaceAll hits deterministic ErrLimit immediately.
+	subexpRenderer := tmpl.NewPackageRenderer()
+	subexpBomb, err := tmpl.New("",
+		`{{- $p := repeat 149 "(?P<a>)" -}}{{- $r := repeat 2097152 "$z" -}}{{- $_ := regexReplaceAll $p "" $r -}}`,
+		"", tmpl.PackageFunctions(false))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := subexpRenderer.RenderToText(subexpBomb, nil); !errors.Is(err, tmpl.ErrLimit) {
+		t.Fatalf("expected deterministic tmpl.ErrLimit on named-subexp $-expansion bomb, got %v", err)
+	}
 }

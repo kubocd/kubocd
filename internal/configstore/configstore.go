@@ -262,7 +262,7 @@ func (cfg *configuration) GetPackageRedirectForTransport(oldUrl string, insecure
 				}
 				return redirect.DeepCopy(), v1alpha1.LowercaseOCIHost(oldUrl)
 			}
-			if v1alpha1.OCIPrefixHasExplicitPort(redirect.OldPrefix) {
+			if v1alpha1.OCIPrefixRequiresExactCrossTransportPort(redirect.OldPrefix, redirect.Insecure) {
 				ensureExactPrepared(redirect.Insecure)
 				if matched, _ := exactPrepared.MatchPrefix(redirect.OldPrefix); !matched {
 					continue
@@ -277,7 +277,7 @@ func (cfg *configuration) GetPackageRedirectForTransport(oldUrl string, insecure
 		}
 		matched, suffix := prepared.MatchPrefix(redirect.OldPrefix)
 		if !matched && redirect.Insecure != insecure {
-			if v1alpha1.OCIPrefixHasExplicitPort(redirect.OldPrefix) {
+			if v1alpha1.OCIPrefixRequiresExactCrossTransportPort(redirect.OldPrefix, redirect.Insecure) {
 				ensureExactPrepared(redirect.Insecure)
 				matched, suffix = exactPrepared.MatchPrefix(redirect.OldPrefix)
 			} else {

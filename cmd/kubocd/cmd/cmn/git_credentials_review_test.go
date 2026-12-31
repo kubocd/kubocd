@@ -227,6 +227,8 @@ func TestGitShortHostSSHAtInPathAndHTTPQueryTokenGates(t *testing.T) {
 		"ssh://tok@en/pass@git.test/",
 		"ssh://tok@en/pass@git.test:22",
 		"ssh://tok@en/pass@10.0.0.1",
+		"ssh://git@en/pass@git.test./repo.git",
+		"ssh://tok@en/pass@git.test.",
 	} {
 		if _, err := newGitCredentialPolicy(badSSH); err == nil {
 			t.Fatalf("expected malformed SSH userinfo %q to be rejected", badSSH)
@@ -240,6 +242,7 @@ func TestGitShortHostSSHAtInPathAndHTTPQueryTokenGates(t *testing.T) {
 		}
 	}
 	for _, goodSSH := range []string{
+		sshShortHostAtPath,
 		"ssh://git@gitlab/team@work/repo.git",
 		"ssh://git@gitlab/org/app@v1.0/repo.git",
 		"ssh://git@gitlab/org/chart@1.2.3/repo.git",
@@ -247,8 +250,13 @@ func TestGitShortHostSSHAtInPathAndHTTPQueryTokenGates(t *testing.T) {
 		if got := StripURLCredentials(goodSSH); got != goodSSH {
 			t.Fatalf("StripURLCredentials(%q) = %q, want preserved", goodSSH, got)
 		}
-		if _, err := newGitCredentialPolicy(goodSSH); err != nil {
+		p, err := newGitCredentialPolicy(goodSSH)
+		if err != nil {
 			t.Fatalf("newGitCredentialPolicy(%q) failed: %v", goodSSH, err)
+		}
+		wantRedacted := strings.Replace(goodSSH, "ssh://git@", "ssh://", 1)
+		if gotRedacted := p.redact("Cloning " + goodSSH); gotRedacted != "Cloning "+wantRedacted {
+			t.Fatalf("policy.redact(%q) = %q, want %q", goodSSH, gotRedacted, "Cloning "+wantRedacted)
 		}
 	}
 	const localAtFile = "file:///tmp/repo@v1/demo.git"

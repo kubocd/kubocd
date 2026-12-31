@@ -442,6 +442,41 @@ func OCIPrefixHasExplicitPort(oldPrefix string) bool {
 	return hasColon && port != ""
 }
 
+// OCIPrefixRequiresExactCrossTransportPort reports whether oldPrefix requires
+// a literal port match when evaluated across transports toward targetInsecure.
+// Plain-HTTP redirects (targetInsecure=true) always require an exact match when
+// oldPrefix names an explicit port. HTTPS redirects (targetInsecure=false) fold
+// default :443 on strict-HTTPS hosts so HTTP callers cannot bypass a :443 policy
+// rule into a broader portless HTTPS rule, while requiring exact matching for
+// non-443 ports and implicit plain-HTTP hosts.
+func OCIPrefixRequiresExactCrossTransportPort(oldPrefix string, targetInsecure bool) bool {
+	clean := StripOCIScheme(oldPrefix)
+	if clean == "" {
+		return false
+	}
+	hostPort, _, _ := strings.Cut(clean, "/")
+	port := ""
+	if strings.HasPrefix(hostPort, "[") {
+		closeIdx := strings.IndexByte(hostPort, ']')
+		if closeIdx > 1 && len(hostPort) > closeIdx+2 && hostPort[closeIdx+1] == ':' {
+			port = hostPort[closeIdx+2:]
+		}
+	} else if _, p, hasColon := strings.Cut(hostPort, ":"); hasColon {
+		port = p
+	}
+	if port == "" {
+		return false
+	}
+	if targetInsecure {
+		return true
+	}
+	if defaultPortForOCIHost(hostPort, false) != "443" {
+		return true
+	}
+	_, isDefault := normalizeCanonicalOCIPort(port, "443")
+	return !isDefault
+}
+
 func lowercaseASCII(s string) string {
 	var b strings.Builder
 	for i := 0; i < len(s); i++ {
@@ -549,7 +584,7 @@ func PrepareOCIRedirectTargetExactPort(ref string, targetInsecure bool) Prepared
 		refAfterSlash:               refAfterSlash,
 		refSlashSuffix:              refSlashSuffix,
 		refHasSlash:                 refHasSlash,
-		insecure:                    false,
+		insecure:                    targetInsecure,
 		refImplicitPlainHTTP:        refImplicit,
 		canonRefDefaultPort:         canonNoDefault,
 		canonRefNoDefaultPort:       canonNoDefault,
@@ -561,6 +596,9 @@ func PrepareOCIRedirectTargetExactPort(ref string, targetInsecure bool) Prepared
 
 func (t PreparedOCIRedirectTarget) matchesPrefixHost(normPrefixHost string) bool {
 	if t.exactPortOnly {
+		if t.insecure {
+			return t.canonRefNoDefaultPort == canonicalOCIHostWithOptions(normPrefixHost, "", false)
+		}
 		if !t.refImplicitPlainHTTP && isStrictEligibleIPv6Host(normPrefixHost) {
 			return t.canonRefStrictIPv6 == canonicalOCIHostWithOptions(normPrefixHost, "", false)
 		}

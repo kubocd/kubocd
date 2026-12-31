@@ -168,6 +168,7 @@ func stripMalformedUserinfo(rawURL string, u *url.URL, hadUser bool) (string, bo
 const defaultGitSSHUser = "git"
 
 func hasASCIILetterTLD(host string) bool {
+	host = strings.TrimRight(host, ".")
 	dotIdx := strings.LastIndexByte(host, '.')
 	if dotIdx <= 0 || dotIdx == len(host)-1 {
 		return false
@@ -713,6 +714,7 @@ func cloneGitWithCredentials(
 func (p *gitCredentialPolicy) redact(text string) string {
 	secrets := append([]string(nil), p.secrets...)
 	malformed := false
+	var verifiedCleanURLs map[string]bool
 	text = gitDiagnosticURL.ReplaceAllStringFunc(text, func(raw string) string {
 		u, err := url.Parse(raw)
 		if err != nil {
@@ -729,6 +731,7 @@ func (p *gitCredentialPolicy) redact(text string) string {
 			malformed = true
 			return raw
 		}
+		benignSSH := isBenignPasswordlessSSH(u)
 		if u.User != nil {
 			u.User = nil
 		}
@@ -740,9 +743,16 @@ func (p *gitCredentialPolicy) redact(text string) string {
 		}
 		u.Fragment = ""
 		u.RawFragment = ""
-		return u.String()
+		sanitized := u.String()
+		if benignSSH {
+			if verifiedCleanURLs == nil {
+				verifiedCleanURLs = make(map[string]bool, 1)
+			}
+			verifiedCleanURLs[sanitized] = true
+		}
+		return sanitized
 	})
-	if malformed || unresolvedGitUserinfo(text) {
+	if malformed || unresolvedGitUserinfo(text, verifiedCleanURLs) {
 		return "Git clone failed"
 	}
 	variants := make([]string, 0, len(secrets)*3)
@@ -792,7 +802,7 @@ func countQuoteDelimiters(s string, closer byte) int {
 	return count
 }
 
-func unresolvedGitUserinfo(text string) bool {
+func unresolvedGitUserinfo(text string, verifiedCleanURLs map[string]bool) bool {
 	for _, match := range gitDiagnosticScheme.FindAllStringIndex(text, -1) {
 		opener, closer := byte(0), byte(0)
 		if match[0] > 0 {
@@ -834,21 +844,8 @@ func unresolvedGitUserinfo(text string) bool {
 		}
 		for index, field := range fields {
 			trimmed := strings.TrimRight(field, `"'.,;:)`)
-			before, after, hasAt := strings.Cut(trimmed, "@")
-			if hasAt {
-				if strings.ContainsAny(before, "<>") {
-					return true
-				}
-				if index == 0 {
-					if !strings.Contains(before, "/") || StripURLCredentials(scheme+"://"+trimmed) != scheme+"://"+trimmed {
-						return true
-					}
-				} else if strings.Contains(before, ":") ||
-					strings.ContainsAny(after, "/:") ||
-					(closer != 0 && index <= lastCloserIdx) ||
-					suspiciousFirst {
-					return true
-				}
+			if hasUnresolvedGitAtField(index, scheme, trimmed, closer, lastCloserIdx, suspiciousFirst, verifiedCleanURLs) {
+				return true
 			}
 			if closer != 0 && !suspiciousFirst && lastCloserIdx >= 0 && index >= lastCloserIdx {
 				break
@@ -856,4 +853,32 @@ func unresolvedGitUserinfo(text string) bool {
 		}
 	}
 	return false
+}
+
+func hasUnresolvedGitAtField(
+	index int,
+	scheme, trimmed string,
+	closer byte,
+	lastCloserIdx int,
+	suspiciousFirst bool,
+	verifiedCleanURLs map[string]bool,
+) bool {
+	before, after, hasAt := strings.Cut(trimmed, "@")
+	if !hasAt {
+		return false
+	}
+	if strings.ContainsAny(before, "<>") {
+		return true
+	}
+	if index == 0 {
+		candidate := scheme + "://" + trimmed
+		if !strings.Contains(before, "/") {
+			return true
+		}
+		return !verifiedCleanURLs[candidate] && StripURLCredentials(candidate) != candidate
+	}
+	return strings.Contains(before, ":") ||
+		strings.ContainsAny(after, "/:") ||
+		(closer != 0 && index <= lastCloserIdx) ||
+		suspiciousFirst
 }

@@ -1010,4 +1010,60 @@ func TestGetPackageRedirectForTransportIPv6AndRawAllowedPackageSources(t *testin
 	if ipv6Store.Version() == verBefore || ipv6Store.IsPackageSourceAllowed("[::ffff:127.0.0.1]:5000/org/app") {
 		t.Fatal("tightening [::ffff:127.0.0.1] to strict-HTTPS [::ffff:7f00:0001] did not update ConfigStore")
 	}
+
+	// Explicit-port IPv6 insecure:true rules match default insecure:false Releases, and explicit :443 HTTPS rules
+	// cannot be bypassed by toggling Release.spec.package.insecure=true.
+	portGuardStore := loadedStore(t, &v1alpha1.ConfigList{
+		Items: []v1alpha1.Config{{
+			ObjectMeta: metav1.ObjectMeta{Name: "port-guard"},
+			Spec: v1alpha1.ConfigSpec{
+				PackageRedirects: []*v1alpha1.PackageRedirectSpec{
+					{
+						OldPrefix: "[2001:db8::2]:5000/team/",
+						NewPrefix: "",
+						OciAddOn: v1alpha1.OciAddOn{
+							Insecure:  true,
+							SecretRef: &fluxmeta.LocalObjectReference{Name: "ipv6-http-cosign"},
+						},
+					},
+					{
+						OldPrefix: "[0:0:0:0:0:0:0:1]:5000/loop/",
+						NewPrefix: "",
+						OciAddOn: v1alpha1.OciAddOn{
+							Insecure:  true,
+							SecretRef: &fluxmeta.LocalObjectReference{Name: "loop-http-cosign"},
+						},
+					},
+					{
+						OldPrefix: "reg.local:443/org/",
+						NewPrefix: "",
+						OciAddOn: v1alpha1.OciAddOn{
+							Insecure:  false,
+							SecretRef: &fluxmeta.LocalObjectReference{Name: "org-https-cosign"},
+						},
+					},
+					{
+						OldPrefix: "",
+						NewPrefix: "",
+						OciAddOn:  v1alpha1.OciAddOn{Insecure: false},
+					},
+				},
+			},
+		}},
+	})
+	specIPv6HTTP, urlIPv6HTTP := portGuardStore.GetPackageRedirectForTransport("[2001:db8:0:0:0:0:0:2]:5000/team/app:1.0.0", false)
+	if specIPv6HTTP == nil || !specIPv6HTTP.Insecure || specIPv6HTTP.SecretRef == nil || specIPv6HTTP.SecretRef.Name != "ipv6-http-cosign" ||
+		urlIPv6HTTP != "[2001:db8::2]:5000/team/app:1.0.0" {
+		t.Fatalf("explicit-port IPv6 insecure:true redirect missed: (%+v, %q)", specIPv6HTTP, urlIPv6HTTP)
+	}
+	specLoopHTTP, _ := portGuardStore.GetPackageRedirectForTransport("[::1]:5000/loop/app:1.0.0", false)
+	if specLoopHTTP == nil || specLoopHTTP.SecretRef == nil || specLoopHTTP.SecretRef.Name != "loop-http-cosign" {
+		t.Fatalf("expanded loopback explicit-port insecure:true redirect missed: %+v", specLoopHTTP)
+	}
+	for _, cand := range []string{"reg.local/org/app:1.0.0", "reg.local:80/org/app:1.0.0", "reg.local:443/org/app:1.0.0"} {
+		spec443, url443 := portGuardStore.GetPackageRedirectForTransport(cand, true)
+		if spec443 == nil || spec443.SecretRef == nil || spec443.SecretRef.Name != "org-https-cosign" {
+			t.Fatalf("explicit :443 HTTPS rule bypassed via insecure:true on %q: (%+v, %q)", cand, spec443, url443)
+		}
+	}
 }

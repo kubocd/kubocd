@@ -2634,6 +2634,49 @@ type regexAbortError struct {
 	err error
 }
 
+const errRegexReplaceComplexity = "regexReplaceAll: input and pattern complexity exceed execution limit"
+
+func chargeRegexReplaceMatchWork(
+	state *PackageState,
+	metrics misc.RegexMetrics,
+	remaining, passes, dollars, subexps, workLimit, tickDivisor int,
+	workUsed *int,
+) error {
+	stepWork := 0
+	if metrics.HasUnboundedRestartRisk {
+		if metrics.Insts > 0 && remaining > ((workLimit-*workUsed)/passes)/metrics.Insts {
+			return &limitError{msg: errRegexReplaceComplexity}
+		}
+		stepWork = remaining * metrics.Insts
+	} else if metrics.HasBranchOrOptional {
+		stepWork = metrics.Insts * metrics.Insts
+		if stepWork > (workLimit-*workUsed)/passes {
+			return &limitError{msg: errRegexReplaceComplexity}
+		}
+	}
+	if stepWork > 0 {
+		*workUsed += stepWork * passes
+		if state != nil {
+			if err := state.chargeTicks(max(1, (stepWork*passes)/tickDivisor)); err != nil {
+				return err
+			}
+		}
+	}
+	if dollars > 0 {
+		expandWork := boundMultiply(dollars, subexps+1)
+		if expandWork > workLimit-*workUsed {
+			return &limitError{msg: errRegexReplaceComplexity}
+		}
+		*workUsed += expandWork
+		if state != nil {
+			if err := state.chargeTicks(max(1, expandWork/tickDivisor)); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
 func regexReplaceAllWithState(state *PackageState, pattern, source, replacement string) (res string, err error) {
 	if err := state.checkDeadline(); err != nil {
 		return "", err
@@ -2655,6 +2698,7 @@ func regexReplaceAllWithState(state *PackageState, pattern, source, replacement 
 	}
 	workLimit, tickDivisor := regexBudgetParams(metrics)
 	workUsed := len(source) * metrics.Insts * effectiveRegexPasses(metrics, passes)
+	subexps := re.NumSubexp()
 	expansion, matched, matches := 0, 0, 0
 	defer func() {
 		if r := recover(); r != nil {
@@ -2677,26 +2721,11 @@ func regexReplaceAllWithState(state *PackageState, pattern, source, replacement 
 				panic(regexAbortError{err: tickErr})
 			}
 		}
-		stepWork := 0
-		if metrics.HasUnboundedRestartRisk {
-			remaining := max(1, len(source)-matched)
-			if metrics.Insts > 0 && remaining > ((workLimit-workUsed)/passes)/metrics.Insts {
-				panic(regexAbortError{err: &limitError{msg: "regexReplaceAll: input and pattern complexity exceed execution limit"}})
-			}
-			stepWork = remaining * metrics.Insts
-		} else if metrics.HasBranchOrOptional {
-			stepWork = metrics.Insts * metrics.Insts
-			if stepWork > (workLimit-workUsed)/passes {
-				panic(regexAbortError{err: &limitError{msg: "regexReplaceAll: input and pattern complexity exceed execution limit"}})
-			}
-		}
-		if stepWork > 0 {
-			workUsed += stepWork * passes
-			if state != nil {
-				if tickErr := state.chargeTicks(max(1, (stepWork*passes)/tickDivisor)); tickErr != nil {
-					panic(regexAbortError{err: tickErr})
-				}
-			}
+		remaining := max(1, len(source)-matched)
+		if workErr := chargeRegexReplaceMatchWork(
+			state, metrics, remaining, passes, dollars, subexps, workLimit, tickDivisor, &workUsed,
+		); workErr != nil {
+			panic(regexAbortError{err: workErr})
 		}
 		expansion = boundAdd(expansion, boundAdd(len(replacement), boundMultiply(dollars, len(match))))
 		matched += len(match)
@@ -2716,9 +2745,12 @@ func regexReplaceAllWithState(state *PackageState, pattern, source, replacement 
 	if err := state.checkDeadline(); err != nil {
 		return "", err
 	}
-	if dollars == 0 {
+	switch {
+	case matches == 0:
+		res = source
+	case dollars == 0:
 		res = firstPass
-	} else {
+	default:
 		res = re.ReplaceAllString(source, replacement)
 	}
 	if state != nil {
