@@ -49,6 +49,8 @@ const (
 	MaxSchemaRegexTotalInsts = 8192
 	// MaxSchemaRegexTotalRunes bounds cumulative compiled NFA rune-table entries across all schema regexes, including $ref expansions.
 	MaxSchemaRegexTotalRunes = 32768
+	// MaxSchemaRegexTotalParseCost bounds cumulative regexp/syntax parse cost across all schema regexes, including $ref expansions.
+	MaxSchemaRegexTotalParseCost = 4 * misc.DefaultMaxRegexParseCost
 	// maxSchemaJSONBytes caps the marshaled JSON representation of one schema.
 	maxSchemaJSONBytes = 4 << 20
 	// Validation-time work caps preventing gojsonschema per-key patternProperties
@@ -1084,6 +1086,7 @@ type schemaRegexBudget struct {
 	patternPropCount int
 	insts            int
 	runes            int
+	parseCost        int
 	literalBytes     int
 	instCache        map[string]int
 	runeCache        map[string]int
@@ -1107,14 +1110,18 @@ func (b *schemaRegexBudget) check(label, pattern string, isPatternProperty bool)
 		}
 	}
 	var (
-		insts int
-		runes int
-		ok    bool
+		insts     int
+		runes     int
+		parseCost int
+		ok        bool
 	)
 	if b != nil && b.instCache != nil {
 		insts, ok = b.instCache[pattern]
 		if ok && b.runeCache != nil {
 			runes = b.runeCache[pattern]
+		}
+		if ok && b.parseCostCache != nil {
+			parseCost = b.parseCostCache[pattern]
 		}
 	}
 	if !ok {
@@ -1124,6 +1131,7 @@ func (b *schemaRegexBudget) check(label, pattern string, isPatternProperty bool)
 		}
 		insts = metrics.Insts
 		runes = metrics.Runes
+		parseCost = metrics.ParseCost
 		if b != nil {
 			if b.instCache == nil {
 				b.instCache = make(map[string]int)
@@ -1136,7 +1144,7 @@ func (b *schemaRegexBudget) check(label, pattern string, isPatternProperty bool)
 			}
 			b.instCache[pattern] = insts
 			b.runeCache[pattern] = runes
-			b.parseCostCache[pattern] = metrics.ParseCost
+			b.parseCostCache[pattern] = parseCost
 		}
 	}
 	if b != nil {
@@ -1146,8 +1154,12 @@ func (b *schemaRegexBudget) check(label, pattern string, isPatternProperty bool)
 		if runes > MaxSchemaRegexTotalRunes-b.runes {
 			return fmt.Errorf("schema exceeds maximum total regular expression complexity of %d rune-table entries", MaxSchemaRegexTotalRunes)
 		}
+		if parseCost > MaxSchemaRegexTotalParseCost-b.parseCost {
+			return fmt.Errorf("schema exceeds maximum total regular expression parse cost of %d", MaxSchemaRegexTotalParseCost)
+		}
 		b.insts += insts
 		b.runes += runes
+		b.parseCost += parseCost
 		if isPatternProperty {
 			if b.patternPropKeys == nil {
 				b.patternPropKeys = make(map[string]struct{})

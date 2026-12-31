@@ -126,3 +126,37 @@ func TestYamlDecodeFailsClosedOnAliasAmplificationAndExcessDepth(t *testing.T) {
 		t.Fatalf("expected ErrYAMLTooDeep on deep YAML nesting, got %v", err)
 	}
 }
+
+func TestAny2YamlEscapesC1ControlCharsAndPreservesStructFieldOrder(t *testing.T) {
+	type orderedSample struct {
+		Zeta  string `json:"zeta"`
+		Alpha string `json:"alpha"`
+		Mid   string `json:"mid"`
+	}
+	in := orderedSample{
+		Zeta:  "csi:\u009b31mRED\u0080\u0085\u009f",
+		Alpha: "del:\x7f_esc:\x1b_nul:\x00",
+		Mid:   "plain-utf8-é",
+	}
+	outBytes, err := MarshalYAML(in)
+	if err != nil {
+		t.Fatalf("MarshalYAML failed on C1/C0 control runes: %v", err)
+	}
+	anyOut := string(Any2Yaml(in))
+	if anyOut != string(outBytes) {
+		t.Fatalf("Any2Yaml mismatch with MarshalYAML:\n%s\nvs\n%s", anyOut, outBytes)
+	}
+	zIdx := strings.Index(anyOut, "zeta:")
+	aIdx := strings.Index(anyOut, "alpha:")
+	mIdx := strings.Index(anyOut, "mid:")
+	if zIdx < 0 || aIdx <= zIdx || mIdx <= aIdx {
+		t.Fatalf("struct field order was not preserved in YAML output:\n%s", anyOut)
+	}
+	decoded := map[string]interface{}{}
+	if err := YamlDecode(anyOut, &decoded); err != nil {
+		t.Fatalf("YamlDecode failed on MarshalYAML output: %v\n%s", err, anyOut)
+	}
+	if decoded["zeta"] != in.Zeta || decoded["alpha"] != in.Alpha || decoded["mid"] != in.Mid {
+		t.Fatalf("round-trip mismatch: got %#v", decoded)
+	}
+}

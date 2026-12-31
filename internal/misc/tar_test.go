@@ -101,3 +101,14 @@ func TestListTarGzContentsRequiresCompleteArchive(t *testing.T) {
 		}
 	})
 }
+
+func TestSanitizePrintableMultilineNeutralizesBiDiAndPreservesNewlines(t *testing.T) {
+	raw := "line1\tok-é\nosc:\x1b]0;PWNED\x07\ncsi:\u009b31m\nbidi:\u202e\u2066\ndel:\x7f_bad:\xff\n"
+	got := SanitizePrintableMultiline(raw)
+	if strings.ContainsAny(got, "\x1b\x07\x7f\u009b\u202e\u2066") {
+		t.Fatalf("expected terminal and BiDi control runes escaped, got %q", got)
+	}
+	if !strings.Contains(got, "line1\\x09ok-é\n") || !strings.Contains(got, `\x1b]0;PWNED\x07`) {
+		t.Fatalf("expected newlines, escaped tabs, and printable UTF-8 preserved, got %q", got)
+	}
+}

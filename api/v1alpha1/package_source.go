@@ -387,18 +387,17 @@ func PrepareOCIRedirectTarget(ref string, insecure bool) PreparedOCIRedirectTarg
 	if refHasSlash {
 		refSlashSuffix = cleanRef[len(refHost):]
 	}
-	normRefHost := normalizeEmittedOCIHost(refHost)
 	defaultPort := "443"
 	refImplicit := false
 	if insecure {
 		defaultPort = "80"
 	} else {
-		refImplicit = hasImplicitPlainHTTPInFluxHost(normRefHost)
+		refImplicit = hasImplicitPlainHTTPInFluxHost(refHost)
 	}
-	canonNoDefault := canonicalOCIHostWithOptions(normRefHost, "", !insecure)
+	canonNoDefault := canonicalOCIHostWithOptions(refHost, "", !insecure)
 	canonDefault := canonNoDefault
 	if insecure || !refImplicit {
-		canonDefault = canonicalOCIHostWithOptions(normRefHost, defaultPort, !insecure)
+		canonDefault = canonicalOCIHostWithOptions(refHost, defaultPort, !insecure)
 	}
 	return PreparedOCIRedirectTarget{
 		cleanRef:              cleanRef,

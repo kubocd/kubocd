@@ -133,6 +133,9 @@ func emitDecl(decl kuboschema.ConnectionDecl, concrete []string, value interface
 		}
 		return nil
 	}
+	if len(*generated) >= MaxWatchedInputConnections {
+		return fmt.Errorf("package inputs exceed the maximum of %d entries", MaxWatchedInputConnections)
+	}
 	ns, connName, err := kv1alpha1.ParseConnectionRef(name, releaseNamespace)
 	if err != nil {
 		return fmt.Errorf("parameter '%s': %w", alias, err)

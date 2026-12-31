@@ -173,3 +173,44 @@ func TestGitSafeAtSignsRemainReadable(t *testing.T) {
 		}
 	})
 }
+
+func TestGitShortHostSSHAtInPathAndHTTPQueryTokenGates(t *testing.T) {
+	const sshShortHostAtPath = "ssh://git@gitlab/org/repo@v1.git"
+	if got := StripURLCredentials(sshShortHostAtPath); got != sshShortHostAtPath {
+		t.Fatalf("StripURLCredentials(%q) = %q, want preserved", sshShortHostAtPath, got)
+	}
+	if _, err := newGitCredentialPolicy(sshShortHostAtPath); err != nil {
+		t.Fatalf("newGitCredentialPolicy(%q) failed: %v", sshShortHostAtPath, err)
+	}
+
+	// Plain-HTTP Git URL with query token is rejected before hitting the network.
+	if _, err := newGitCredentialPolicy("http://git.test/org/repo.git?token=SECRET_Q_TOKEN"); err == nil ||
+		!strings.Contains(err.Error(), gitCredentialsTLS) {
+		t.Fatalf("expected gitCredentialsTLS on plain-HTTP Git query token, got %v", err)
+	}
+
+	// HTTPS Git URL with query token marks policy authenticated, blocks cross-origin redirects,
+	// and scrubs query secret values even when echoed outside the URL in diagnostics.
+	httpsPolicy, err := newGitCredentialPolicy("https://git.test/org/repo.git?token=SECRET_Q_TOKEN")
+	if err != nil || !httpsPolicy.authenticated {
+		t.Fatalf("expected authenticated HTTPS query-token policy, got (%+v, %v)", httpsPolicy, err)
+	}
+	reqCross, err := http.NewRequest(http.MethodGet, "https://evil.test/org/repo.git/info/refs", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reqOrigin, err := http.NewRequest(http.MethodGet, "https://git.test/org/repo.git/info/refs", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rerr := httpsPolicy.checkRedirect(reqCross, []*http.Request{reqOrigin}); rerr == nil ||
+		!strings.Contains(rerr.Error(), gitCredentialsOrigin) {
+		t.Fatalf("expected cross-origin redirect refusal on HTTPS query-token clone, got %v", rerr)
+	}
+	redacted := httpsPolicy.redact(
+		"server rejected token SECRET_Q_TOKEN on https://cdn.test/x?sig=DYN_SIG_999 (DYN_SIG_999)",
+	)
+	if strings.Contains(redacted, "SECRET_Q_TOKEN") || strings.Contains(redacted, "DYN_SIG_999") {
+		t.Fatalf("query secret leaked in redacted diagnostic: %q", redacted)
+	}
+}

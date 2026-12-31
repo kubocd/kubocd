@@ -141,7 +141,7 @@ func TestLowercaseAndCanonicalizeOCIHost(t *testing.T) {
 	}{
 		{"[2001:DB8:0:0:2::1]/Org/Pkg", "[2001:db8::2:0:0:1]/Org/Pkg"},
 		{"[2001::1:0:0:0:5]:443/corp/pkg", "[2001:0:0:1::5]:443/corp/pkg"},
-		{"[2001:db8::127.0.0.1]/corp/pkg", "[2001:db8::7f00:1]/corp/pkg"},
+		{"[2001:DB8::127.0.0.1]/corp/pkg", "[2001:db8::7f00:1]/corp/pkg"},
 		// Expanded IPv6 without "::1" must NOT be compressed into "[2001:db8::1]" or "[::1]" (which would trigger Flux HTTP fallback).
 		{"[2001:DB8:0:0:0:0:0:1]/mirror/pkg", "[2001:db8:0:0:0:0:0:1]/mirror/pkg"},
 		{"[0:0:0:0:0:0:0:1]:5000/mirror/pkg", "[0:0:0:0:0:0:0:1]:5000/mirror/pkg"},
@@ -340,22 +340,31 @@ func TestHasImplicitPlainHTTPInFluxAndPort443NonFolding(t *testing.T) {
 	if ok, _ := MatchOCIRedirectPrefix("10.20.30.40:0443/corp/pkg:1.0.0", rfc1918Allow443); !ok {
 		t.Fatal("MatchOCIRedirectPrefix rejected explicit :0443 match on RFC 1918 host")
 	}
+}
 
-	// Raw non-canonical IPv6 spellings carrying "::1" or "127.0.0.1" (whose RFC 5952 form does not)
-	// trigger plain-HTTP fallback if already stored verbatim in etcd, so under insecure=false they
-	// must NEVER fold into strict-HTTPS RFC 5952 :443 or portless allowlist entries.
+func TestNonCanonicalIPv6TransportParityAcrossNormalizeAndMatchers(t *testing.T) {
+	// Raw un-normalized IPv6 spellings carrying "::1" or "127.0.0.1" (whose RFC 5952 form does not)
+	// trigger plain-HTTP fallback if stored verbatim in etcd or in an un-normalized image reference,
+	// so under insecure=false they must NEVER match strict-HTTPS :443 allowlist or redirect rules.
 	const strictIPv6Allow443 = "[2001:db8::2:0:0:1]:443/corp/"
 	for _, rawImplicit := range []string{
+		"[0:0::1:0:0:0:0]/corp/pkg",
 		"[2001:db8:0:0:2::1]/corp/pkg",
 		"[2001:db8:0:0:2::1]:443/corp/pkg",
 		"[2001:db8::127.0.0.1]/corp/pkg",
 	} {
+		if !MatchAllowedPackageSourceForTransport(rawImplicit, true, []string{rawImplicit}) {
+			t.Fatalf("expected reflexive plain-HTTP allowlist match on %q", rawImplicit)
+		}
 		if MatchAllowedPackageSourceForTransport(rawImplicit, false, []string{strictIPv6Allow443}) {
 			t.Fatalf("raw implicit-HTTP IPv6 %q wrongly matched strict-HTTPS allowlist %q", rawImplicit, strictIPv6Allow443)
 		}
+		if ok, _ := MatchOCIRedirectPrefix(rawImplicit+":1.0.0", strictIPv6Allow443); ok {
+			t.Fatalf("raw implicit-HTTP IPv6 %q wrongly matched strict-HTTPS redirect %q", rawImplicit, strictIPv6Allow443)
+		}
 	}
-	// Once normalized by NormalizePackageSource (as PopulateOciRepository always does before emission),
-	// the RFC 5952 form contains neither "::1" nor "127.0.0.1", is strict-HTTPS in Flux, and matches :443.
+	// Once normalized by NormalizePackageSource for OCIRepository emission, RFC 5952 removes "::1"
+	// so Flux treats the emitted URL as strict HTTPS and matches strict-HTTPS :443 rules.
 	normStrictIPv6, err := NormalizePackageSource("[2001:db8:0:0:2::1]/corp/pkg")
 	if err != nil || normStrictIPv6 != "[2001:db8::2:0:0:1]/corp/pkg" {
 		t.Fatalf("NormalizePackageSource non-canonical IPv6 = (%q, %v)", normStrictIPv6, err)
@@ -372,7 +381,10 @@ func TestHasImplicitPlainHTTPInFluxAndPort443NonFolding(t *testing.T) {
 		t.Fatalf("ApplyOCIRedirectPrefix expanded IPv6 = (%q, %v)", rewrittenExpanded, err)
 	}
 	// Admin oldPrefix written in non-canonical IPv6 with :443 normalizes before redirect matching.
-	if ok, suffix := MatchOCIRedirectPrefix("[2001:db8::2:0:0:1]/corp/app:1.0.0", "[2001:db8:0:0:2::1]:443/corp/"); !ok || suffix != "app:1.0.0" {
+	if ok, suffix := MatchOCIRedirectPrefix(
+		"[2001:db8::2:0:0:1]/corp/app:1.0.0",
+		"[2001:db8:0:0:2::1]:443/corp/",
+	); !ok || suffix != "app:1.0.0" {
 		t.Fatalf("MatchOCIRedirectPrefix non-canonical :443 oldPrefix = (%v, %q), want (true, app:1.0.0)", ok, suffix)
 	}
 	// Anchored strict-HTTPS expanded IPv6 oldPrefix must NOT match a tenant "::1" reference under insecure=false.

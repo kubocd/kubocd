@@ -93,7 +93,22 @@ func (b *budget) reserveEntries(n int64) error {
 	return b.reserve(&b.entries, n, b.limits.Entries, "archive entries exceed %d")
 }
 func (b *budget) reserveMetadata(n int64) error {
-	return b.reserve(&b.metadata, n, b.limits.MetadataSize, "archive metadata exceeds %d bytes")
+	if b.limits.Disabled {
+		return nil
+	}
+	maxPerFile := b.limits.MetadataSize
+	if n < 0 || n > maxPerFile {
+		return &limitError{message: fmt.Sprintf("archive metadata exceeds %d bytes", maxPerFile)}
+	}
+	cumMax := int64(math.MaxInt64)
+	if maxPerFile <= math.MaxInt64/2 {
+		cumMax = maxPerFile * 2
+	}
+	if n > cumMax-b.metadata {
+		return &limitError{message: fmt.Sprintf("archive metadata exceeds %d bytes", maxPerFile)}
+	}
+	b.metadata += n
+	return nil
 }
 func (b *budget) reserveListing(n int64) error {
 	return b.reserve(&b.listing, n, b.limits.ListingSize, "archive listing exceeds %d bytes")

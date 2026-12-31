@@ -153,36 +153,56 @@ func checkConnection(contract *kv1alpha1.ClusterContract, connection *kv1alpha1.
 	return err
 }
 
+func isClusterContractReady(contract *kv1alpha1.ClusterContract) bool {
+	if contract == nil || contract.GetStatusPhase() != kv1alpha1.ContractPhaseReady {
+		return false
+	}
+	return contract.Status.ObservedGeneration == 0 || contract.Status.ObservedGeneration == contract.GetGeneration()
+}
+
 // checkConnectionWithDefaults validates connection against contract and returns
 // the cached ClusterContract schema defaults so consumers can merge defaults
 // consistently with validation and Claim evaluation.
 func checkConnectionWithDefaults(contract *kv1alpha1.ClusterContract, connection *kv1alpha1.Connection) (map[string]interface{}, error) {
-	if contract.GetStatusPhase() != kv1alpha1.ContractPhaseReady {
-		return nil, fmt.Errorf("contract is not ready")
-	}
-	defaultValue, schema, goSchema, err := resolveContract(contract)
+	entry, _, err := checkConnectionWithEntry(contract, connection)
 	if err != nil {
-		return nil, fmt.Errorf("contract in error: %w", err)
+		return nil, err
+	}
+	return entry.defaultValues, nil
+}
+
+func checkConnectionWithEntry(
+	contract *kv1alpha1.ClusterContract, connection *kv1alpha1.Connection,
+) (compiledContractEntry, int, error) {
+	if !isClusterContractReady(contract) {
+		return compiledContractEntry{}, 0, fmt.Errorf("contract is not ready")
+	}
+	entry := resolveContractEntry(contract)
+	if entry.err != nil {
+		return compiledContractEntry{}, len(contract.GetSchemaRaw()), fmt.Errorf("contract in error: %w", entry.err)
+	}
+	if _, err := resolveContractClaim(contract); err != nil {
+		return compiledContractEntry{}, max(entry.defaultBytes, len(contract.GetSchemaRaw())), fmt.Errorf("contract in error: %w", err)
 	}
 	values := make(map[string]interface{})
 	if raw := connection.GetValuesRaw(); raw != nil {
 		if len(raw) > MaxConnectionValuesBytes {
-			return nil, errors.New("connection values exceed maximum size limit")
+			return compiledContractEntry{}, entry.defaultBytes, errors.New("connection values exceed maximum size limit")
 		}
 		if err := misc.CheckJSONBounds(raw, MaxCRDJSONDepth, MaxCRDJSONNodes); err != nil {
-			return nil, errors.New("connection values exceed maximum nesting depth or node limit")
+			return compiledContractEntry{}, entry.defaultBytes, errors.New("connection values exceed maximum nesting depth or node limit")
 		}
 		if yaml.UnmarshalStrict(raw, &values) != nil {
-			return nil, errors.New("unable to parse connection values: they are not a map with distinct keys")
+			return compiledContractEntry{}, entry.defaultBytes, errors.New("unable to parse connection values: they are not a map with distinct keys")
 		}
 	}
-	values = misc.MergeMaps(defaultValue, values)
-	validate, err := goSchema.Validate(values)
+	values = misc.MergeMaps(entry.defaultValues, values)
+	validate, err := entry.goSchema.Validate(values)
 	if err != nil {
-		return nil, errors.New("unable to check connection values against the contract")
+		return compiledContractEntry{}, entry.defaultBytes, errors.New("unable to check connection values against the contract")
 	}
 	if len(validate.Errors()) > 0 {
-		return nil, fmt.Errorf("validation error on values: %s", kubopackage.SchemaError(validate, schema, values))
+		return compiledContractEntry{}, entry.defaultBytes, fmt.Errorf("validation error on values: %s", kubopackage.SchemaError(validate, entry.schema, values))
 	}
-	return defaultValue, nil
+	return entry, entry.defaultBytes, nil
 }

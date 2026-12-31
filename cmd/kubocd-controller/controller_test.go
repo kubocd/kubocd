@@ -108,3 +108,47 @@ func TestTheChartServerServesItsFilesAndListsNoFolder(t *testing.T) {
 		}
 	}
 }
+
+func TestCleanStaleServerTempDirsSweepsNestedMetaAtomicTempFiles(t *testing.T) {
+	serverRoot := t.TempDir()
+	stalePaths := []string{
+		filepath.Join(serverRoot, "staging", "pkg-123", "original.yaml"),
+		filepath.Join(serverRoot, "hr", "apps", "demo", ".pub-999", "index.yaml"),
+		filepath.Join(serverRoot, "meta", "apps", "demo", ".tmp-456"),
+	}
+	for _, p := range stalePaths {
+		if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte("stale"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	keptPaths := []string{
+		filepath.Join(serverRoot, "hr", "apps", "demo", "0123456789abcdef", "index.yaml"),
+		filepath.Join(serverRoot, "meta", "apps", "demo", "original.yaml"),
+		filepath.Join(serverRoot, "meta", "apps", "demo", "served-revision.txt"),
+		filepath.Join(serverRoot, "meta", "apps", "demo", ".served-revision.reserve"),
+	}
+	for _, p := range keptPaths {
+		if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte("live"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := cleanStaleServerTempDirs(serverRoot); err != nil {
+		t.Fatalf("cleanStaleServerTempDirs failed: %v", err)
+	}
+	for _, p := range stalePaths {
+		if _, err := os.Stat(p); !os.IsNotExist(err) {
+			t.Fatalf("stale path %s survived startup cleanup: err=%v", p, err)
+		}
+	}
+	for _, p := range keptPaths {
+		if _, err := os.Stat(p); err != nil {
+			t.Fatalf("committed path %s was removed by startup cleanup: %v", p, err)
+		}
+	}
+}

@@ -753,34 +753,42 @@ func cleanStaleServerTempDirs(serverRoot string) error {
 	if err := os.RemoveAll(filepath.Join(serverRoot, "staging")); err != nil {
 		return fmt.Errorf("clean stale staging directory: %w", err)
 	}
-	hrRoot := filepath.Join(serverRoot, "hr")
-	nsEntries, err := os.ReadDir(hrRoot)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return nil
-		}
-		return fmt.Errorf("read helm repository root: %w", err)
-	}
-	for _, nsEntry := range nsEntries {
-		if !nsEntry.IsDir() {
-			continue
-		}
-		relEntries, err := os.ReadDir(filepath.Join(hrRoot, nsEntry.Name()))
+	for _, spec := range []struct {
+		sub    string
+		prefix string
+	}{
+		{sub: "hr", prefix: ".pub-"},
+		{sub: "meta", prefix: ".tmp-"},
+	} {
+		root := filepath.Join(serverRoot, spec.sub)
+		nsEntries, err := os.ReadDir(root)
 		if err != nil {
-			continue
-		}
-		for _, relEntry := range relEntries {
-			if !relEntry.IsDir() {
+			if os.IsNotExist(err) {
 				continue
 			}
-			relDir := filepath.Join(hrRoot, nsEntry.Name(), relEntry.Name())
-			digestEntries, err := os.ReadDir(relDir)
+			return fmt.Errorf("read %s root: %w", spec.sub, err)
+		}
+		for _, nsEntry := range nsEntries {
+			if !nsEntry.IsDir() {
+				continue
+			}
+			relEntries, err := os.ReadDir(filepath.Join(root, nsEntry.Name()))
 			if err != nil {
 				continue
 			}
-			for _, d := range digestEntries {
-				if strings.HasPrefix(d.Name(), ".pub-") {
-					_ = os.RemoveAll(filepath.Join(relDir, d.Name()))
+			for _, relEntry := range relEntries {
+				if !relEntry.IsDir() {
+					continue
+				}
+				relDir := filepath.Join(root, nsEntry.Name(), relEntry.Name())
+				children, err := os.ReadDir(relDir)
+				if err != nil {
+					continue
+				}
+				for _, child := range children {
+					if strings.HasPrefix(child.Name(), spec.prefix) {
+						_ = os.RemoveAll(filepath.Join(relDir, child.Name()))
+					}
 				}
 			}
 		}

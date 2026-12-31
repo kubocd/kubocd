@@ -285,10 +285,10 @@ func TestSanitizeHelmRepoURLQueryFragmentAndMalformedAt(t *testing.T) {
 		t.Fatalf("multi-hop cross-origin redirect leaked Referer: %q", multiHopReferer)
 	}
 	ociReq := &http.Request{
-		URL:    &url.URL{Scheme: "https", Host: "cdn.example.com", Path: "/blob"},
+		URL:    &url.URL{Scheme: schemeHTTPS, Host: "cdn.example.com", Path: "/blob"},
 		Header: http.Header{"Referer": []string{"https://registry.example.com/v2/x?sig=SECRET"}},
 	}
-	ociVia := []*http.Request{{URL: &url.URL{Scheme: "https", Host: "registry.example.com", Path: "/v2/x"}}}
+	ociVia := []*http.Request{{URL: &url.URL{Scheme: schemeHTTPS, Host: "registry.example.com", Path: "/v2/x"}}}
 	if err := newOCIRedirectPolicy()(ociReq, ociVia); err != nil {
 		t.Fatalf("newOCIRedirectPolicy failed: %v", err)
 	}
@@ -523,5 +523,51 @@ func TestHelmIndexRejectsYAMLAliasBombAndAllowsValidIndex(t *testing.T) {
 	got, err := g.Get(srv.URL + "/ok/index.yaml")
 	if err != nil || got.Len() != len(validIndex) {
 		t.Fatalf("boundedHTTPGetter.Get(ok/index.yaml) = (%d, %v), want %d bytes", got.Len(), err, len(validIndex))
+	}
+}
+
+func TestHelmRepoRedirectQueryTLSGateOpaqueURLAndLongOutputName(t *testing.T) {
+	// 1. Opaque HTTP URL without authority must be rejected cleanly.
+	if _, _, err := sanitizeHelmRepoURL("http:opaque-no-authority", true); err == nil {
+		t.Fatal("expected opaque http: URL without host to be rejected")
+	}
+
+	// 2. HTTP redirect to a plain-HTTP URL carrying a query string must require allowInsecure.
+	const testIndexPath = "/repo-index.yaml"
+	gStrict := &boundedHTTPGetter{timeout: time.Second, maxBytes: 1024, allowInsecure: false}
+	via := []*http.Request{{URL: &url.URL{Scheme: schemeHTTPS, Host: "charts.example.com", Path: testIndexPath}}}
+	nextPlainQuery := &http.Request{
+		URL:    &url.URL{Scheme: schemeHTTP, Host: "mirror.example.com", Path: "/chart.tgz", RawQuery: "token=LEAK"},
+		Header: make(http.Header),
+	}
+	// Note: HTTPS -> HTTP is already blocked; test HTTP -> HTTP redirect with query token too.
+	viaHTTP := []*http.Request{{URL: &url.URL{Scheme: schemeHTTP, Host: "charts.example.com", Path: testIndexPath}}}
+	if err := gStrict.redirectPolicy(false)(nextPlainQuery, viaHTTP); !errors.Is(err, errInsecureHelmRepoCredentials) {
+		t.Fatalf("expected redirectPolicy to reject HTTP redirect target with query token, got %v", err)
+	}
+	if err := gStrict.redirectPolicy(true)(nextPlainQuery, via); err == nil {
+		t.Fatal("expected HTTPS -> HTTP downgrade redirect to be rejected")
+	}
+	gAllowed := &boundedHTTPGetter{timeout: time.Second, maxBytes: 1024, allowInsecure: true}
+	if err := gAllowed.redirectPolicy(false)(nextPlainQuery, viaHTTP); err != nil {
+		t.Fatalf("expected HTTP -> HTTP query redirect with allowInsecure=true to pass, got %v", err)
+	}
+
+	// 3. helmChartOutputDirName produces distinct PrepareOutput-valid directory names when name+version > 253 bytes.
+	longName := strings.Repeat("a", 128)
+	verA := strings.Repeat("1", 127) + "a"
+	verB := strings.Repeat("1", 127) + "b"
+	dirA := helmChartOutputDirName(longName, verA)
+	dirB := helmChartOutputDirName(longName, verB)
+	if dirA == dirB || len(dirA) > misc.MaxSafeOutputDirNameLen || len(dirB) > misc.MaxSafeOutputDirNameLen {
+		t.Fatalf("expected distinct bounded output names, got %q (%d) and %q (%d)", dirA, len(dirA), dirB, len(dirB))
+	}
+	outRoot := t.TempDir()
+	for _, d := range []string{dirA, dirB} {
+		rd, _, err := misc.PrepareOutput(outRoot, d)
+		if err != nil {
+			t.Fatalf("PrepareOutput(%q) failed: %v", d, err)
+		}
+		_ = rd.Root.Close()
 	}
 }

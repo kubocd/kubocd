@@ -304,3 +304,37 @@ func (r *countedReader) Read(p []byte) (int, error) {
 	r.count += n
 	return n, err
 }
+
+func TestCLIArchiveCumulativeCopyMetadataBudget(t *testing.T) {
+	rawThree := testarchive.Raw(t,
+		testarchive.Entry{Name: "demo/Chart.yaml", Data: strings.Repeat("a", 500)},
+		testarchive.Entry{Name: "demo/Chart.lock", Data: strings.Repeat("b", 500)},
+		testarchive.Entry{Name: "demo/extra.yaml", Data: strings.Repeat("c", 500)},
+	)
+	lim := Defaults()
+	lim.MetadataSize = 600
+	r, err := New(bytes.NewReader(testarchive.Gzip(t, rawThree)), &lim)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = r.Close() }()
+
+	// First two metadata reads (Chart.yaml + Chart.lock = 1000 <= 2*600) succeed.
+	for i := range 2 {
+		if _, err := r.Next(); err != nil {
+			t.Fatalf("entry %d Next failed: %v", i, err)
+		}
+		var out bytes.Buffer
+		if err := r.CopyMetadata(&out); err != nil {
+			t.Fatalf("entry %d CopyMetadata failed within 2x cumulative cap: %v", i, err)
+		}
+	}
+	// Third metadata read (1500 > 2*600) must hit ErrLimit instead of resetting budget per call.
+	if _, err := r.Next(); err != nil {
+		t.Fatal(err)
+	}
+	var third bytes.Buffer
+	if err := r.CopyMetadata(&third); !errors.Is(err, ErrLimit) {
+		t.Fatalf("expected ErrLimit on third CopyMetadata call, got %v", err)
+	}
+}

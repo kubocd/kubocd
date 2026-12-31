@@ -20,12 +20,15 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"io"
 	kv1alpha1 "kubocd/api/v1alpha1"
 	"reflect"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 
+	yamlv2 "go.yaml.in/yaml/v2"
 	"sigs.k8s.io/yaml"
 )
 
@@ -70,12 +73,95 @@ func ValidateK8sName(name string) bool {
 
 // In case we are sure than any is marshal-able
 
+// Any2Yaml marshals arbitrary JSON-serializable Go values to YAML while preserving
+// struct field order (via yaml.MapSlice) and safely escaping C0/C1/DEL control
+// runes instead of panicking in yaml.v2's input scanner.
 func Any2Yaml(data interface{}) []byte {
-	result, err := yaml.Marshal(data)
+	result, err := MarshalYAML(data)
 	if err != nil {
 		panic(err)
 	}
 	return result
+}
+
+func MarshalYAML(data interface{}) ([]byte, error) {
+	var jsonBuf bytes.Buffer
+	enc := json.NewEncoder(&jsonBuf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(data); err != nil {
+		return yaml.Marshal(data)
+	}
+	dec := json.NewDecoder(bytes.NewReader(jsonBuf.Bytes()))
+	dec.UseNumber()
+	yamlObj, err := decodeJSONTokenToYAMLSlice(dec, 0)
+	if err != nil {
+		return nil, err
+	}
+	return yamlv2.Marshal(yamlObj)
+}
+
+func decodeJSONTokenToYAMLSlice(dec *json.Decoder, depth int) (interface{}, error) {
+	if depth > 256 {
+		return nil, errors.New("value exceeds maximum YAML marshaling nesting depth")
+	}
+	tok, err := dec.Token()
+	if err != nil {
+		if errors.Is(err, io.EOF) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	switch v := tok.(type) {
+	case json.Delim:
+		switch v {
+		case '{':
+			ms := make(yamlv2.MapSlice, 0)
+			for dec.More() {
+				kt, err := dec.Token()
+				if err != nil {
+					return nil, err
+				}
+				key, ok := kt.(string)
+				if !ok {
+					return nil, errors.New("non-string JSON object key")
+				}
+				val, err := decodeJSONTokenToYAMLSlice(dec, depth+1)
+				if err != nil {
+					return nil, err
+				}
+				ms = append(ms, yamlv2.MapItem{Key: key, Value: val})
+			}
+			if _, err := dec.Token(); err != nil {
+				return nil, err
+			}
+			return ms, nil
+		case '[':
+			items := make([]interface{}, 0)
+			for dec.More() {
+				item, err := decodeJSONTokenToYAMLSlice(dec, depth+1)
+				if err != nil {
+					return nil, err
+				}
+				items = append(items, item)
+			}
+			if _, err := dec.Token(); err != nil {
+				return nil, err
+			}
+			return items, nil
+		default:
+			return nil, errors.New("unexpected JSON delimiter")
+		}
+	case json.Number:
+		if iv, err := v.Int64(); err == nil {
+			return iv, nil
+		}
+		if uv, err := strconv.ParseUint(v.String(), 10, 64); err == nil {
+			return uv, nil
+		}
+		return v.Float64()
+	default:
+		return v, nil
+	}
 }
 
 //func Map2YamlByteA(data interface{}) []byte {

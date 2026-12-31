@@ -56,12 +56,14 @@ func (r *ClusterContractReconciler) reconcile2(ctx context.Context, req ctrl.Req
 		r.Event(clusterContract, "Warning", "Invalid", msg)
 		clusterContract.Status.Phase = kv1alpha1.ContractPhaseError
 		clusterContract.Status.Message = msg
+		clusterContract.Status.ObservedGeneration = clusterContract.Generation
 	} else {
 		if previous.Status.Phase != kv1alpha1.ContractPhaseReady {
 			r.Event(clusterContract, "Normal", "OK", "contract ok")
 		}
 		clusterContract.Status.Phase = kv1alpha1.ContractPhaseReady
 		clusterContract.Status.Message = ""
+		clusterContract.Status.ObservedGeneration = clusterContract.Generation
 	}
 	if reflect.DeepEqual(previous.Status, clusterContract.Status) {
 		return ctrl.Result{}, nil
@@ -77,20 +79,36 @@ func (r *ClusterContractReconciler) reconcile2(ctx context.Context, req ctrl.Req
 // schema in its openAPI form, and the schema compiled from it. Results for
 // persisted contracts with UID and ResourceVersion are cached in a bounded LRU.
 func resolveContract(contract *kv1alpha1.ClusterContract) (defaultValues map[string]interface{}, schema map[string]interface{}, goSchema *kuboschema.Schema, err error) {
+	entry := resolveContractEntry(contract)
+	return entry.defaultValues, entry.schema, entry.goSchema, entry.err
+}
+
+func resolveContractEntry(contract *kv1alpha1.ClusterContract) compiledContractEntry {
 	if key, ok := cacheKeyForContract(contract); ok {
 		if cached, hit := compiledContractCache.get(key); hit {
-			return cached.defaultValues, cached.schema, cached.goSchema, cached.err
+			return cached
 		}
-		defaultValues, schema, goSchema, err = compileContract(contract)
-		compiledContractCache.put(key, compiledContractEntry{
-			defaultValues: defaultValues,
-			schema:        schema,
-			goSchema:      goSchema,
-			err:           err,
-		})
-		return defaultValues, schema, goSchema, err
+		entry := buildCompiledContractEntry(contract)
+		compiledContractCache.put(key, entry)
+		return entry
 	}
-	return compileContract(contract)
+	return buildCompiledContractEntry(contract)
+}
+
+func buildCompiledContractEntry(contract *kv1alpha1.ClusterContract) compiledContractEntry {
+	defaultValues, schema, goSchema, err := compileContract(contract)
+	var defBytes, defNodes int
+	if err == nil && len(defaultValues) > 0 {
+		defBytes, defNodes, _ = measurePlainValueBounds(defaultValues, MaxMaterializedInputBytes+1, MaxMaterializedInputNodes+1)
+	}
+	return compiledContractEntry{
+		defaultValues: defaultValues,
+		defaultBytes:  defBytes,
+		defaultNodes:  defNodes,
+		schema:        schema,
+		goSchema:      goSchema,
+		err:           err,
+	}
 }
 
 func compileContract(contract *kv1alpha1.ClusterContract) (defaultValues map[string]interface{}, schema map[string]interface{}, goSchema *kuboschema.Schema, err error) {

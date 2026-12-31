@@ -171,7 +171,6 @@ func (r *Reader) Read(p []byte) (int, error) {
 }
 
 func (r *Reader) CopyMetadata(out io.Writer) error {
-	r.budget.metadata = 0
 	if err := r.budget.reserveMetadata(r.current.Size); err != nil {
 		return err
 	}

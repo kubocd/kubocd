@@ -610,19 +610,28 @@ func (r *ReleaseReconciler) maxServerPublishedBytes() int64 {
 // missing/unparseable package-revision annotation or Spec.URL fails safe by
 // returning canReclaim=false so nothing is reclaimed.
 func (r *ReleaseReconciler) liveHelmRepositoryDigests(op *releaseOperation) ([]string, bool) {
+	if op == nil {
+		return nil, false
+	}
+	return r.liveHelmRepositoryDigestsForRelease(op.ctx, op.release, op.helmRepositoryName)
+}
+
+func (r *ReleaseReconciler) liveHelmRepositoryDigestsForRelease(
+	ctx context.Context, rel *kv1alpha1.Release, hrName string,
+) ([]string, bool) {
 	reader := r.reader()
-	if reader == nil || op == nil || op.release == nil || op.helmRepositoryName == "" {
+	if reader == nil || rel == nil || hrName == "" {
 		return nil, false
 	}
 	hr := &sourcev1.HelmRepository{}
-	err := reader.Get(op.ctx, types.NamespacedName{Name: op.helmRepositoryName, Namespace: op.release.Namespace}, hr)
+	err := reader.Get(ctx, types.NamespacedName{Name: hrName, Namespace: rel.Namespace}, hr)
 	if err != nil {
 		if apierrors.IsNotFound(err) {
 			return nil, true
 		}
 		return nil, false
 	}
-	if !metav1.IsControlledBy(hr, op.release) {
+	if !metav1.IsControlledBy(hr, rel) {
 		return nil, false
 	}
 	rev := strings.TrimSpace(hr.GetAnnotations()[packageRevisionAnnotation])
@@ -640,9 +649,21 @@ func (r *ReleaseReconciler) liveHelmRepositoryDigests(op *releaseOperation) ([]s
 	return []string{annDigest, urlDigest}, true
 }
 
+func readDigestFromRevisionFile(filePath string) string {
+	raw, err := os.ReadFile(filePath)
+	if err != nil {
+		return ""
+	}
+	_, digest, err := kubopackage.ExtractRevisionDigest(strings.TrimSpace(string(raw)))
+	if err != nil {
+		return ""
+	}
+	return digest
+}
+
 // pruneSupersededWhenHelmRepoReady prunes dead older digest directories when the
-// companion HelmRepository is already Ready on its current revision, preventing
-// a broken or suspended subsequent OCI tag from pinning 2x /works storage.
+// companion HelmRepository is already Ready on its current revision (or absent),
+// preventing a broken or suspended subsequent OCI tag from pinning 2x /works storage.
 func (r *ReleaseReconciler) pruneSupersededWhenHelmRepoReady(op *releaseOperation, releaseHRDir, releaseMetaDir string) {
 	if r.ServerRoot == "" || op == nil || op.release == nil || op.helmRepositoryName == "" {
 		return
@@ -782,30 +803,27 @@ func (r *ReleaseReconciler) markServedRevisionAndPrune(
 	r.publishMu.Lock()
 	defer r.publishMu.Unlock()
 	reservePath := filepath.Join(releaseMetaDir, servedRevisionReserveFileName)
-	existing, err := os.ReadFile(filepath.Join(releaseMetaDir, servedRevisionFileName))
+	servedPath := filepath.Join(releaseMetaDir, servedRevisionFileName)
+	existing, err := os.ReadFile(servedPath)
 	if err != nil || strings.TrimSpace(string(existing)) != revision {
 		if err := ensureTransientDir(releaseMetaDir); err != nil {
 			return NewReconcileError(fmt.Errorf("unable to prepare served revision marker: %w", err), false, "LocalFS")
 		}
-		if rmErr := os.Remove(reservePath); rmErr != nil && !os.IsNotExist(rmErr) {
-			return NewReconcileError(fmt.Errorf("unable to release served revision reservation: %w", rmErr), false, "LocalFS")
-		}
 		reclaimable := collectUnprotectedPublishedDirs(releaseHRDir, keepDigest)
-		if rerr := r.checkPublishedStorageBudget(nil, "", nil, nil, int64(len(revision))); rerr != nil {
+		if rerr := r.checkPublishedStorageBudget(nil, "", nil, nil, int64(len(revision)), reservePath, servedPath); rerr != nil {
 			if len(reclaimable) == 0 {
 				return rerr
 			}
 			pruneOldPublishedDirs(releaseHRDir, keepDigest)
-			if rerr2 := r.checkPublishedStorageBudget(nil, "", nil, nil, int64(len(revision))); rerr2 != nil {
+			if rerr2 := r.checkPublishedStorageBudget(nil, "", nil, nil, int64(len(revision)), reservePath, servedPath); rerr2 != nil {
 				return rerr2
 			}
 		}
 		if err := writeFileAtomic(releaseMetaDir, servedRevisionFileName, []byte(revision)); err != nil {
 			return NewReconcileError(fmt.Errorf("unable to store served revision marker: %w", err), false, "LocalFS")
 		}
-	} else {
-		_ = os.Remove(reservePath)
 	}
+	_ = os.Remove(reservePath)
 	pruneOldPublishedDirs(releaseHRDir, keepDigest)
 	return nil
 }
@@ -853,26 +871,26 @@ func (r *ReleaseReconciler) checkPublishedStorageBudget(
 		}
 	}
 	hrRoot := filepath.Join(r.ServerRoot, "hr")
-	hrExcludes := make(map[string]bool, len(reclaimableDirs))
+	excludes := make(map[string]bool, len(reclaimableDirs))
 	for _, dir := range reclaimableDirs {
-		hrExcludes[filepath.Clean(dir)] = true
+		excludes[filepath.Clean(dir)] = true
 	}
-	hrBytes, err := publishedDiskUsageExcluding(hrRoot, hrExcludes)
+	hrBytes, err := publishedDiskUsageExcluding(hrRoot, excludes)
 	if err != nil {
 		return NewReconcileError(fmt.Errorf("unable to measure published chart storage: %w", err), false, "LocalFS")
 	}
 	metaRoot := filepath.Join(r.ServerRoot, "meta")
-	metaBytes, err := publishedDiskUsageExcluding(metaRoot, nil)
+	metaBytes, err := publishedDiskUsageExcluding(metaRoot, excludes)
 	if err != nil {
 		return NewReconcileError(fmt.Errorf("unable to measure published metadata storage: %w", err), false, "LocalFS")
 	}
 	if hrBytes > limit || metaBytes > limit-hrBytes || newBytes > limit-hrBytes-metaBytes {
 		if r.pruneOrphanedPublishedDirs() {
-			hrBytes, err = publishedDiskUsageExcluding(hrRoot, hrExcludes)
+			hrBytes, err = publishedDiskUsageExcluding(hrRoot, excludes)
 			if err != nil {
 				return NewReconcileError(fmt.Errorf("unable to measure published chart storage: %w", err), false, "LocalFS")
 			}
-			metaBytes, err = publishedDiskUsageExcluding(metaRoot, nil)
+			metaBytes, err = publishedDiskUsageExcluding(metaRoot, excludes)
 			if err != nil {
 				return NewReconcileError(fmt.Errorf("unable to measure published metadata storage: %w", err), false, "LocalFS")
 			}
@@ -941,7 +959,8 @@ func (r *ReleaseReconciler) pruneOrphanedPublishedDirs() bool {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	removed := false
-	seen := make(map[types.NamespacedName]bool)
+	seen := make(map[types.NamespacedName]*kv1alpha1.Release)
+	checked := make(map[types.NamespacedName]bool)
 	for _, sub := range []string{"hr", "meta"} {
 		root := filepath.Join(r.ServerRoot, sub)
 		nsEntries, err := os.ReadDir(root)
@@ -961,18 +980,59 @@ func (r *ReleaseReconciler) pruneOrphanedPublishedDirs() bool {
 					continue
 				}
 				key := types.NamespacedName{Namespace: nsEntry.Name(), Name: relEntry.Name()}
-				orphan, checked := seen[key]
-				if !checked {
-					rel := &kv1alpha1.Release{}
-					orphan = apierrors.IsNotFound(reader.Get(ctx, key, rel))
-					seen[key] = orphan
+				rel, wasChecked := seen[key], checked[key]
+				if !wasChecked {
+					checked[key] = true
+					fetched := &kv1alpha1.Release{}
+					if getErr := reader.Get(ctx, key, fetched); getErr == nil {
+						rel = fetched
+					} else if !apierrors.IsNotFound(getErr) {
+						// Fail-safe on transient API read error: keep directory intact.
+						continue
+					}
+					seen[key] = rel
 				}
-				if orphan {
-					if err := misc.SafeRemove(filepath.Join(root, key.Namespace, key.Name)); err == nil {
+				relPath := filepath.Join(root, key.Namespace, key.Name)
+				if rel == nil {
+					if err := misc.SafeRemove(relPath); err == nil {
 						removed = true
 					}
+					continue
+				}
+				if sub == "hr" && r.pruneUnservedDirsForLiveRelease(ctx, rel, relPath) {
+					removed = true
 				}
 			}
+		}
+	}
+	return removed
+}
+
+func (r *ReleaseReconciler) pruneUnservedDirsForLiveRelease(ctx context.Context, rel *kv1alpha1.Release, relHRDir string) bool {
+	hrName := fmt.Sprintf(HelmRepositoryNameFormat, rel.Name)
+	liveDigests, canReclaim := r.liveHelmRepositoryDigestsForRelease(ctx, rel, hrName)
+	if !canReclaim {
+		return false
+	}
+	relMetaDir := filepath.Join(r.ServerRoot, "meta", rel.Namespace, rel.Name)
+	revDigest := readDigestFromRevisionFile(filepath.Join(relMetaDir, "revision.txt"))
+	keepDigest := revDigest
+	extra := liveDigests
+	if rel.Spec.Suspended {
+		if served := readDigestFromRevisionFile(filepath.Join(relMetaDir, servedRevisionFileName)); served != "" {
+			extra = append(extra, served)
+		}
+	}
+	if keepDigest == "" {
+		if len(extra) == 0 {
+			return false
+		}
+		keepDigest = extra[0]
+	}
+	removed := false
+	for _, staleDir := range collectUnprotectedPublishedDirs(relHRDir, keepDigest, extra...) {
+		if err := os.RemoveAll(staleDir); err == nil {
+			removed = true
 		}
 	}
 	return removed
@@ -991,6 +1051,9 @@ func publishedDiskUsageExcluding(rootDir string, excludeDirs map[string]bool) (i
 			if excludeDirs[filepath.Clean(p)] {
 				return filepath.SkipDir
 			}
+			return nil
+		}
+		if excludeDirs[filepath.Clean(p)] {
 			return nil
 		}
 		info, err := d.Info()
@@ -1107,11 +1170,23 @@ func (r *ReleaseReconciler) persistPackageMetadata(
 			return NewReconcileError(fmt.Errorf("unable to store %s: %w", name, err), false, "LocalFS")
 		}
 	}
+	reserveBytes := len(revision)
+	if info, statErr := os.Stat(filepath.Join(releaseMetaDir, servedRevisionFileName)); statErr == nil && info.Mode().IsRegular() {
+		if int64(reserveBytes) <= info.Size() {
+			reserveBytes = 0
+		} else {
+			reserveBytes -= int(info.Size())
+		}
+	}
+	if reserveBytes > 0 {
+		if err := writeFileAtomic(releaseMetaDir, servedRevisionReserveFileName, make([]byte, reserveBytes)); err != nil {
+			return NewReconcileError(fmt.Errorf("unable to reserve served revision storage: %w", err), false, "LocalFS")
+		}
+	} else {
+		_ = os.Remove(filepath.Join(releaseMetaDir, servedRevisionReserveFileName))
+	}
 	if err := writeFileAtomic(releaseMetaDir, "revision.txt", []byte(revision)); err != nil {
 		return NewReconcileError(fmt.Errorf("unable to store revision marker: %w", err), false, "LocalFS")
-	}
-	if err := writeFileAtomic(releaseMetaDir, servedRevisionReserveFileName, make([]byte, len(revision))); err != nil {
-		return NewReconcileError(fmt.Errorf("unable to reserve served revision storage: %w", err), false, "LocalFS")
 	}
 	return nil
 }

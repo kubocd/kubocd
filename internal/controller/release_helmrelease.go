@@ -99,6 +99,14 @@ func (r *ReleaseReconciler) handleHelmRelease(op *releaseOperation, rendered *ku
 // are present or the Release is waiting on HelmReleases, avoiding namespace-wide
 // uncached LIST calls during steady-state reconciles. Deletions always carry a UID
 // precondition. Returns the sorted names of unwanted HelmReleases still present.
+func isSteadyReadyRevision(op *releaseOperation) bool {
+	if op.release.Status.Phase != kv1alpha1.ReleasePhaseReady ||
+		op.release.Status.ObservedGeneration != op.release.Generation {
+		return false
+	}
+	return op.pckContainer == nil || op.release.Status.ProtectedRevision == op.pckContainer.Revision
+}
+
 func (r *ReleaseReconciler) deleteOrphanHelmReleases(op *releaseOperation, enabledNames map[string]struct{}) ([]string, ReconcileError) {
 	list := &fluxv2.HelmReleaseList{}
 	if err := r.List(op.ctx, list, client.InNamespace(op.release.Namespace)); absentKind(err) {
@@ -107,7 +115,7 @@ func (r *ReleaseReconciler) deleteOrphanHelmReleases(op *releaseOperation, enabl
 		return nil, NewReconcileError(fmt.Errorf("could not list the HelmReleases of the Release: %s", apiError(err)), false, "HelmReleaseAccess")
 	}
 	unwanted, present := collectControlledHelmReleases(list.Items, op.release, enabledNames)
-	if len(unwanted) == 0 && op.release.Status.Phase != kv1alpha1.ReleasePhaseWaitHelmReleases {
+	if len(unwanted) == 0 && isSteadyReadyRevision(op) {
 		return nil, nil
 	}
 	if r.APIReader != nil {

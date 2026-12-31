@@ -226,4 +226,40 @@ func TestDumpChartLongTruncatedAndTransformedTagsDoNotCollide(t *testing.T) {
 	if err != nil || !strings.Contains(string(gotB), "1.0.2") {
 		t.Fatalf("second extracted chart invalid: %q (%v)", gotB, err)
 	}
+
+	// Same tag with two distinct HelmChartMediaType layer digests in one manifest must not overwrite layer 1.
+	multiOut := t.TempDir()
+	multiOp := &Operation{
+		WorkDir:   root.Path(),
+		Output:    multiOut,
+		Chart:     true,
+		ImageRepo: "registry.local/org/multi-demo",
+		ImageTag:  "1.0.0",
+	}
+	if err := dumpEntry("layer1", global.HelmChartMediaType, dgA, multiOp); err != nil {
+		t.Fatalf("multi-layer dumpEntry 1 failed: %v", err)
+	}
+	if err := dumpEntry("layer2", global.HelmChartMediaType, dgB, multiOp); err != nil {
+		t.Fatalf("multi-layer dumpEntry 2 failed: %v", err)
+	}
+	entries, err := os.ReadDir(multiOut)
+	if err != nil || len(entries) != 2 {
+		t.Fatalf("expected 2 distinct extracted directories for multi-layer chart manifest, got %d (%v)", len(entries), err)
+	}
+
+	// Path-unsafe OCI tags (.., leading dot/dash, slashes) sanitize into PrepareOutput-safe distinct names.
+	safeParent := t.TempDir()
+	seen := map[string]bool{}
+	for _, trickyTag := range []string{"v1..2", "v1--2", ".hidden", "-dash", "sha256:abcdef"} {
+		dName := chartOutputDirName("demo", trickyTag)
+		if seen[dName] {
+			t.Fatalf("collision on chartOutputDirName(%q) = %q", trickyTag, dName)
+		}
+		seen[dName] = true
+		rd, _, err := misc.PrepareOutput(safeParent, dName)
+		if err != nil {
+			t.Fatalf("PrepareOutput(%q) for tag %q failed: %v", dName, trickyTag, err)
+		}
+		_ = rd.Root.Close()
+	}
 }

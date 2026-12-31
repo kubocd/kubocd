@@ -58,6 +58,7 @@ type Operation struct {
 	Anonymous                bool
 	Chart                    bool
 	Output                   string
+	extractedChartDigests    map[digest.Digest]bool
 }
 
 func DumpOci(op *Operation) error {
@@ -75,7 +76,7 @@ func DumpOci(op *Operation) error {
 	if err = loadJSONAt(work, "oci-image/index.json", index); err != nil {
 		return fmt.Errorf("fail to decode index.json: %v", err)
 	}
-	fmt.Printf("---------------------- index.json:\n%s\n", misc.Any2Yaml(index))
+	fmt.Printf("---------------------- index.json:\n%s\n", misc.SanitizePrintableMultiline(string(misc.Any2Yaml(index))))
 
 	seenDigests := make(map[digest.Digest]struct{}, len(index.Manifests))
 	for idx, descriptor := range index.Manifests {
@@ -152,7 +153,8 @@ func FetchOciImage(printPrefix string, op *Operation) (string, error) {
 	if strings.Contains(op.ImageTag, ":") && !strings.Contains(op.ImageTag, "@") {
 		refSep = "@"
 	}
-	fmt.Printf("%sPulling image '%s%s%s'\n", printPrefix, op.ImageRepo, refSep, op.ImageTag)
+	fmt.Printf("%sPulling image '%s%s%s'\n",
+		printPrefix, misc.SanitizePrintableText(op.ImageRepo), refSep, misc.SanitizePrintableText(op.ImageTag))
 	// Pull the image
 	_, err = oras.Copy(ctx, repo, op.ImageTag, dst, op.ImageTag, oras.DefaultCopyOptions)
 	if err != nil {
@@ -173,52 +175,81 @@ func dumpEntry(prefix string, mediaType string, value digest.Digest, op *Operati
 	if err != nil {
 		return err
 	}
+	safeMediaType := misc.SanitizePrintableText(mediaType)
 	if strings.HasSuffix(mediaType, "+json") {
 		content := make(map[string]interface{})
 		if err := loadJSONAt(work, name, &content); err != nil {
 			return err
 		}
 		fmt.Printf("-------------------- %s blob:%s... mediaType:'%s'\n%s\n",
-			prefix, value[:15], mediaType, misc.Any2Yaml(content))
+			prefix, value[:15], safeMediaType, misc.SanitizePrintableMultiline(string(misc.Any2Yaml(content))))
 	} else if strings.HasSuffix(mediaType, "tar+gzip") || strings.HasSuffix(mediaType, "tar.gzip") {
 		contents, err := misc.ListTarGzContentsAt(work, name, op.ArchiveLimits)
 		if err != nil {
 			return err
 		}
-		fmt.Printf("-------------------- %s blob:%s... mediaType:'%s'\n%s\n", prefix, value[:15], mediaType, contents)
+		fmt.Printf("-------------------- %s blob:%s... mediaType:'%s'\n%s\n", prefix, value[:15], safeMediaType, contents)
 		if op.Chart && op.Output != "" && mediaType == global.HelmChartMediaType {
-			dirName := chartOutputDirName(path.Base(op.ImageRepo), op.ImageTag)
+			tagForDir := op.ImageTag
+			if op.extractedChartDigests == nil {
+				op.extractedChartDigests = make(map[digest.Digest]bool)
+			}
+			if len(op.extractedChartDigests) > 0 && !op.extractedChartDigests[value] {
+				tagForDir = op.ImageTag + "@" + value.String()
+			}
+			op.extractedChartDigests[value] = true
+			dirName := chartOutputDirName(path.Base(op.ImageRepo), tagForDir)
 			target, _, err := misc.PrepareOutput(op.Output, dirName)
 			if err != nil {
 				return err
 			}
 			defer func() { _ = target.Root.Close() }()
 			fmt.Printf("---------------------- Extract chart %s (%s) to ./%s\n\n",
-				path.Base(op.ImageRepo), op.ImageTag, target.Path())
+				misc.SanitizePrintableText(path.Base(op.ImageRepo)),
+				misc.SanitizePrintableText(op.ImageTag),
+				target.Path())
 			return tgz.ExtractAllAt(work, name, target, op.ArchiveLimits)
 		}
 	} else {
 		fmt.Printf("-------------------- %s blob:%s... mediaType:'%s'\n%s\n",
-			prefix, value[:15], mediaType, "CONTENT TYPE NOT YET HANDLED")
+			prefix, value[:15], safeMediaType, "CONTENT TYPE NOT YET HANDLED")
 	}
 	return nil
 }
 
+func sanitizeOCIDirPrefix(raw string) string {
+	var b strings.Builder
+	b.Grow(len(raw))
+	for i := 0; i < len(raw); i++ {
+		c := raw[i]
+		if c <= 0x20 || c >= 0x7f || c == '/' || c == '\\' || c == ':' || c == '@' {
+			b.WriteByte('-')
+			continue
+		}
+		b.WriteByte(c)
+	}
+	clean := b.String()
+	for strings.Contains(clean, "..") {
+		clean = strings.ReplaceAll(clean, "..", "-")
+	}
+	return strings.Trim(clean, ".-")
+}
+
 func chartOutputDirName(repoBase, imageTag string) string {
-	sanitizedTag := strings.NewReplacer(":", "-", "@", "-").Replace(imageTag)
-	rawName := fmt.Sprintf("%s-%s", repoBase, sanitizedTag)
-	trimmedName := strings.TrimRight(rawName, ".-")
-	if sanitizedTag == imageTag && trimmedName == rawName && len(rawName) <= misc.MaxSafePathSegmentLen {
+	rawName := fmt.Sprintf("%s-%s", repoBase, imageTag)
+	if !strings.ContainsAny(imageTag, ":@") &&
+		strings.TrimRight(rawName, ".-") == rawName &&
+		misc.ValidateSafePathSegment(rawName) == nil {
 		return rawName
 	}
 	sum := sha256.Sum256([]byte(repoBase + "\x00" + imageTag))
 	suffix := hex.EncodeToString(sum[:8])
 	maxPrefixLen := misc.MaxSafePathSegmentLen - 1 - len(suffix)
-	prefix := rawName
+	prefix := sanitizeOCIDirPrefix(rawName)
 	if len(prefix) > maxPrefixLen {
 		prefix = prefix[:maxPrefixLen]
 	}
-	prefix = strings.TrimRight(prefix, ".-")
+	prefix = strings.Trim(prefix, ".-")
 	if prefix == "" {
 		prefix = "chart"
 	}

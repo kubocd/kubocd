@@ -117,7 +117,7 @@ func (r *ClaimReconciler) bindingError(ctx context.Context, claim *kv1alpha1.Cla
 	}
 	if contract == nil {
 		return fmt.Sprintf("contract '%s' not found", connection.Spec.Contract), nil
-	} else if contract.GetStatusPhase() != kv1alpha1.ContractPhaseReady {
+	} else if !isClusterContractReady(contract) {
 		return fmt.Sprintf("contract '%s' is not ready", claim.Spec.Contract), nil
 	} else if connection.Status.ContractGeneration != contract.GetGeneration() ||
 		(contract.GetUID() != "" && connection.Status.ContractUID != contract.GetUID()) {

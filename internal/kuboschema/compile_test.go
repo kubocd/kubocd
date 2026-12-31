@@ -19,7 +19,9 @@ package kuboschema
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
+	"kubocd/internal/misc"
 	"strings"
 	"testing"
 	"time"
@@ -1568,5 +1570,44 @@ func TestStaticBoolIfSkipsUnreachableBranchRegexBudget(t *testing.T) {
 	}
 	if _, err := schReachableElse.Validate(longStr); err == nil {
 		t.Fatal("expected reachable if:false -> else heavy regex to exceed validation pattern budget")
+	}
+}
+
+func TestSchemaCumulativeRegexParseCostCap(t *testing.T) {
+	const draft07 = "http://json-schema.org/draft-07/schema#"
+	// Each pattern stays below DefaultMaxRegexProgInst (600) individually,
+	// while 64 copies exceed MaxSchemaRegexTotalParseCost (262,144) fast.
+	props := make(map[string]interface{}, 64)
+	for i := range 64 {
+		props[fmt.Sprintf("f%03d", i)] = map[string]interface{}{
+			"type":    "string",
+			"pattern": strings.Repeat(`[\p{L}\p{N}]`, 8) + fmt.Sprintf("{1,60}%02d", i%100),
+		}
+	}
+	start := time.Now()
+	_, err := CompileSchema(map[string]interface{}{
+		"$schema":    draft07,
+		"type":       "object",
+		"properties": props,
+	})
+	if !errors.Is(err, misc.ErrRegexLimit) {
+		t.Fatalf("expected misc.ErrRegexLimit on cumulative regex parse-cost bomb, got %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("cumulative regex parse-cost check took %v, expected < 2s", elapsed)
+	}
+
+	// Legitimate multi-field schema with standard DNS, version, and digest patterns still succeeds.
+	okProps := map[string]interface{}{
+		"host":    map[string]interface{}{"type": "string", "pattern": `^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`},
+		"version": map[string]interface{}{"type": "string", "pattern": `^[0-9]+\.[0-9]+\.[0-9]+$`},
+		"digest":  map[string]interface{}{"type": "string", "pattern": `^sha256:[0-9a-f]{64}$`},
+	}
+	if _, err := CompileSchema(map[string]interface{}{
+		"$schema":    draft07,
+		"type":       "object",
+		"properties": okProps,
+	}); err != nil {
+		t.Fatalf("legitimate multi-regex schema rejected: %v", err)
 	}
 }

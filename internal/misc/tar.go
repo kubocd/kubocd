@@ -57,6 +57,19 @@ func SanitizePrintableText(name string) string {
 	return b.String()
 }
 
+// SanitizePrintableMultiline sanitizes each line of text with SanitizePrintableText
+// while preserving LF ('\n') line breaks for safe terminal display.
+func SanitizePrintableMultiline(text string) string {
+	if !strings.ContainsRune(text, '\n') {
+		return SanitizePrintableText(text)
+	}
+	lines := strings.Split(text, "\n")
+	for i, line := range lines {
+		lines[i] = SanitizePrintableText(line)
+	}
+	return strings.Join(lines, "\n")
+}
+
 func sanitizeTarListingName(name string) string {
 	return SanitizePrintableText(name)
 }

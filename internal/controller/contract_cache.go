@@ -34,6 +34,8 @@ type contractCacheKey struct {
 
 type compiledContractEntry struct {
 	defaultValues map[string]interface{}
+	defaultBytes  int
+	defaultNodes  int
 	schema        map[string]interface{}
 	goSchema      *kuboschema.Schema
 	err           error

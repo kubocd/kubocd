@@ -762,15 +762,16 @@ func (r *ReleaseReconciler) reconcile2(ctx context.Context, req ctrl.Request, lo
 		refBindings = append(refBindings, claimBindings...)
 		// -------------------------------------------------------------------- Enrich model with inputs
 		buildInputModelResult, reconcileError := BuildInputModel(op.ctx, r, op.release.Namespace, inputs)
+		if buildInputModelResult != nil &&
+			!reflect.DeepEqual(buildInputModelResult.WatchedInputConnections, release.Status.WatchedInputConnections) {
+			release.Status.WatchedInputConnections = buildInputModelResult.WatchedInputConnections
+			forceUpdate = true
+		}
 		if reconcileError != nil {
 			if reconcileError.GetEventReason() == "" {
 				reconcileError = NewReconcileError(reconcileError.GetBaseError(), reconcileError.IsFatal(), "Inputs")
 			}
 			return r.reportError(op, reconcileError, forceUpdate)
-		}
-		if !reflect.DeepEqual(buildInputModelResult.WatchedInputConnections, release.Status.WatchedInputConnections) {
-			release.Status.WatchedInputConnections = buildInputModelResult.WatchedInputConnections
-			forceUpdate = true
 		}
 		if len(buildInputModelResult.ClaimMessages) > 0 {
 			return r.waitForClaims(op, buildInputModelResult.ClaimMessages, forceUpdate)

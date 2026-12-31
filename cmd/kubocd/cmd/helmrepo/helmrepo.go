@@ -17,8 +17,11 @@ limitations under the License.
 package helmrepo
 
 import (
+	"archive/tar"
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -149,7 +152,7 @@ type helmRepoCredentials struct {
 
 func sanitizeHelmRepoURL(raw string, allowInsecure bool) (string, *helmRepoCredentials, error) {
 	u, err := url.Parse(raw)
-	if err != nil || u.Scheme == "" || (u.Host == "" && u.Opaque == "") || hasAmbiguousAtOutsideUserinfo(u) {
+	if err != nil || u.Scheme == "" || u.Host == "" || u.Opaque != "" || hasAmbiguousAtOutsideUserinfo(u) {
 		return "", nil, errors.New("invalid helmRepository URL")
 	}
 	u.Fragment, u.RawFragment = "", ""
@@ -282,9 +285,8 @@ func (g *boundedHTTPGetter) redirectPolicy(sentAuth bool) func(*http.Request, []
 			return errors.New("stopped after 10 redirects")
 		}
 		prev := via[len(via)-1].URL
-		if next.URL.User != nil && !strings.EqualFold(next.URL.Scheme, schemeHTTPS) &&
-			(!g.allowInsecure || !strings.EqualFold(next.URL.Scheme, schemeHTTP)) {
-			return errInsecureHelmRepoCredentials
+		if err := requireHelmRepoCredentialTLS(next.URL, g.allowInsecure); err != nil {
+			return err
 		}
 		if oci.LeftInitialOrigin(next.URL, via) {
 			next.Header.Del("Authorization")
@@ -484,7 +486,8 @@ func DumpHelmRepo(op *Operation) error {
 		if err != nil {
 			return err
 		}
-		fmt.Printf("\n---------------Chart in repo '%s':\n%s\n", redactURL(op.RepoUrl), string(file))
+		fmt.Printf("\n---------------Chart in repo '%s':\n%s\n",
+			redactURL(op.RepoUrl), misc.SanitizePrintableMultiline(string(file)))
 	} else if op.ChartVersion == "" {
 		// list version for a chart
 		indexFileContent, err := work.ReadFile("helmRepo/.helmcache/local-index.yaml")
@@ -495,10 +498,10 @@ func DumpHelmRepo(op *Operation) error {
 		if err != nil {
 			return err
 		}
-		fmt.Printf("\n---------- Versions for '%s':\n", op.ChartName)
+		fmt.Printf("\n---------- Versions for '%s':\n", misc.SanitizePrintableText(op.ChartName))
 		chartVersions, ok := index.Entries[op.ChartName]
 		if !ok {
-			return fmt.Errorf("chart %s not found in index", op.ChartName)
+			return fmt.Errorf("chart %s not found in index", misc.SanitizePrintableText(op.ChartName))
 		}
 		versions := make([]string, len(chartVersions))
 		for idx, v := range chartVersions {
@@ -507,7 +510,7 @@ func DumpHelmRepo(op *Operation) error {
 		sort.Strings(versions)
 
 		for _, v := range versions {
-			fmt.Printf("%s\n", v)
+			fmt.Printf("%s\n", misc.SanitizePrintableText(v))
 		}
 	} else {
 		// Dump Chart.yaml and content
@@ -643,7 +646,8 @@ func loadChartIndex(data []byte, source string) (*repo.IndexFile, error) {
 func GetChartArchiveFromHelmRepo(
 	printPrefix string, helmClient helmclient.Client, repoName string, op *Operation,
 ) (*chart.Chart, string, error) {
-	fmt.Printf("%sFetching chart %s:%s...\n", printPrefix, op.ChartName, op.ChartVersion)
+	fmt.Printf("%sFetching chart %s:%s...\n",
+		printPrefix, misc.SanitizePrintableText(op.ChartName), misc.SanitizePrintableText(op.ChartVersion))
 	settings := helmClient.GetSettings()
 	if settings == nil {
 		return nil, "", fmt.Errorf("helm client settings are not initialized")
@@ -671,6 +675,21 @@ func GetChartArchiveFromHelmRepo(
 	return nil, absPath, nil
 }
 
+func helmChartOutputDirName(chartName, chartVersion string) string {
+	rawName := fmt.Sprintf("%s-%s", chartName, chartVersion)
+	if len(rawName) <= misc.MaxSafeOutputDirNameLen {
+		return rawName
+	}
+	sum := sha256.Sum256([]byte(chartName + "\x00" + chartVersion))
+	suffix := hex.EncodeToString(sum[:8])
+	maxPrefixLen := misc.MaxSafeOutputDirNameLen - 1 - len(suffix)
+	prefix := strings.TrimRight(rawName[:maxPrefixLen], ".-")
+	if prefix == "" {
+		prefix = "chart"
+	}
+	return prefix + "-" + suffix
+}
+
 func dumpChartAt(source misc.RootedDir, name string, op *Operation) error {
 	if err := misc.ValidateSafePathSegment(op.ChartName); err != nil {
 		return fmt.Errorf("invalid chart name: must stay a single segment within its trusted parent: %w", err)
@@ -678,12 +697,13 @@ func dumpChartAt(source misc.RootedDir, name string, op *Operation) error {
 	if err := misc.ValidateSafePathSegment(op.ChartVersion); err != nil {
 		return fmt.Errorf("invalid chart version: must stay a single segment within its trusted parent: %w", err)
 	}
-	target, _, err := misc.PrepareOutput(op.Output, fmt.Sprintf("%s-%s", op.ChartName, op.ChartVersion))
+	target, _, err := misc.PrepareOutput(op.Output, helmChartOutputDirName(op.ChartName, op.ChartVersion))
 	if err != nil {
 		return err
 	}
 	defer func() { _ = target.Root.Close() }()
-	fmt.Printf("---------------------- Extract chart %s (%s) to ./%s\n\n", op.ChartName, op.ChartVersion, target.Path())
+	fmt.Printf("---------------------- Extract chart %s (%s) to ./%s\n\n",
+		misc.SanitizePrintableText(op.ChartName), misc.SanitizePrintableText(op.ChartVersion), target.Path())
 	return tgz.ExtractAllAt(source, name, target, op.ArchiveLimits)
 }
 
@@ -700,7 +720,7 @@ func dumpFetchedChartAt(work misc.RootedDir, name string, _ *chart.Chart, op *Op
 		"\nChart: %s:%s\n\n---------------------- Chart.yaml:\n%s\n\n-------------------- content:\n%s\n",
 		misc.SanitizePrintableText(metadata.Name),
 		misc.SanitizePrintableText(metadata.Version),
-		misc.Any2Yaml(metadata),
+		misc.SanitizePrintableMultiline(string(misc.Any2Yaml(metadata))),
 		tarList,
 	)
 	if op.Chart && op.Output != "" {
@@ -740,6 +760,9 @@ func readDumpChartMetadata(work misc.RootedDir, name string, limits *archiveio.L
 		relative = strings.ReplaceAll(relative, separator, "/")
 		if !ok || path.Clean(relative) != "Chart.yaml" {
 			continue
+		}
+		if header.Typeflag != tar.TypeReg {
+			return nil, fmt.Errorf("archive Chart.yaml entry %q is not a regular file", misc.SanitizePrintableText(header.Name))
 		}
 		var data bytes.Buffer
 		if err := reader.CopyMetadata(&data); err != nil {

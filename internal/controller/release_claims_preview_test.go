@@ -279,4 +279,75 @@ func TestPreviewClaimsRejectsUntrustedUnreadyAmbiguousAndInvalidProvisioners(t *
 		!strings.Contains(err.Error(), "do not match contract") {
 		t.Fatalf("expected nested type mismatch to fail closed, got %v", err)
 	}
+
+	// Unannounced array with minItems: 1 (where Defaulter synthesizes []) must pass PreviewClaims,
+	// whereas explicitly announcing buckets: [] must fail closed.
+	runSchemaPreview := func(schemaRaw, announcedRaw string) error {
+		cc := &kv1alpha1.ClusterContract{
+			ObjectMeta: metav1.ObjectMeta{Name: "s3-v1"},
+			Spec:       kv1alpha1.ClusterContractSpec{Schema: &apiextensionsv1.JSON{Raw: []byte(schemaRaw)}},
+		}
+		prov := legit.DeepCopy()
+		prov.Status.Provisioners[0].Values = &apiextensionsv1.JSON{Raw: []byte(announcedRaw)}
+		c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(cc, prov).Build()
+		_, perr := PreviewClaims(context.Background(), c, rel, previewDecls, params, nil, "kubocd-system")
+		return perr
+	}
+	const minItemsSchema = `{
+		"$schema": "http://json-schema.org/draft-07/schema#",
+		"type": "object",
+		"required": ["endpoint", "buckets"],
+		"properties": {
+			"endpoint": {"type": "string"},
+			"buckets": {"type": "array", "minItems": 1, "items": {"type": "string"}}
+		}
+	}`
+	if err := runSchemaPreview(minItemsSchema, `{"endpoint":"https://s3.internal"}`); err != nil {
+		t.Fatalf("unannounced minItems array with Defaulter empty slice failed PreviewClaims: %v", err)
+	}
+	if err := runSchemaPreview(minItemsSchema, `{"endpoint":"https://s3.internal","buckets":[]}`); err == nil {
+		t.Fatal("explicitly announced empty array violating minItems:1 should be rejected")
+	}
+
+	// $ref into definitions, anyOf, discriminated oneOf, and if:$ref predicates behave accurately.
+	const combinatorSchema = `{
+		"$schema": "http://json-schema.org/draft-07/schema#",
+		"definitions": {
+			"isS3": {"properties": {"mode": {"const": "s3"}}, "required": ["mode"]},
+			"dbCfg": {
+				"type": "object",
+				"required": ["host", "password"],
+				"minProperties": 2,
+				"properties": {
+					"host": {"type": "string"},
+					"password": {"type": "string"}
+				}
+			}
+		},
+		"type": "object",
+		"properties": {
+			"mode": {"type": "string"},
+			"bucket": {"type": "integer"},
+			"db": {"$ref": "#/definitions/dbCfg"}
+		},
+		"if": {"$ref": "#/definitions/isS3"},
+		"then": {"properties": {"bucket": {"type": "string"}}},
+		"anyOf": [
+			{"properties": {"mode": {"const": "s3"}}, "required": ["mode", "secretKey"]},
+			{"properties": {"mode": {"const": "local"}}, "required": ["mode", "localPath"]}
+		],
+		"oneOf": [
+			{"properties": {"mode": {"const": "s3"}}, "required": ["mode", "secretKey"]},
+			{"properties": {"mode": {"const": "local"}}, "required": ["mode", "localPath"]}
+		]
+	}`
+	if err := runSchemaPreview(combinatorSchema, `{"mode":"s3","db":{"host":"pg.internal"}}`); err != nil {
+		t.Fatalf("partial announced values with definitions/$ref/anyOf/oneOf failed PreviewClaims: %v", err)
+	}
+	if err := runSchemaPreview(combinatorSchema, `{"mode":"local","bucket":42,"db":{"host":"pg"}}`); err != nil {
+		t.Fatalf("if:$ref predicate should stay false when mode!=s3: %v", err)
+	}
+	if err := runSchemaPreview(combinatorSchema, `{"mode":"s3","bucket":42}`); err == nil {
+		t.Fatal("if:$ref predicate should trigger then type error when mode==s3 and bucket is integer")
+	}
 }

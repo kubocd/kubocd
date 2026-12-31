@@ -90,10 +90,14 @@ func indexReleases(indexer client.FieldIndexer, connectionsGate bool) error {
 		// Releases by input Connections
 		indexes = append(indexes, releaseIndex{watchedInputConnectionIndexOnRelease, func(rawObj client.Object) []string {
 			release := rawObj.(*kubocdv1alpha1.Release)
-			connections := make([]string, 0, len(release.Status.WatchedInputConnections))
+			capHint := min(len(release.Status.WatchedInputConnections), controller.MaxWatchedInputConnections)
+			connections := make([]string, 0, capHint)
 			for _, connection := range release.Status.WatchedInputConnections {
 				if connection.Kind == kubocdv1alpha1.KindConnection {
 					connections = append(connections, fmt.Sprintf("%s:%s", connection.Namespace, connection.Name))
+					if len(connections) >= controller.MaxWatchedInputConnections {
+						break
+					}
 				}
 			}
 			return connections
@@ -101,10 +105,14 @@ func indexReleases(indexer client.FieldIndexer, connectionsGate bool) error {
 		// Releases by watched input Contracts (contract discovery and releaseRef lookups)
 		indexes = append(indexes, releaseIndex{watchedInputContractIndexOnRelease, func(rawObj client.Object) []string {
 			release := rawObj.(*kubocdv1alpha1.Release)
-			contracts := make([]string, 0, len(release.Status.WatchedInputConnections))
+			capHint := min(len(release.Status.WatchedInputConnections), controller.MaxWatchedInputConnections)
+			contracts := make([]string, 0, capHint)
 			for _, ref := range release.Status.WatchedInputConnections {
 				if ref.Kind == kubocdv1alpha1.KindClusterContract {
 					contracts = append(contracts, fmt.Sprintf("%s:%s", ref.Namespace, ref.Name))
+					if len(contracts) >= controller.MaxWatchedInputConnections {
+						break
+					}
 				}
 			}
 			return contracts

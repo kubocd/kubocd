@@ -182,11 +182,13 @@ func StripURLCredentials(rawURL string) string {
 			}
 			u.User = nil
 			cleaned := u.String()
-			if stripped, ok := stripMalformedUserinfo(cleaned, u, true); ok {
-				cleaned = stripped
-			}
-			if hadSecretUserinfo && strings.Contains(cleaned, "@") {
-				return redactedURLPlaceholder
+			if hadSecretUserinfo {
+				if stripped, ok := stripMalformedUserinfo(cleaned, u, true); ok {
+					cleaned = stripped
+				}
+				if strings.Contains(cleaned, "@") {
+					return redactedURLPlaceholder
+				}
 			}
 			if sshUser != "" {
 				if su, serr := url.Parse(cleaned); serr == nil && su.Scheme != "" && su.Host != "" {
@@ -217,11 +219,14 @@ func StripURLCredentials(rawURL string) string {
 func hasMalformedGitUserinfo(rawURL string, u *url.URL) bool {
 	if u.User != nil {
 		_, hasPass := u.User.Password()
+		if strings.EqualFold(u.Scheme, "ssh") && !hasPass {
+			return false
+		}
 		uCopy := *u
 		uCopy.User = nil
 		remaining := uCopy.String()
 		_, stillMalformed := stripMalformedUserinfo(remaining, &uCopy, true)
-		return stillMalformed || ((hasPass || !strings.EqualFold(u.Scheme, "ssh")) && strings.Contains(remaining, "@"))
+		return stillMalformed || strings.Contains(remaining, "@")
 	}
 	_, isMalformed := stripMalformedUserinfo(rawURL, u, false)
 	return isMalformed
@@ -412,6 +417,33 @@ func extractURLUserSecrets(u *url.URL) []string {
 	return secrets
 }
 
+func extractURLQuerySecrets(u *url.URL) []string {
+	if u == nil || u.RawQuery == "" {
+		return nil
+	}
+	var secrets []string
+	for _, pair := range strings.Split(u.RawQuery, "&") {
+		if pair == "" {
+			continue
+		}
+		_, rawVal, hasEq := strings.Cut(pair, "=")
+		if !hasEq {
+			rawVal = pair
+		}
+		for _, candidate := range []string{rawVal} {
+			if decoded, err := url.QueryUnescape(candidate); err == nil && decoded != candidate {
+				if len(decoded) >= 4 && !trivialGitUsernames[strings.ToLower(decoded)] {
+					secrets = append(secrets, decoded)
+				}
+			}
+			if len(candidate) >= 4 && !trivialGitUsernames[strings.ToLower(candidate)] {
+				secrets = append(secrets, candidate)
+			}
+		}
+	}
+	return secrets
+}
+
 func newGitCredentialPolicy(rawURL string) (*gitCredentialPolicy, error) {
 	hosts, err := gitTokenHosts(os.Getenv("KCD_GIT_TOKEN_HOSTS"))
 	if err != nil {
@@ -423,8 +455,13 @@ func newGitCredentialPolicy(rawURL string) (*gitCredentialPolicy, error) {
 		policy.secrets = append(policy.secrets, token)
 	}
 	u, err := url.Parse(rawURL)
-	if err == nil && u.User != nil {
-		policy.secrets = append(policy.secrets, extractURLUserSecrets(u)...)
+	if err == nil {
+		if u.User != nil {
+			policy.secrets = append(policy.secrets, extractURLUserSecrets(u)...)
+		}
+		if u.RawQuery != "" {
+			policy.secrets = append(policy.secrets, extractURLQuerySecrets(u)...)
+		}
 	}
 	lowerURL := strings.ToLower(rawURL)
 	if !strings.HasPrefix(lowerURL, gitHTTPS+"://") && !strings.HasPrefix(lowerURL, gitHTTP+"://") {
@@ -441,7 +478,7 @@ func newGitCredentialPolicy(rawURL string) (*gitCredentialPolicy, error) {
 		return nil, err
 	}
 	policy.origin = origin
-	if u.User != nil {
+	if u.User != nil || u.RawQuery != "" {
 		if origin.scheme != gitHTTPS {
 			return nil, errors.New(gitCredentialsTLS) //nolint:staticcheck // Git is a proper noun.
 		}
@@ -603,6 +640,9 @@ func (p *gitCredentialPolicy) redact(text string) string {
 		}
 		if u.User != nil {
 			secrets = append(secrets, extractURLUserSecrets(u)...)
+		}
+		if u.RawQuery != "" && u.RawQuery != "service=git-upload-pack" {
+			secrets = append(secrets, extractURLQuerySecrets(u)...)
 		}
 		if hasMalformedGitUserinfo(raw, u) {
 			malformed = true

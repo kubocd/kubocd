@@ -25,6 +25,7 @@ import (
 	kv1alpha1 "kubocd/api/v1alpha1"
 	"kubocd/internal/configstore"
 	"kubocd/internal/kubopackage"
+	"kubocd/internal/kuboschema"
 	"kubocd/internal/misc"
 	"kubocd/internal/tmpl"
 	"math"
@@ -40,11 +41,15 @@ import (
 	sourcev1 "github.com/fluxcd/source-controller/api/v1"
 	"github.com/go-logr/logr"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/tools/record"
+	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 )
 
 // switchingConfigStore swaps to next after the first Current() snapshot read,
@@ -578,5 +583,368 @@ func TestServedRevisionMarkerRespectsPublishedStorageLimitAndScaleBudgetIsMonoto
 	gotServed, err := os.ReadFile(filepath.Join(metaA, servedRevisionFileName))
 	if err != nil || string(gotServed) != rev {
 		t.Fatalf("served-revision.txt = %q (%v), want %q", gotServed, err, rev)
+	}
+
+	// 4. Transient failure writing served-revision.txt preserves .served-revision.reserve so no other Release steals it.
+	transientRoot := t.TempDir()
+	metaTransient := filepath.Join(transientRoot, "meta", "apps", "rel-transient")
+	hrTransient := filepath.Join(transientRoot, "hr", "apps", "rel-transient")
+	recTransient := &ReleaseReconciler{
+		ServerRoot:              transientRoot,
+		Fetcher:                 NewPackageFetcher(DefaultPackageLimits, 0, t.TempDir()),
+		MaxServerPublishedBytes: 5 + 5 + int64(len(rev))*2,
+	}
+	if perr := recTransient.persistPackageMetadata(stageRoot, metaTransient, rev); perr != nil {
+		t.Fatalf("persistPackageMetadata transient setup failed: %v", perr)
+	}
+	obstructPath := filepath.Join(metaTransient, servedRevisionFileName)
+	if err := os.Mkdir(obstructPath, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if merr := recTransient.markServedRevisionAndPrune(hrTransient, metaTransient, rev, strings.Repeat("b", 64)); merr == nil {
+		t.Fatal("expected markServedRevisionAndPrune to fail while served-revision.txt is obstructed")
+	}
+	_ = os.Remove(obstructPath)
+	if _, statErr := os.Stat(filepath.Join(metaTransient, servedRevisionReserveFileName)); statErr != nil {
+		t.Fatalf("expected .served-revision.reserve to survive failed writeFileAtomic, got %v", statErr)
+	}
+	if merr := recTransient.markServedRevisionAndPrune(hrTransient, metaTransient, rev, strings.Repeat("b", 64)); merr != nil {
+		t.Fatalf("expected retry of markServedRevisionAndPrune to succeed with intact reservation: %v", merr)
+	}
+}
+
+func TestWave2InputBudgetsAndContractObservedGeneration(t *testing.T) {
+	scheme := runtime.NewScheme()
+	if err := kv1alpha1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	if err := fluxv2.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	if err := sourcev1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. measurePlainValueBounds counts 1 node per map value so a 30,000-field Connection passes even with allowMultiple.
+	bigValues := make(map[string]interface{}, 30000)
+	for i := range 30000 {
+		bigValues[fmt.Sprintf("k%d", i)] = "v"
+	}
+	bigRaw, err := json.Marshal(bigValues)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ccSimple := &kv1alpha1.ClusterContract{
+		ObjectMeta: metav1.ObjectMeta{Name: "wide-v1", Generation: 1, UID: types.UID("uid-wide")},
+		Spec: kv1alpha1.ClusterContractSpec{
+			Schema: &apiextensionsv1.JSON{Raw: []byte(`{"$schema":"http://json-schema.org/draft-07/schema#","type":"object"}`)},
+		},
+		Status: kv1alpha1.ClusterContractStatus{Phase: kv1alpha1.ContractPhaseReady, ObservedGeneration: 1},
+	}
+	wideConn := &kv1alpha1.Connection{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "wide-c", Generation: 1},
+		Spec:       kv1alpha1.ConnectionSpec{Contract: "wide-v1", Values: &apiextensionsv1.JSON{Raw: bigRaw}},
+		Status: kv1alpha1.ConnectionStatus{
+			Phase:              kv1alpha1.ConnectionPhaseReady,
+			ObservedGeneration: 1,
+			ContractKind:       kv1alpha1.KindClusterContract,
+			ContractGeneration: 1,
+			ContractUID:        ccSimple.UID,
+		},
+	}
+	clWide := fake.NewClientBuilder().WithScheme(scheme).WithObjects(ccSimple, wideConn).Build()
+	const widePkgYAML = `
+apiVersion: v1alpha1
+name: wide
+tag: 0.1.0
+inputs: |
+  - alias: wide
+    contract: wide-v1
+    allowMultiple: true
+modules:
+  - name: m
+    source:
+      oci:
+        repository: quay.io/org/chart
+        tag: 1.0.0
+`
+	widePck := &kubopackage.Package{}
+	if err := misc.YamlDecode(widePkgYAML, widePck); err != nil {
+		t.Fatal(err)
+	}
+	if err := widePck.Groom(nil, tmpl.PackageFunctions(false)); err != nil {
+		t.Fatal(err)
+	}
+	wideInputs, err := widePck.RenderInputs(map[string]interface{}{}, "apps")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resWide, rerr := BuildInputModel(context.Background(), &fakeBuildInputHelper{Client: clWide}, "apps", wideInputs)
+	if rerr != nil || resWide.InputModel["wide"] == nil || resWide.InputListModel["wide"] == nil {
+		t.Fatalf("expected 30,000-field Connection with allowMultiple to pass, got err=%v", rerr)
+	}
+
+	// 2. checkEligible charges contract defaultBytes against MaxConnectionEvalBytes across 256 empty Connections.
+	heavyProps := make(map[string]interface{}, 200)
+	for i := range 200 {
+		heavyProps[fmt.Sprintf("p%03d", i)] = map[string]interface{}{
+			"type":    "string",
+			"default": strings.Repeat("d", 5000),
+		}
+	}
+	heavySchema, err := json.Marshal(map[string]interface{}{
+		"$schema":    "http://json-schema.org/draft-07/schema#",
+		"type":       "object",
+		"properties": heavyProps,
+		"required":   []string{"missingField"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ccHeavy := &kv1alpha1.ClusterContract{
+		ObjectMeta: metav1.ObjectMeta{Name: "heavy-eval", Generation: 1, UID: types.UID("uid-heavy-eval")},
+		Spec:       kv1alpha1.ClusterContractSpec{Schema: &apiextensionsv1.JSON{Raw: heavySchema}},
+		Status:     kv1alpha1.ClusterContractStatus{Phase: kv1alpha1.ContractPhaseReady, ObservedGeneration: 1},
+	}
+	objs := make([]client.Object, 0, 257)
+	objs = append(objs, ccHeavy)
+	evalInputs := make([]*kubopackage.InputRendered, 256)
+	for i := range 256 {
+		name := fmt.Sprintf("he-%03d", i)
+		objs = append(objs, &kv1alpha1.Connection{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: name, Generation: 1},
+			Spec:       kv1alpha1.ConnectionSpec{Contract: "heavy-eval", Values: &apiextensionsv1.JSON{Raw: []byte(`{}`)}},
+			Status: kv1alpha1.ConnectionStatus{
+				Phase:              kv1alpha1.ConnectionPhaseReady,
+				ObservedGeneration: 1,
+				ContractKind:       kv1alpha1.KindClusterContract,
+				ContractGeneration: 1,
+				ContractUID:        ccHeavy.UID,
+			},
+		})
+		ci := &kubopackage.InputRendered{Contract: "heavy-eval", Alias: fmt.Sprintf("a%03d", i), Optional: true}
+		ci.ConnectionRef.Namespace = "apps"
+		ci.ConnectionRef.Name = name
+		evalInputs[i] = ci
+	}
+	clHeavy := fake.NewClientBuilder().WithScheme(scheme).WithObjects(objs...).Build()
+	if _, rerr := BuildInputModel(context.Background(), &fakeBuildInputHelper{Client: clHeavy}, "apps", evalInputs); rerr == nil ||
+		rerr.GetEventReason() != "InputTooLarge" {
+		t.Fatalf("expected InputTooLarge on 256x1MiB contract default evaluation bomb, got %v", rerr)
+	}
+
+	// 3. GenerateRefInputs caps array expansion at MaxWatchedInputConnections before allocating thousands of entries.
+	hugeArr := make([]interface{}, 5000)
+	for i := range hugeArr {
+		hugeArr[i] = "c1"
+	}
+	decls := []kuboschema.ConnectionDecl{{Path: []string{"items", "[]"}, Contract: "wide-v1"}}
+	if _, _, gerr := GenerateRefInputs(nil, decls, nil, map[string]interface{}{"items": hugeArr}, "apps", nil); gerr == nil ||
+		!strings.Contains(gerr.Error(), "exceed the maximum") {
+		t.Fatalf("expected GenerateRefInputs cap error on 5000-element array, got %v", gerr)
+	}
+
+	// 4. ClusterContract ObservedGeneration lag or broken Gen-2 Claim CEL blocks ConnectionReconciler and BuildInputModel.
+	ccGen2Broken := &kv1alpha1.ClusterContract{
+		ObjectMeta: metav1.ObjectMeta{Name: "pg-gen2", Generation: 2, UID: types.UID("uid-gen2"), ResourceVersion: "2"},
+		Spec: kv1alpha1.ClusterContractSpec{
+			Schema: &apiextensionsv1.JSON{Raw: []byte(`{"properties":{"host":{"type":"string"}}}`)},
+			Claim: &kv1alpha1.ContractClaim{
+				Requirements: &apiextensionsv1.JSON{Raw: []byte(`{"properties":{"v":{"type":"string"}}}`)},
+				Checks:       map[string]string{"v": "connection.v === broken("},
+			},
+		},
+		Status: kv1alpha1.ClusterContractStatus{Phase: kv1alpha1.ContractPhaseReady, ObservedGeneration: 1},
+	}
+	connGen2 := &kv1alpha1.Connection{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "pg-c", Generation: 1, UID: types.UID("uid-pg-c")},
+		Spec:       kv1alpha1.ConnectionSpec{Contract: "pg-gen2", Values: &apiextensionsv1.JSON{Raw: []byte(`{"host":"pg"}`)}},
+	}
+	clGen2 := fake.NewClientBuilder().WithScheme(scheme).
+		WithObjects(ccGen2Broken, connGen2).
+		WithStatusSubresource(ccGen2Broken, connGen2).
+		Build()
+	connRec := &ConnectionReconciler{Client: clGen2, EventRecorder: record.NewFakeRecorder(8), Logger: logr.Discard()}
+	if _, err := connRec.Reconcile(context.Background(), ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "apps", Name: "pg-c"}}); err == nil {
+		t.Fatal("expected ConnectionReconciler to refuse unobserved Gen-2 ClusterContract")
+	}
+	gotConnGen2 := &kv1alpha1.Connection{}
+	if err := clGen2.Get(context.Background(), types.NamespacedName{Namespace: "apps", Name: "pg-c"}, gotConnGen2); err != nil {
+		t.Fatal(err)
+	}
+	if gotConnGen2.Status.Phase == kv1alpha1.ConnectionPhaseReady {
+		t.Fatalf("Connection wrongly became READY against unobserved/invalid Gen-2 ClusterContract: %+v", gotConnGen2.Status)
+	}
+}
+
+func TestWave2OrphanHelmReleaseSyncPruneAndErrorWatches(t *testing.T) {
+	scheme := runtime.NewScheme()
+	if err := kv1alpha1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	if err := fluxv2.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	if err := sourcev1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+
+	// 5. deleteOrphanHelmReleases queries APIReader when Release is not in steady READY, pinning and deleting live orphans.
+	isCtrl := true
+	rel := &kv1alpha1.Release{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "demo", UID: types.UID("uid-demo"), Generation: 2},
+		Status:     kv1alpha1.ReleaseStatus{Phase: kv1alpha1.ReleasePhaseWaitHelmRepo, ObservedGeneration: 1},
+	}
+	ownerRef := []metav1.OwnerReference{{
+		APIVersion: kv1alpha1.GroupVersion.String(),
+		Kind:       "Release",
+		Name:       rel.Name,
+		UID:        rel.UID,
+		Controller: &isCtrl,
+	}}
+	hrKeep := &fluxv2.HelmRelease{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "demo-keep", UID: types.UID("uid-keep"), ResourceVersion: "1", OwnerReferences: ownerRef},
+		Spec: fluxv2.HelmReleaseSpec{
+			ServiceAccountName: "tenant-sa",
+			Chart: &fluxv2.HelmChartTemplate{
+				Spec: fluxv2.HelmChartTemplateSpec{
+					Chart: "c", Version: "1.0.0",
+					SourceRef: fluxv2.CrossNamespaceObjectReference{Kind: sourcev1.HelmRepositoryKind, Name: "kcd-demo"},
+				},
+			},
+		},
+	}
+	hrOrphan := &fluxv2.HelmRelease{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "demo-orphan", UID: types.UID("uid-orphan"), ResourceVersion: "1", OwnerReferences: ownerRef},
+		Spec: fluxv2.HelmReleaseSpec{
+			Chart: &fluxv2.HelmChartTemplate{
+				Spec: fluxv2.HelmChartTemplateSpec{
+					Chart: "c", Version: "1.0.0",
+					SourceRef: fluxv2.CrossNamespaceObjectReference{Kind: sourcev1.HelmRepositoryKind, Name: "kcd-demo"},
+				},
+			},
+		},
+	}
+	liveCl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(rel, hrKeep, hrOrphan).Build()
+	staleCl := interceptor.NewClient(liveCl, interceptor.Funcs{
+		List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+			if hrList, ok := list.(*fluxv2.HelmReleaseList); ok {
+				hrList.Items = []fluxv2.HelmRelease{*hrKeep.DeepCopy()}
+				return nil
+			}
+			return c.List(ctx, list, opts...)
+		},
+	})
+	recOrphan := &ReleaseReconciler{
+		Client:               staleCl,
+		APIReader:            liveCl,
+		Logger:               logr.Discard(),
+		OCIRepositoryOptions: OCIRepositoryOptions{ExecutionIdentity: "tenant-sa"},
+	}
+	opOrphan := &releaseOperation{ctx: context.Background(), logger: logr.Discard(), release: rel, helmRepositoryName: "kcd-demo"}
+	if _, oerr := recOrphan.deleteOrphanHelmReleases(opOrphan, map[string]struct{}{"demo-keep": {}}); oerr != nil {
+		t.Fatalf("deleteOrphanHelmReleases failed: %v", oerr)
+	}
+	if err := liveCl.Get(context.Background(), types.NamespacedName{Namespace: "apps", Name: "demo-orphan"}, &fluxv2.HelmRelease{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("expected live orphan HelmRelease absent from cache to be deleted via APIReader, got err=%v", err)
+	}
+
+	// 6. pruneOrphanedPublishedDirs reclaims unserved digest directories on active Releases.
+	pruneRoot := t.TempDir()
+	servedHex := strings.Repeat("1", 64)
+	deadHex := strings.Repeat("2", 64)
+	for _, h := range []string{servedHex, deadHex} {
+		d := filepath.Join(pruneRoot, "hr", "apps", "demo", h)
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(d, "index.yaml"), []byte("apiVersion: v1\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	metaDemo := filepath.Join(pruneRoot, "meta", "apps", "demo")
+	if err := os.MkdirAll(metaDemo, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(metaDemo, "revision.txt"), []byte("1.0.0@sha256:"+servedHex), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	recPrune := &ReleaseReconciler{
+		Client:     liveCl,
+		APIReader:  liveCl,
+		ServerRoot: pruneRoot,
+		Logger:     logr.Discard(),
+	}
+	if !recPrune.pruneOrphanedPublishedDirs() {
+		t.Fatal("expected pruneOrphanedPublishedDirs to report removed=true")
+	}
+	if _, err := os.Stat(filepath.Join(pruneRoot, "hr", "apps", "demo", deadHex)); !os.IsNotExist(err) {
+		t.Fatalf("expected unserved digest dir %s to be reclaimed on live Release, err=%v", deadHex[:12], err)
+	}
+	if _, err := os.Stat(filepath.Join(pruneRoot, "hr", "apps", "demo", servedHex)); err != nil {
+		t.Fatalf("expected served digest dir %s to be preserved, err=%v", servedHex[:12], err)
+	}
+
+	// 7. Fatal InputTooLarge persists Status.WatchedInputConnections so shrinking oversized Connections wakes the Release.
+	const bigInputsPkg = `
+apiVersion: v1alpha1
+name: app
+tag: 0.1.0
+inputs: |
+  - contract: pg-big
+    alias: db1
+    connectionRef:
+      name: c1
+  - contract: pg-big
+    alias: db2
+    connectionRef:
+      name: c2
+modules:
+  - name: main
+    source:
+      helmRepository:
+        url: https://example.com/charts
+        chart: demo
+        version: 1.0.0
+`
+	bed := newReleaseTestbed(t, bigInputsPkg, `{}`, "", withConnectionsGate)
+	ccBig := &kv1alpha1.ClusterContract{
+		ObjectMeta: metav1.ObjectMeta{Name: "pg-big", Generation: 1, UID: types.UID("uid-pg-big")},
+		Spec:       kv1alpha1.ClusterContractSpec{Schema: &apiextensionsv1.JSON{Raw: []byte(`{"properties":{"blob":{"type":"string"}}}`)}},
+		Status:     kv1alpha1.ClusterContractStatus{Phase: kv1alpha1.ContractPhaseReady, ObservedGeneration: 1},
+	}
+	if err := bed.client.Create(context.Background(), ccBig); err != nil {
+		t.Fatal(err)
+	}
+	payload25 := []byte(`{"blob":"` + strings.Repeat("x", (2<<20)+(512<<10)) + `"}`)
+	for _, cname := range []string{"c1", "c2"} {
+		conn := &kv1alpha1.Connection{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: cname, Generation: 1},
+			Spec:       kv1alpha1.ConnectionSpec{Contract: "pg-big", Values: &apiextensionsv1.JSON{Raw: payload25}},
+		}
+		if err := bed.client.Create(context.Background(), conn); err != nil {
+			t.Fatal(err)
+		}
+		conn.Status = kv1alpha1.ConnectionStatus{
+			Phase:              kv1alpha1.ConnectionPhaseReady,
+			ObservedGeneration: 1,
+			ContractKind:       kv1alpha1.KindClusterContract,
+			ContractGeneration: 1,
+			ContractUID:        ccBig.UID,
+		}
+		if err := bed.client.Status().Update(context.Background(), conn); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := bed.reconciler.Reconcile(context.Background(), ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "apps", Name: "demo"}}); err != nil {
+		t.Fatalf("unexpected non-fatal reconcile error: %v", err)
+	}
+	gotDemo := &kv1alpha1.Release{}
+	if err := bed.client.Get(context.Background(), types.NamespacedName{Namespace: "apps", Name: "demo"}, gotDemo); err != nil {
+		t.Fatal(err)
+	}
+	if gotDemo.Status.Phase != kv1alpha1.ReleasePhaseError || len(gotDemo.Status.WatchedInputConnections) < 2 {
+		t.Fatalf("expected ERROR Release to retain WatchedInputConnections, got phase=%s watched=%+v",
+			gotDemo.Status.Phase, gotDemo.Status.WatchedInputConnections)
 	}
 }

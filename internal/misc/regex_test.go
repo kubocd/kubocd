@@ -133,3 +133,15 @@ func TestAnalyzeRegexRestartRiskClasses(t *testing.T) {
 		}
 	}
 }
+
+func TestValidateBoundedRegexMetricsIgnoresQuotedLiteralUnicodeEscapes(t *testing.T) {
+	quoted := `\Q` + strings.Repeat(`\p{L}`, 20) + `\E^[a-z]+$`
+	if _, err := ValidateBoundedRegexMetrics("test", quoted, DefaultMaxRegexPatternLen, DefaultMaxRegexProgInst); err != nil {
+		t.Fatalf("quoted literal \\p{L} inside \\Q...\\E was falsely rejected: %v", err)
+	}
+	unquoted := `\Q\p{L}\E` + strings.Repeat(`\p{L}`, 17)
+	if _, err := ValidateBoundedRegexMetrics("test", unquoted, DefaultMaxRegexPatternLen, DefaultMaxRegexProgInst); !errors.Is(err, ErrRegexLimit) ||
+		!strings.Contains(err.Error(), "Unicode property classes") {
+		t.Fatalf("expected unquoted Unicode classes after \\E to be rejected, got %v", err)
+	}
+}

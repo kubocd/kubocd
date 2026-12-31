@@ -61,6 +61,9 @@ type ClusterContractStatus struct {
 	// +optional
 	// +kubebuilder:validation:Optional
 	Message string `json:"message"`
+	// +optional
+	// +kubebuilder:validation:Optional
+	ObservedGeneration int64 `json:"observedGeneration,omitempty"`
 }
 
 // +kubebuilder:object:root=true

@@ -376,6 +376,13 @@ func countUnicodePropertyClasses(pattern string) int {
 		if pattern[i] != '\\' {
 			continue
 		}
+		if pattern[i+1] == 'Q' {
+			if end := strings.Index(pattern[i+2:], `\E`); end >= 0 {
+				i += 3 + end
+				continue
+			}
+			break
+		}
 		if pattern[i+1] == 'p' || pattern[i+1] == 'P' {
 			count++
 		}
