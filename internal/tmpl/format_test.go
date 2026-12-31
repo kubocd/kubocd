@@ -274,4 +274,23 @@ func TestReleaseTruncSubstrNegativeBoundsAndMalformedImageRedirect(t *testing.T)
 			t.Fatalf("expected malformed imageRedirect input %s to fail closed", badImg)
 		}
 	}
+
+	// Tier 1 releasePrintfSize must match fmt.Sprintf on trailing '.' directives ("%999.", "%.").
+	for _, tc := range []struct {
+		format string
+		args   []interface{}
+	}{
+		{"%999.", []interface{}{"x"}},
+		{"%.", nil},
+		{"%.4s", []interface{}{"abcdef"}},
+	} {
+		est, err := releasePrintfSize(tc.format, tc.args)
+		if err != nil {
+			t.Fatalf("releasePrintfSize(%q) failed: %v", tc.format, err)
+		}
+		actual := len(fmt.Sprintf(tc.format, tc.args...))
+		if est < actual {
+			t.Fatalf("releasePrintfSize(%q) = %d underestimated fmt.Sprintf length %d", tc.format, est, actual)
+		}
+	}
 }

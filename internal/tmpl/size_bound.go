@@ -422,7 +422,7 @@ func parseReleaseDirective(format string, i int, args []interface{}, nextArg int
 	}
 	d.width = width
 	i = next
-	if i < len(format) && format[i] == '.' {
+	if i+1 < len(format) && format[i] == '.' {
 		i++
 		d.hasPrecision = true
 		if i < len(format) && (format[i] == '[' || format[i] == '*') {

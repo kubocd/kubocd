@@ -226,3 +226,71 @@ func TestChartSourcePreserveLinksBlocksChainedBounceAndCyclicSymlinks(t *testing
 		t.Fatalf("expected cyclic directory symlink rejection with preserveLinks=true, got %v", err)
 	}
 }
+
+func TestChartSourceDepthShiftedDirSymlinkAndSafeRemoveGuards(t *testing.T) {
+	dstRoot, err := os.OpenRoot(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = dstRoot.Close() }()
+
+	// Relative symlink inside a materialized directory symlink at a different depth must materialize
+	// to the real resolved file rather than misdirecting in dst, and SafeRemove rejects symlink/.transient tricks.
+	depthBase := t.TempDir()
+	for _, p := range [][2]string{
+		{"chart/ok.txt", "GOOD"},
+		{"chart/a/ok.txt", "WRONG"},
+		{"chart/x/real/dummy.txt", "x"},
+	} {
+		full := filepath.Join(depthBase, p[0])
+		if err := os.MkdirAll(filepath.Dir(full), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(p[1]), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.MkdirAll(filepath.Join(depthBase, "chart", "a", "b", "d"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("../../ok.txt", filepath.Join(depthBase, "chart", "x", "real", "link.txt")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("d/../../../x/real", filepath.Join(depthBase, "chart", "a", "b", "jump")); err != nil {
+		t.Fatal(err)
+	}
+	depthSrc, err := OpenChartSource(depthBase, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = depthSrc.Close() }()
+	if err := depthSrc.CopyTree("chart", dstRoot, "depth-out", true); err != nil {
+		t.Fatalf("CopyTree on depth-shifted materialized dir symlink failed: %v", err)
+	}
+	gotLinkBytes, err := dstRoot.ReadFile("depth-out/a/b/jump/link.txt")
+	if err != nil || string(gotLinkBytes) != "GOOD" {
+		t.Fatalf("depth-shifted link.txt = (%q, %v), want GOOD", gotLinkBytes, err)
+	}
+
+	safeDir := filepath.Join(t.TempDir(), "protected-dir")
+	if err := os.MkdirAll(filepath.Join(safeDir, ".transient"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := SafeRemove(safeDir); err == nil {
+		t.Fatal("expected SafeRemove to reject directory-typed .transient marker")
+	}
+	realTransient := filepath.Join(t.TempDir(), "real-transient")
+	if err := SafeEnsureEmpty(realTransient); err != nil {
+		t.Fatalf("SafeEnsureEmpty failed: %v", err)
+	}
+	symToTransient := filepath.Join(t.TempDir(), "sym-transient")
+	if err := os.Symlink(realTransient, symToTransient); err != nil {
+		t.Fatal(err)
+	}
+	if err := SafeRemove(symToTransient + "/"); err == nil {
+		t.Fatal("expected SafeRemove to reject trailing-slash symlink target")
+	}
+	if err := SafeRemove(realTransient); err != nil {
+		t.Fatalf("SafeRemove on valid transient directory failed: %v", err)
+	}
+}

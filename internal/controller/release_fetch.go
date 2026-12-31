@@ -67,8 +67,8 @@ func (l PackageLimits) Validate() error {
 	if l.Entries <= 0 || l.Entries > maxPackageEntries {
 		return fmt.Errorf("the entry limit must be a positive number, up to %d", maxPackageEntries)
 	}
-	if l.ManifestSize <= 0 || l.ManifestSize > math.MaxInt64/2 {
-		return fmt.Errorf("the manifest limit must be a positive number of bytes, up to %d", int64(math.MaxInt64/2))
+	if l.ManifestSize <= 0 || l.ManifestSize > misc.MaxYAMLDecodedBytes {
+		return fmt.Errorf("the manifest limit must be a positive number of bytes, up to %d", int64(misc.MaxYAMLDecodedBytes))
 	}
 	return nil
 }

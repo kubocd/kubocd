@@ -22,7 +22,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -60,8 +59,8 @@ const (
 	chartAPIVersionV2      = "v2"
 	// DefaultMaxServerPublishedBytes caps cumulative published chart and metadata
 	// bytes across <serverRoot>/hr and <serverRoot>/meta (plus incoming digest) at
-	// 120 MiB inside the default 200Mi works emptyDir, leaving headroom for one
-	// serialized 40 MiB transient package staging directory (160 MiB worst case).
+	// 120 MiB inside the default 200Mi works emptyDir, leaving 80 MiB of reserve
+	// (up to 60 MiB peak transient staging + 20 MiB filesystem/metadata headroom).
 	DefaultMaxServerPublishedBytes int64 = 120 << 20
 )
 
@@ -485,43 +484,18 @@ func (r *ReleaseReconciler) buildVerifiedChartIndex(
 		if errors.Is(err, errChartIndexTooLarge) {
 			return nil, NewReconcileError(err, true, "OCIImage")
 		}
-		return nil, NewReconcileError(fmt.Errorf("unable to encode chart index: %w", err), false, "LocalFS")
+		return nil, NewReconcileError(fmt.Errorf("unable to encode chart index: %w", err), true, "OCIImage")
 	}
 	return indexBytes, nil
 }
 
 var errChartIndexTooLarge = errors.New("generated chart index exceeds maximum allowed size")
 
-type boundedIndexWriter struct {
-	buf   bytes.Buffer
-	limit int64
-}
-
-func (w *boundedIndexWriter) Write(p []byte) (int, error) {
-	if int64(len(p)) > w.limit-int64(w.buf.Len()) {
-		return 0, errChartIndexTooLarge
-	}
-	return w.buf.Write(p)
-}
-
 func marshalBoundedChartIndex(index *chartIndexFile, maxBytes int64) ([]byte, error) {
 	if maxBytes <= 0 {
 		maxBytes = 4 << 20
 	}
-	w := &boundedIndexWriter{limit: maxBytes}
-	enc := json.NewEncoder(w)
-	enc.SetEscapeHTML(false)
-	if err := enc.Encode(index); err != nil {
-		return nil, err
-	}
-	out, err := yaml.JSONToYAML(w.buf.Bytes())
-	if err != nil {
-		return nil, err
-	}
-	if int64(len(out)) > maxBytes {
-		return nil, errChartIndexTooLarge
-	}
-	return out, nil
+	return misc.MarshalYAMLBounded(index, maxBytes, errChartIndexTooLarge)
 }
 
 func (r *ReleaseReconciler) verifyStagedChartArchive(
@@ -576,7 +550,7 @@ func (r *ReleaseReconciler) verifyStagedChartArchive(
 		if capBytes <= 0 {
 			return nil, "", 0, stats, NewReconcileError(errors.New("package chart metadata exceeds cumulative size limit"), true, "OCIImage")
 		}
-		metaLimit = int(capBytes)
+		metaLimit = int(min(capBytes, int64(misc.MaxYAMLDecodedBytes)))
 	}
 	yamlStats, yamlErr := misc.CheckYAMLKeysWithLimit(chartYAML, metaLimit)
 	if yamlErr != nil {

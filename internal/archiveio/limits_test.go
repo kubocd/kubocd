@@ -387,4 +387,13 @@ func TestReadMetadataMultiChunkBoundaryWithoutSpinOrOffByOne(t *testing.T) {
 	if sink.Len() != 0 {
 		t.Fatalf("ExtractExactFile wrote %d unvalidated bytes to dst before archive EOF validation", sink.Len())
 	}
+
+	// Overlong PAX entry path (> MaxPathBytes = 4096) fails fast under default limits,
+	// while valid multi-level paths within MaxPathBytes succeed.
+	defLim := Defaults()
+	overPathRaw := testarchive.Raw(t, testarchive.Entry{
+		Name:   strings.Repeat("a", MaxPathBytes-1) + "/b/c",
+		Format: tar.FormatPAX,
+	})
+	requireLimit(t, scan(t, overPathRaw, &defLim), "archive entry path exceeds 4096 bytes")
 }

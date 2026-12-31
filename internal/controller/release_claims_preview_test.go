@@ -546,4 +546,31 @@ func TestPreviewClaimsNestedPredicateRefsAndOneOfRefs(t *testing.T) {
 	if err := runSchemaPreview(boolContainsPropNamesNestedDefsSchema, `{"disabled":"nope"}`); err == nil {
 		t.Fatal("expected boolean false $ref target into relaxed oneOf to reject announced value")
 	}
+
+	// Non-predicate $ref targeting #/if must receive a stripped partial copy rather than inheriting
+	// the strictly-cloned required fields of #/if, while #/if itself stays strict.
+	const refIntoIfSchema = `{
+		"$schema": "http://json-schema.org/draft-07/schema#",
+		"type": "object",
+		"properties": {
+			"mode": {"type": "string"},
+			"port": {"type": "integer"},
+			"replica": {"$ref": "#/if"}
+		},
+		"if": {
+			"type": "object",
+			"required": ["mode", "secretRef"],
+			"properties": {
+				"mode": {"const": "tls"},
+				"secretRef": {"type": "string"}
+			}
+		},
+		"then": {"properties": {"port": {"minimum": 443}}}
+	}`
+	if err := runSchemaPreview(refIntoIfSchema, `{"replica":{"mode":"tls"},"port":80}`); err != nil {
+		t.Fatalf("partial non-predicate $ref:#/if failed PreviewClaims: %v", err)
+	}
+	if err := runSchemaPreview(refIntoIfSchema, `{"mode":"tls","secretRef":"s","port":80}`); err == nil {
+		t.Fatal("expected strict #/if predicate to enforce then minimum:443 when mode=tls and secretRef are announced")
+	}
 }

@@ -185,17 +185,6 @@ func (s *ChartSource) CopyTreeWithTracker(
 	return s.copyTree(name, "", dst, target, target, preserveLinks, nil, tracker)
 }
 
-func isConfinedRelativeLink(rootTarget, target, link string) bool {
-	if filepath.IsAbs(link) {
-		return false
-	}
-	relTarget, err := filepath.Rel(rootTarget, target)
-	if err != nil || !filepath.IsLocal(relTarget) {
-		return false
-	}
-	return filepath.IsLocal(filepath.Clean(filepath.Join(filepath.Dir(relTarget), link)))
-}
-
 func hasNoPostSegmentParentTraversal(link string) bool {
 	seenNormalSegment := false
 	for _, seg := range strings.Split(filepath.ToSlash(link), "/") {
@@ -214,11 +203,19 @@ func hasNoPostSegmentParentTraversal(link string) bool {
 }
 
 func isSafePreservedSymlink(rootResolved, resolved, rootTarget, target, link string) bool {
-	if !isConfinedRelativeLink(rootTarget, target, link) || !hasNoPostSegmentParentTraversal(link) {
+	if filepath.IsAbs(link) || !hasNoPostSegmentParentTraversal(link) {
+		return false
+	}
+	relTarget, err := filepath.Rel(rootTarget, target)
+	if err != nil || !filepath.IsLocal(relTarget) {
+		return false
+	}
+	dstRel := filepath.Clean(filepath.Join(filepath.Dir(relTarget), link))
+	if !filepath.IsLocal(dstRel) {
 		return false
 	}
 	relResolved, err := filepath.Rel(rootResolved, resolved)
-	return err == nil && filepath.IsLocal(relResolved)
+	return err == nil && filepath.IsLocal(relResolved) && dstRel == relResolved
 }
 
 func (s *ChartSource) copyTree(

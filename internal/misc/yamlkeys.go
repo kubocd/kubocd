@@ -43,6 +43,7 @@ const (
 	maxYAMLDepth         = 64
 	maxYAMLNodes         = 50000
 	maxYAMLDecodedBytes  = 8 << 20
+	MaxYAMLDecodedBytes  = maxYAMLDecodedBytes
 	maxRawYAMLIndicators = maxYAMLNodes * 2
 	yamlNodeByteOverhead = 64
 )

@@ -144,8 +144,11 @@ func (r *Reader) account(h *tar.Header) error {
 	if r.budget.limits.Disabled {
 		return nil
 	}
+	if len(h.Name) > MaxPathBytes {
+		return &limitError{message: fmt.Sprintf("archive entry path exceeds %d bytes", MaxPathBytes)}
+	}
 	name := path.Clean(h.Name)
-	for dir := path.Dir(name); dir != "." && dir != "/" && !r.directories[dir]; dir = path.Dir(dir) {
+	for dir := parentTarDir(name); dir != "." && dir != "/" && !r.directories[dir]; dir = parentTarDir(dir) {
 		if err := r.budget.reserveEntries(1); err != nil {
 			return err
 		}

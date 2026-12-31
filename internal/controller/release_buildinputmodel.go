@@ -397,7 +397,26 @@ func verifyClaimRequirementsOnValues(
 	return "", nil
 }
 
-func bimFilterConnection(ctx context.Context, helper BuildInputModelHelper, consumerNamespace string, connections []*kv1alpha1.Connection, idx int, input *kubopackage.InputRendered, resultCollector *BuildInputModelResult) ReconcileError {
+func bimFilterConnection(
+	ctx context.Context,
+	helper BuildInputModelHelper,
+	consumerNamespace string,
+	connections []*kv1alpha1.Connection,
+	idx int,
+	input *kubopackage.InputRendered,
+	resultCollector *BuildInputModelResult,
+) ReconcileError {
+	if len(connections) > 1 {
+		sorted := make([]*kv1alpha1.Connection, len(connections))
+		copy(sorted, connections)
+		sort.Slice(sorted, func(i, j int) bool {
+			if sorted[i].Namespace != sorted[j].Namespace {
+				return sorted[i].Namespace < sorted[j].Namespace
+			}
+			return sorted[i].Name < sorted[j].Name
+		})
+		connections = sorted
+	}
 	electedConnections := make([]electedConnection, 0, len(connections))
 	possibleConnectionNames := make([]string, 0, len(connections))
 	for _, connection := range connections {

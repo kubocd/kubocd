@@ -175,6 +175,8 @@ func pruneEmptyDefaultLists(m map[string]interface{}) map[string]interface{} {
 const (
 	strictRefDefPrefix  = "__kubocd_strict_ref_"
 	partialRefDefPrefix = "__kubocd_partial_ref_"
+	schemaKeyAnyOf      = "anyOf"
+	schemaKeyOneOf      = "oneOf"
 )
 
 type strictPredicateRewriter struct {
@@ -352,15 +354,21 @@ func stripCompleteness(schema map[string]interface{}, depth int) map[string]inte
 	return partial
 }
 
-func refTraversesRelaxedCombinator(canonRef string) bool {
-	return strings.Contains(canonRef, "/oneOf/") || strings.Contains(canonRef, "/anyOf/")
+func refNeedsPartialCopy(canonRef string) bool {
+	for _, seg := range strings.Split(strings.TrimPrefix(canonRef, "#/"), "/") {
+		switch seg {
+		case schemaKeyOneOf, schemaKeyAnyOf, "if", "not", "propertyNames":
+			return true
+		}
+	}
+	return false
 }
 
 func stripCompletenessNode(schema map[string]interface{}, depth int, rw *strictPredicateRewriter) map[string]interface{} {
 	partial := maps.Clone(schema)
 	if ref, ok := partial["$ref"].(string); ok && rw != nil {
 		if target, canonRef, resolved := resolveLocalJSONPointer(rw.rawRoot, ref); resolved &&
-			refTraversesRelaxedCombinator(canonRef) && !rw.partialInProg[canonRef] {
+			refNeedsPartialCopy(canonRef) && !rw.partialInProg[canonRef] {
 			defName, exists := rw.byPartialRef[canonRef]
 			if !exists {
 				defName = rw.nextDefName(partialRefDefPrefix, &rw.partialRefSeq)
@@ -421,24 +429,24 @@ func stripCompletenessNode(schema map[string]interface{}, depth int, rw *strictP
 	if _, isSlice := partial["allOf"].([]interface{}); isSlice {
 		partial["allOf"] = stripCompletenessSlice(partial["allOf"], depth, rw)
 	}
-	if _, isSlice := partial["anyOf"].([]interface{}); isSlice {
-		partial["anyOf"] = stripCompletenessSlice(partial["anyOf"], depth, rw)
+	if _, isSlice := partial[schemaKeyAnyOf].([]interface{}); isSlice {
+		partial[schemaKeyAnyOf] = stripCompletenessSlice(partial[schemaKeyAnyOf], depth, rw)
 	}
 	// On partial announcements, oneOf exclusivity across incomplete branches is undecidable
 	// once unannounced required fields are omitted, so relax oneOf to anyOf (preserving branch
 	// type/const/enum validation while avoiding false multi-branch rejections).
-	if oneList, isSlice := partial["oneOf"].([]interface{}); isSlice {
-		delete(partial, "oneOf")
+	if oneList, isSlice := partial[schemaKeyOneOf].([]interface{}); isSlice {
+		delete(partial, schemaKeyOneOf)
 		strippedOne := stripCompletenessSlice(oneList, depth, rw)
-		if existingAny, hasAny := partial["anyOf"].([]interface{}); hasAny {
+		if existingAny, hasAny := partial[schemaKeyAnyOf].([]interface{}); hasAny {
 			partial["allOf"] = append(
 				sliceOrNil(partial["allOf"]),
-				map[string]interface{}{"anyOf": existingAny},
-				map[string]interface{}{"anyOf": strippedOne},
+				map[string]interface{}{schemaKeyAnyOf: existingAny},
+				map[string]interface{}{schemaKeyAnyOf: strippedOne},
 			)
-			delete(partial, "anyOf")
+			delete(partial, schemaKeyAnyOf)
 		} else {
-			partial["anyOf"] = strippedOne
+			partial[schemaKeyAnyOf] = strippedOne
 		}
 	}
 	return partial

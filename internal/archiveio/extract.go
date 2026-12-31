@@ -33,6 +33,17 @@ import (
 // MaxPathLevels is the maximum number of directory/file path segments allowed for an archive entry.
 const MaxPathLevels = 32
 
+// MaxPathBytes is the maximum byte length allowed for an archive entry path.
+const MaxPathBytes = 4096
+
+func parentTarDir(clean string) string {
+	idx := strings.LastIndexByte(clean, '/')
+	if idx <= 0 {
+		return "."
+	}
+	return clean[:idx]
+}
+
 // IsLocalEntryName reports whether name is a relative slash path without parent traversal or backslashes.
 func IsLocalEntryName(name string) bool {
 	return filepath.IsLocal(name) && !strings.Contains(name, `\`) && !slices.Contains(strings.Split(name, "/"), "..")
@@ -57,7 +68,7 @@ func validateEntryHeader(header *tar.Header, seenFiles, seenDirs map[string]stru
 		if _, exists := seenFiles[clean]; exists {
 			return "", fmt.Errorf("archive entry %q conflicts with a file", clean)
 		}
-		for dir := path.Dir(clean); dir != "." && dir != "/"; dir = path.Dir(dir) {
+		for dir := parentTarDir(clean); dir != "." && dir != "/"; dir = parentTarDir(dir) {
 			if _, exists := seenFiles[dir]; exists {
 				return "", fmt.Errorf("archive entry %q conflicts with parent file %q", clean, dir)
 			}
@@ -75,7 +86,7 @@ func validateEntryHeader(header *tar.Header, seenFiles, seenDirs map[string]stru
 		if _, exists := seenDirs[clean]; exists {
 			return "", fmt.Errorf("archive entry %q conflicts with a directory", clean)
 		}
-		for dir := path.Dir(clean); dir != "." && dir != "/"; dir = path.Dir(dir) {
+		for dir := parentTarDir(clean); dir != "." && dir != "/"; dir = parentTarDir(dir) {
 			if _, exists := seenFiles[dir]; exists {
 				return "", fmt.Errorf("archive entry %q conflicts with parent file %q", clean, dir)
 			}

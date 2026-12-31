@@ -255,8 +255,8 @@ KuboCD supports two explicit operating modes controlled by `--executionIdentity`
   (including files retained on disk during atomic replacement) plus the incoming publication to stay within
   `--maxServerPublishedBytes`, returning a recoverable `ChartStorageLimit` otherwise. `helm/kubocd-ctrl` derives
   `--maxServerPublishedBytes` automatically as `controller.volumeSize.works` minus `80 MiB` (`120 MiB` / `125829120`
-  bytes for the default `200Mi` `works` `emptyDir`), reserving `40 MiB` for transient staging and `40 MiB` of filesystem
-  headroom to prevent pod eviction, and fails chart rendering when `works` is `80Mi` or smaller or when an explicit
+  bytes for the default `200Mi` `works` `emptyDir`), reserving up to `60 MiB` for peak transient staging (`20 MiB` archive
+  plus `40 MiB` extracted content) and `20 MiB` of filesystem headroom to prevent pod eviction, and fails chart rendering when `works` is `80Mi` or smaller or when an explicit
   `controller.maxServerPublishedBytes` exceeds `works` minus `80 MiB`.
 - **Single-replica chart server default**: Until digest-pinned OCI chart artifacts replace the internal HTTP server,
   `helm/kubocd-ctrl` defaults to `controller.replicaCount: 1` with `strategy: { type: Recreate, rollingUpdate: null }`,

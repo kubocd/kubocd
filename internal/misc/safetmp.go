@@ -42,57 +42,78 @@ func SafeEnsureEmpty(loc string) error {
 
 var transientFlag = ".transient"
 
+func trimNonRootTrailingSeparators(loc string) string {
+	for len(loc) > 1 && os.IsPathSeparator(loc[len(loc)-1]) {
+		loc = loc[:len(loc)-1]
+	}
+	return loc
+}
+
 // ensureLocation() ensure folder exists and is empty
 func ensureLocation(loc string) error {
-	info, err := os.Stat(loc)
+	cleanLoc := trimNonRootTrailingSeparators(loc)
+	info, err := os.Lstat(cleanLoc)
 	if err != nil {
 		if os.IsNotExist(err) {
-			return os.MkdirAll(loc, 0o700)
+			return os.MkdirAll(cleanLoc, 0o700)
 		}
 		return err
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("%s is a symlink, not a folder", loc)
 	}
 	if !info.IsDir() {
 		return fmt.Errorf("%s is a file, not a folder", loc)
 	}
-	// it is an existing folder. Check if empty
-	f, err := os.Open(loc)
+	f, err := os.Open(cleanLoc)
 	if err != nil {
-		return err // Should not occurs, as os.Stat() was ok
+		return err
 	}
 	defer func() {
 		_ = f.Close()
 	}()
-	// read in ONLY one file
 	_, err = f.Readdir(1)
-	// and if the file is EOF... well, the dir is empty.
 	if err == io.EOF {
 		return nil
+	}
+	if err != nil {
+		return err
 	}
 	return fmt.Errorf("folder %s is not empty", loc)
 }
 
 func SafeRemove(loc string) error {
-	_, err := os.Stat(loc)
+	cleanLoc := trimNonRootTrailingSeparators(loc)
+	info, err := os.Lstat(cleanLoc)
 	if err != nil {
 		if os.IsNotExist(err) {
-			return nil //
+			return nil
 		}
 		return err
 	}
-	// Folder exist. Must check if flag is set
-	flag := filepath.Join(loc, transientFlag)
-	_, err = os.Stat(flag)
+	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return fmt.Errorf("unable to remove %s: target is not a real directory", loc)
+	}
+	flag := filepath.Join(cleanLoc, transientFlag)
+	flagInfo, err := os.Lstat(flag)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return fmt.Errorf("unable to remove %s. Missing %s flag", loc, transientFlag)
 		}
 		return err
 	}
-	return os.RemoveAll(loc)
+	if !flagInfo.Mode().IsRegular() {
+		return fmt.Errorf("unable to remove %s. %s flag is not a regular file", loc, transientFlag)
+	}
+	return os.RemoveAll(cleanLoc)
 }
 
 func setTransientFlag(loc string) error {
-	flag := filepath.Join(loc, transientFlag)
+	cleanLoc := trimNonRootTrailingSeparators(loc)
+	flag := filepath.Join(cleanLoc, transientFlag)
+	if info, err := os.Lstat(flag); err == nil && !info.Mode().IsRegular() {
+		return fmt.Errorf("transient flag %s is not a regular file", flag)
+	}
 	f, err := os.OpenFile(flag, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
 	if err != nil {
 		return err

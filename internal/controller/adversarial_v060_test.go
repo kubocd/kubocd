@@ -1237,3 +1237,113 @@ func TestExistingSourceDisallowedRejectsMalformedOCIRepositoryPath(t *testing.T)
 		t.Fatal("expected valid allowed OCI repository path to remain permitted")
 	}
 }
+
+type permutedConnHelper struct {
+	client.Client
+	conns []kv1alpha1.Connection
+}
+
+func (h *permutedConnHelper) FindOutputConnectionsFromRelease(
+	_ context.Context, _ *kv1alpha1.Release,
+) ([]kv1alpha1.Connection, ReconcileError) {
+	return append([]kv1alpha1.Connection(nil), h.conns...), nil
+}
+
+func (h *permutedConnHelper) FindConnectionsFromContract(
+	_ context.Context, _, _ string,
+) ([]kv1alpha1.Connection, ReconcileError) {
+	return append([]kv1alpha1.Connection(nil), h.conns...), nil
+}
+
+func TestBuildInputModelSortsWatchedConnectionsAndChartIndexHandlesC1ControlRunes(t *testing.T) {
+	sch := runtime.NewScheme()
+	_ = kv1alpha1.AddToScheme(sch)
+	cc := &kv1alpha1.ClusterContract{
+		ObjectMeta: metav1.ObjectMeta{Name: "pg-v1", UID: "uid-pg", Generation: 1},
+		Spec: kv1alpha1.ClusterContractSpec{
+			Schema: &apiextensionsv1.JSON{Raw: []byte(`{"type":"object","properties":{"host":{"type":"string"}}}`)},
+		},
+		Status: kv1alpha1.ClusterContractStatus{Phase: kv1alpha1.ContractPhaseReady, ObservedGeneration: 1},
+	}
+	isCtrl := true
+	provRel := &kv1alpha1.Release{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "provider", UID: "uid-prov"},
+	}
+	mkConn := func(name string) kv1alpha1.Connection {
+		return kv1alpha1.Connection{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace:  "apps",
+				Name:       name,
+				Generation: 1,
+				OwnerReferences: []metav1.OwnerReference{{
+					APIVersion: kv1alpha1.GroupVersion.String(),
+					Kind:       "Release",
+					Name:       "provider",
+					UID:        "uid-prov",
+					Controller: &isCtrl,
+				}},
+			},
+			Spec: kv1alpha1.ConnectionSpec{
+				Contract: "pg-v1",
+				Values:   &apiextensionsv1.JSON{Raw: []byte(`{"host":"` + name + `"}`)},
+			},
+			Status: kv1alpha1.ConnectionStatus{
+				Phase:              kv1alpha1.ConnectionPhaseReady,
+				ObservedGeneration: 1,
+				ContractGeneration: 1,
+				ContractUID:        "uid-pg",
+			},
+		}
+	}
+	baseClient := fake.NewClientBuilder().WithScheme(sch).WithObjects(cc, provRel).Build()
+	relInput := &kubopackage.InputRendered{
+		Alias:         "dbs",
+		Contract:      "pg-v1",
+		AllowMultiple: true,
+	}
+	relInput.ReleaseRef.Name = "provider"
+	relInput.ReleaseRef.Namespace = "apps"
+	inputs := []*kubopackage.InputRendered{relInput}
+	fwd, errA := BuildInputModel(context.Background(), &permutedConnHelper{
+		Client: baseClient,
+		conns:  []kv1alpha1.Connection{mkConn("c-alpha"), mkConn("c-beta"), mkConn("c-gamma")},
+	}, "apps", inputs)
+	rev, errB := BuildInputModel(context.Background(), &permutedConnHelper{
+		Client: baseClient,
+		conns:  []kv1alpha1.Connection{mkConn("c-gamma"), mkConn("c-alpha"), mkConn("c-beta")},
+	}, "apps", inputs)
+	if errA != nil || errB != nil {
+		t.Fatalf("BuildInputModel failed: %v / %v", errA, errB)
+	}
+	if fmt.Sprintf("%#v", fwd.WatchedInputConnections) != fmt.Sprintf("%#v", rev.WatchedInputConnections) ||
+		fmt.Sprintf("%#v", fwd.InputListModel) != fmt.Sprintf("%#v", rev.InputListModel) {
+		t.Fatalf("BuildInputModel order depended on cache list order: %+v vs %+v",
+			fwd.WatchedInputConnections, rev.WatchedInputConnections)
+	}
+
+	// marshalBoundedChartIndex safely escapes C1/DEL runes in Chart.yaml annotations
+	// instead of failing yaml.JSONToYAML with retryable LocalFS, and enforces maxBytes.
+	idx := newChartIndexFile()
+	if err := idx.add(&chartMetadata{
+		APIVersion:  "v2",
+		Name:        "demo",
+		Version:     "1.0.0",
+		Annotations: map[string]string{"note": "c1-\u009b-del-\x7f"},
+	}, "demo-1.0.0.tgz", strings.Repeat("a", 64)); err != nil {
+		t.Fatal(err)
+	}
+	encodedIdx, err := marshalBoundedChartIndex(idx, 64<<10)
+	if err != nil || len(encodedIdx) == 0 {
+		t.Fatalf("marshalBoundedChartIndex failed on C1/DEL annotations: %v", err)
+	}
+	if _, err := marshalBoundedChartIndex(idx, 32); !errors.Is(err, errChartIndexTooLarge) {
+		t.Fatalf("expected errChartIndexTooLarge on tight maxBytes, got %v", err)
+	}
+
+	// PackageLimits.Validate caps ManifestSize at misc.MaxYAMLDecodedBytes (8 MiB).
+	overLim := DefaultPackageLimits
+	overLim.ManifestSize = misc.MaxYAMLDecodedBytes + 1
+	if err := overLim.Validate(); err == nil {
+		t.Fatal("expected PackageLimits.Validate to reject ManifestSize > MaxYAMLDecodedBytes")
+	}
+}
