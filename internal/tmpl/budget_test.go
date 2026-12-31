@@ -2121,3 +2121,77 @@ func TestImageRedirectPreparedTargetAndRegexRestartBounds(t *testing.T) {
 		}
 	})
 }
+
+func TestHasAndUniqBoundedSwissTableKeyHashing(t *testing.T) {
+	// 1. Negative: has with a 9-key map needle (> 8 SwissTable group slots) holding a 4.19 MB key
+	// against a 2,500-entry haystack of tiny 9-key maps must hit deterministic ErrLimit promptly
+	// without hashing 10.48 GB of needle keys.
+	t.Run("has 9-key SwissTable large needle vs 2500-item haystack", func(t *testing.T) {
+		src := `{{- $item := dict "0" nil "1" nil "2" nil "3" nil "4" nil "5" nil "6" nil "7" nil "8" nil -}}
+{{- $needle := dict "0" nil "1" nil "2" nil "3" nil "4" nil "5" nil "6" nil "7" nil (repeat 4194000 "a") nil -}}
+{{- $h := list $item -}}
+{{- range until 11 -}}{{- $h = concat $h $h -}}{{- end -}}
+{{- $h = concat $h (slice $h 0 452) -}}
+{{ has $needle $h }}`
+		tt, err := New("", src, "", PackageFunctions(false))
+		if err != nil {
+			t.Fatal(err)
+		}
+		start := time.Now()
+		_, err = NewPackageRenderer().RenderToText(tt, map[string]interface{}{})
+		if !errors.Is(err, ErrLimit) || errors.Is(err, ErrRenderTimeout) {
+			t.Fatalf("expected deterministic ErrLimit on has SwissTable map loop, got %v", err)
+		}
+		if elapsed := time.Since(start); elapsed > 2*time.Second {
+			t.Fatalf("has SwissTable loop took too long (%s)", elapsed)
+		}
+	})
+
+	// 2. Negative/bounded: uniq with 37 distinct tiny 9-key maps followed by a 4.18 MB-key 9-key map
+	// passes the cheaper operand first to reflect.DeepEqual so repeated calls complete promptly.
+	t.Run("uniq 9-key SwissTable cheaper-first ordering", func(t *testing.T) {
+		src := `{{- $items := list -}}
+{{- range $i := until 37 -}}
+{{- $m := dict "0" nil "1" nil "2" nil "3" nil "4" nil "5" nil "6" nil "7" nil (printf "k%d" $i) nil -}}
+{{- $items = append $items $m -}}
+{{- end -}}
+{{- $big := dict "0" nil "1" nil "2" nil "3" nil "4" nil "5" nil "6" nil "7" nil (repeat 4180000 "a") nil -}}
+{{- $items = append $items $big -}}
+{{- $out := list -}}
+{{- range until 7 -}}{{- $out = uniq $items -}}{{- end -}}
+{{ len $out }}`
+		tt, err := New("", src, "", PackageFunctions(false))
+		if err != nil {
+			t.Fatal(err)
+		}
+		start := time.Now()
+		got, err := NewPackageRenderer().RenderToText(tt, map[string]interface{}{})
+		if elapsed := time.Since(start); elapsed > 2*time.Second {
+			t.Fatalf("uniq SwissTable loop took too long (%s)", elapsed)
+		}
+		if err != nil && !errors.Is(err, ErrLimit) {
+			t.Fatalf("unexpected error from uniq SwissTable loop: %v", err)
+		}
+		if err == nil && got != "38" {
+			t.Fatalf("expected 38 unique maps, got %q", got)
+		}
+	})
+
+	// 3. Positive: has, uniq, and deepEqual preserve exact equality semantics across scalar,
+	// 9-key map, and asymmetric-cost nested map operands in both argument orders.
+	t.Run("positive asymmetric-cost has uniq and deepEqual parity", func(t *testing.T) {
+		src := `{{- $bigKey := repeat 16384 "k" -}}
+{{- $small := dict "0" 1 "1" 2 "2" 3 "3" 4 "4" 5 "5" 6 "6" 7 "7" 8 "8" 9 -}}
+{{- $bigA := dict "0" 1 "1" 2 "2" 3 "3" 4 "4" 5 "5" 6 "6" 7 "7" 8 $bigKey 9 -}}
+{{- $bigB := dict "0" 1 "1" 2 "2" 3 "3" 4 "4" 5 "5" 6 "6" 7 "7" 8 $bigKey 9 -}}
+{{ has $bigA (list $small $bigB) }}|{{ has $bigA (list $small) }}|{{ has $small (list $bigA) }}|{{ len (uniq (list $small $bigA $bigB $small)) }}|{{ deepEqual $small $bigA }}|{{ deepEqual $bigA $small }}|{{ deepEqual $bigA $bigB }}`
+		tt, err := New("", src, "", PackageFunctions(false))
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := NewPackageRenderer().RenderToText(tt, map[string]interface{}{})
+		if err != nil || got != "true|false|false|2|false|false|true" {
+			t.Fatalf("positive parity got %q (%v), want true|false|false|2|false|false|true", got, err)
+		}
+	})
+}

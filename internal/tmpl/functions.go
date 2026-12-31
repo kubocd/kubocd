@@ -800,48 +800,25 @@ func packageFuncs(base template.FuncMap, state *PackageState, allowDNS bool) tem
 }
 
 func bindPackageReadOnlyGuardedFuncs(base, funcs template.FuncMap, state *PackageState) {
-	origHas := mustFunc[func(interface{}, interface{}) bool](base, "has")
 	funcs["has"] = func(needle, haystack interface{}) (bool, error) {
-		if err := state.checkDeadline(); err != nil {
-			return false, err
-		}
-		b1, n1, err := checkContainerValueStats("has", needle, 0, 0, maxRenderedText)
-		if err != nil {
-			return false, err
-		}
-		b2, n2, err := checkContainerValueStats("has", haystack, 0, 0, maxRenderedText)
-		if err != nil {
-			return false, err
-		}
-		if err := state.chargeTicks(max(n1+n2, (b1+b2)/4096)); err != nil {
-			return false, err
-		}
-		if haystack == nil {
-			return false, nil
-		}
-		hv := reflect.ValueOf(haystack)
-		if hv.Kind() != reflect.Slice && hv.Kind() != reflect.Array {
-			return false, errors.New("has: haystack must be a list")
-		}
-		return origHas(needle, haystack), nil
+		return hasWithState(state, needle, haystack)
 	}
-	origDeepEqual := mustFunc[func(interface{}, interface{}) bool](base, "deepEqual")
 	funcs["deepEqual"] = func(a, b interface{}) (bool, error) {
 		if err := state.checkDeadline(); err != nil {
 			return false, err
 		}
-		b1, n1, err := checkContainerValueStats("deepEqual", a, 0, 0, maxRenderedText)
+		b1, n1, m1, err := checkContainerValueFullStats("deepEqual", a, maxRenderedText)
 		if err != nil {
 			return false, err
 		}
-		b2, n2, err := checkContainerValueStats("deepEqual", b, 0, 0, maxRenderedText)
+		b2, n2, m2, err := checkContainerValueFullStats("deepEqual", b, maxRenderedText)
 		if err != nil {
 			return false, err
 		}
 		if err := state.chargeTicks(max(n1+n2, (b1+b2)/4096)); err != nil {
 			return false, err
 		}
-		return origDeepEqual(a, b), nil
+		return deepEqualCheaperFirst(a, b, deepEqualCost(b1, n1, m1), deepEqualCost(b2, n2, m2)), nil
 	}
 	funcs["dig"] = func(ps ...interface{}) (interface{}, error) {
 		strBytes := 0
@@ -2132,6 +2109,74 @@ func uniqList(list interface{}) ([]interface{}, error) {
 	return uniqListWithState(nil, list)
 }
 
+func deepEqualCost(bytes, nodes, mapEntries int) int {
+	return max(1, nodes/4+mapEntries/2+bytes/4096)
+}
+
+// deepEqualCheaperFirst passes the lower-cost operand as v1 to reflect.DeepEqual
+// so recursive map iteration and SwissTable key hashing are bounded by min(costA, costB).
+func deepEqualCheaperFirst(a, b interface{}, costA, costB int) bool {
+	if costB < costA {
+		return reflect.DeepEqual(b, a)
+	}
+	return reflect.DeepEqual(a, b)
+}
+
+func hasWithState(state *PackageState, needle, haystack interface{}) (bool, error) {
+	if err := state.checkDeadline(); err != nil {
+		return false, err
+	}
+	b1, n1, m1, err := checkContainerValueFullStats("has", needle, maxRenderedText)
+	if err != nil {
+		return false, err
+	}
+	b2, n2, err := checkContainerValueStats("has", haystack, 0, 0, maxRenderedText)
+	if err != nil {
+		return false, err
+	}
+	if err := state.chargeTicks(max(n1+n2, (b1+b2)/4096)); err != nil {
+		return false, err
+	}
+	if haystack == nil {
+		return false, nil
+	}
+	hv := reflect.ValueOf(haystack)
+	if hv.Kind() != reflect.Slice && hv.Kind() != reflect.Array {
+		return false, errors.New("has: haystack must be a list")
+	}
+	needleScalar := withoutScalar(needle)
+	needleCost := deepEqualCost(b1, n1, m1)
+	for i := 0; i < hv.Len(); i++ {
+		if i&255 == 0 {
+			if err := state.checkDeadline(); err != nil {
+				return false, err
+			}
+		}
+		item := hv.Index(i).Interface()
+		if needleScalar || withoutScalar(item) {
+			if needleScalar && withoutScalar(item) && needle == item {
+				return true, nil
+			}
+			continue
+		}
+		if err := state.checkDeadline(); err != nil {
+			return false, err
+		}
+		ib, in, im, err := checkContainerValueFullStats("has", item, maxRenderedText)
+		if err != nil {
+			return false, err
+		}
+		itemCost := deepEqualCost(ib, in, im)
+		if err := state.chargeTicks(min(needleCost, itemCost)); err != nil {
+			return false, err
+		}
+		if deepEqualCheaperFirst(needle, item, needleCost, itemCost) {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
 func uniqListWithState(pkg *PackageState, list interface{}) ([]interface{}, error) {
 	if err := pkg.checkDeadline(); err != nil {
 		return nil, err
@@ -2180,7 +2225,7 @@ func uniqListWithState(pkg *PackageState, list interface{}) ([]interface{}, erro
 		if err != nil {
 			return nil, err
 		}
-		itemCost := max(1, itemNodes/4+itemMapEntries/2+itemBytes/4096)
+		itemCost := deepEqualCost(itemBytes, itemNodes, itemMapEntries)
 		found := false
 		for j, prev := range complexSeen {
 			if err := pkg.checkDeadline(); err != nil {
@@ -2189,7 +2234,7 @@ func uniqListWithState(pkg *PackageState, list interface{}) ([]interface{}, erro
 			if err := pkg.chargeTicks(min(itemCost, complexCosts[j])); err != nil {
 				return nil, err
 			}
-			if reflect.DeepEqual(item, prev) {
+			if deepEqualCheaperFirst(item, prev, itemCost, complexCosts[j]) {
 				found = true
 				break
 			}

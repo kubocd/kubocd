@@ -43,6 +43,13 @@ func ExtractPackageCharts(manifest, output misc.RootedDir, status *kubopackage.S
 	return ExtractPackageChartsForModules(manifest, output, status, nil, limits...)
 }
 
+func cumulativeContentBudget(contentSize int64) int64 {
+	if contentSize <= math.MaxInt64/4 {
+		return contentSize * 4
+	}
+	return math.MaxInt64
+}
+
 func ExtractPackageChartsForModules(manifest, output misc.RootedDir, status *kubopackage.Status,
 	allowedModules map[string]bool, limits ...*archiveio.Limits) error {
 	if status == nil {
@@ -61,14 +68,7 @@ func ExtractPackageChartsForModules(manifest, output misc.RootedDir, status *kub
 	}
 	var totalBudget, remaining, totalEntries, remainingEntries int64
 	if !base.Disabled {
-		totalBudget = base.ContentSize
-		if totalBudget < 64<<20 {
-			if totalBudget <= math.MaxInt64/4 {
-				totalBudget *= 4
-			} else {
-				totalBudget = math.MaxInt64 / 2
-			}
-		}
+		totalBudget = cumulativeContentBudget(base.ContentSize)
 		remaining = totalBudget
 		totalEntries = min(base.Entries*4, 1048576)
 		if totalEntries < base.Entries {

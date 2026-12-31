@@ -26,6 +26,7 @@ import (
 	"kubocd/internal/archiveio"
 	"kubocd/internal/kubopackage"
 	"kubocd/internal/misc"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -149,4 +150,35 @@ func TestExtractPackageChartsEnforcesModuleCountAndCumulativeBudget(t *testing.T
 			t.Fatalf("expected valid module name to extract cleanly, got %v", err)
 		}
 	})
+}
+
+func TestCumulativeContentBudgetIsMonotonic(t *testing.T) {
+	checkpoints := []struct {
+		in   int64
+		want int64
+	}{
+		{10 * 1024, 40 * 1024},
+		{40 << 20, 160 << 20},
+		{63 << 20, 252 << 20},
+		{64 << 20, 256 << 20},
+		{80 << 20, 320 << 20},
+		{160 << 20, 640 << 20},
+		{math.MaxInt64 / 4, (math.MaxInt64 / 4) * 4},
+		{math.MaxInt64/4 + 1, math.MaxInt64},
+		{math.MaxInt64, math.MaxInt64},
+	}
+	var prev int64
+	for _, tc := range checkpoints {
+		got := cumulativeContentBudget(tc.in)
+		if got != tc.want {
+			t.Fatalf("cumulativeContentBudget(%d) = %d, want %d", tc.in, got, tc.want)
+		}
+		if got < tc.in {
+			t.Fatalf("cumulativeContentBudget(%d) = %d < per-archive input", tc.in, got)
+		}
+		if got < prev {
+			t.Fatalf("non-monotonic cumulativeContentBudget at %d: got %d < previous %d", tc.in, got, prev)
+		}
+		prev = got
+	}
 }
