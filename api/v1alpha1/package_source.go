@@ -362,47 +362,84 @@ func lowercaseASCII(s string) string {
 	return b.String()
 }
 
-// MatchOCIRedirectPrefix matches oldPrefix against ref on OCI registry,
-// repository, tag, or digest segment boundaries using HTTPS default port (:443)
-// canonicalization. When matched, suffix is the unconsumed remainder of the
-// scheme-stripped ref.
-func MatchOCIRedirectPrefix(ref, oldPrefix string) (matched bool, suffix string) {
-	return MatchOCIRedirectPrefixForTransport(ref, oldPrefix, false)
+// PreparedOCIRedirectTarget holds the precomputed normalized and transport-aware
+// canonicalized host forms of an OCI reference so matching it against a table of
+// redirect rules runs in O(|oldPrefix|) per entry with zero per-entry re-scanning
+// or heap allocation on the target reference host.
+type PreparedOCIRedirectTarget struct {
+	cleanRef              string
+	refAfterSlash         string
+	refHasSlash           bool
+	insecure              bool
+	refImplicitPlainHTTP  bool
+	canonRefDefaultPort   string
+	canonRefNoDefaultPort string
 }
 
-// MatchOCIRedirectPrefixForTransport matches oldPrefix against ref on OCI registry,
-// repository, tag, or digest segment boundaries, canonicalizing the registry host
-// for the effective transport (default port :80 when insecure, :443 otherwise).
-func MatchOCIRedirectPrefixForTransport(ref, oldPrefix string, insecure bool) (matched bool, suffix string) {
+// PrepareOCIRedirectTarget precomputes host normalization and transport-aware
+// canonicalization for ref once before matching multiple redirect prefixes.
+func PrepareOCIRedirectTarget(ref string, insecure bool) PreparedOCIRedirectTarget {
 	cleanRef := StripOCIScheme(ref)
-	cleanPrefix := StripOCIScheme(oldPrefix)
-	if cleanPrefix == "" {
-		return true, cleanRef
-	}
-	prefixHost, afterSlash, hasSlash := strings.Cut(cleanPrefix, "/")
 	refHost, refAfterSlash, refHasSlash := strings.Cut(cleanRef, "/")
-	normPrefixHost := normalizeEmittedOCIHost(prefixHost)
 	normRefHost := normalizeEmittedOCIHost(refHost)
 	defaultPort := "443"
+	refImplicit := false
 	if insecure {
 		defaultPort = "80"
-	} else if hasImplicitPlainHTTPInFluxHost(normPrefixHost) || hasImplicitPlainHTTPInFluxHost(normRefHost) {
-		defaultPort = ""
+	} else {
+		refImplicit = hasImplicitPlainHTTPInFluxHost(normRefHost)
 	}
-	if canonicalOCIHostWithOptions(normRefHost, defaultPort, !insecure) != canonicalOCIHostWithOptions(normPrefixHost, defaultPort, !insecure) {
+	canonNoDefault := canonicalOCIHostWithOptions(normRefHost, "", !insecure)
+	canonDefault := canonNoDefault
+	if insecure || !refImplicit {
+		canonDefault = canonicalOCIHostWithOptions(normRefHost, defaultPort, !insecure)
+	}
+	return PreparedOCIRedirectTarget{
+		cleanRef:              cleanRef,
+		refAfterSlash:         refAfterSlash,
+		refHasSlash:           refHasSlash,
+		insecure:              insecure,
+		refImplicitPlainHTTP:  refImplicit,
+		canonRefDefaultPort:   canonDefault,
+		canonRefNoDefaultPort: canonNoDefault,
+	}
+}
+
+// MatchPrefix matches oldPrefix against the prepared target reference on OCI
+// registry, repository, tag, or digest segment boundaries.
+func (t PreparedOCIRedirectTarget) MatchPrefix(oldPrefix string) (matched bool, suffix string) {
+	cleanPrefix := StripOCIScheme(oldPrefix)
+	if cleanPrefix == "" {
+		return true, t.cleanRef
+	}
+	prefixHost, afterSlash, hasSlash := strings.Cut(cleanPrefix, "/")
+	normPrefixHost := normalizeEmittedOCIHost(prefixHost)
+	defaultPort := "443"
+	canonRef := t.canonRefDefaultPort
+	if t.insecure {
+		defaultPort = "80"
+	} else if t.refImplicitPlainHTTP || hasImplicitPlainHTTPInFluxHost(normPrefixHost) {
+		defaultPort = ""
+		canonRef = t.canonRefNoDefaultPort
+	}
+	if canonRef != canonicalOCIHostWithOptions(normPrefixHost, defaultPort, !t.insecure) {
 		return false, ""
 	}
 	if hasSlash {
-		if !refHasSlash || !strings.HasPrefix(refAfterSlash, afterSlash) {
+		if !t.refHasSlash || !strings.HasPrefix(t.refAfterSlash, afterSlash) {
 			return false, ""
 		}
-		suffix = refAfterSlash[len(afterSlash):]
+		suffix = t.refAfterSlash[len(afterSlash):]
 	} else {
-		if !refHasSlash {
+		if !t.refHasSlash {
 			return true, ""
 		}
-		suffix = "/" + refAfterSlash
+		suffix = "/" + t.refAfterSlash
 	}
+	return matchOCIRedirectSuffix(cleanPrefix, afterSlash, suffix, hasSlash)
+}
+
+func matchOCIRedirectSuffix(cleanPrefix, afterSlash, suffix string, hasSlash bool) (bool, string) {
 	if suffix == "" {
 		return true, ""
 	}
@@ -438,6 +475,21 @@ func MatchOCIRedirectPrefixForTransport(ref, oldPrefix string, insecure bool) (m
 		return true, suffix
 	}
 	return false, ""
+}
+
+// MatchOCIRedirectPrefix matches oldPrefix against ref on OCI registry,
+// repository, tag, or digest segment boundaries using HTTPS default port (:443)
+// canonicalization. When matched, suffix is the unconsumed remainder of the
+// scheme-stripped ref.
+func MatchOCIRedirectPrefix(ref, oldPrefix string) (matched bool, suffix string) {
+	return MatchOCIRedirectPrefixForTransport(ref, oldPrefix, false)
+}
+
+// MatchOCIRedirectPrefixForTransport matches oldPrefix against ref on OCI registry,
+// repository, tag, or digest segment boundaries, canonicalizing the registry host
+// for the effective transport (default port :80 when insecure, :443 otherwise).
+func MatchOCIRedirectPrefixForTransport(ref, oldPrefix string, insecure bool) (matched bool, suffix string) {
+	return PrepareOCIRedirectTarget(ref, insecure).MatchPrefix(oldPrefix)
 }
 
 // ApplyOCIRedirectPrefix joins a scheme-stripped newPrefix and the suffix returned

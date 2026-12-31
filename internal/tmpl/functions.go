@@ -2417,9 +2417,17 @@ func regexBudgetParams(metrics misc.RegexMetrics) (workLimit, tickDivisor int) {
 	return maxRegexWorkUnits, regexWorkTicksDivisor
 }
 
+func effectiveRegexPasses(metrics misc.RegexMetrics, passes int) int {
+	if passes > 1 && metrics.HasUnboundedRestartRisk {
+		return passes
+	}
+	return 1
+}
+
 func checkRegexWorkBudget(name string, patternLen, subjectLen int, metrics misc.RegexMetrics, passes int, state *PackageState) error {
 	workLimit, tickDivisor := regexBudgetParams(metrics)
-	if metrics.Insts > 0 && subjectLen > workLimit/metrics.Insts {
+	effPasses := effectiveRegexPasses(metrics, passes)
+	if metrics.Insts > 0 && subjectLen > (workLimit/effPasses)/metrics.Insts {
 		return &limitError{msg: fmt.Sprintf("%s: input and pattern complexity exceed execution limit", name)}
 	}
 	if state != nil {
@@ -2478,7 +2486,7 @@ func regexReplaceAllWithState(state *PackageState, pattern, source, replacement 
 		return "", err
 	}
 	workLimit, tickDivisor := regexBudgetParams(metrics)
-	workUsed := len(source) * metrics.Insts
+	workUsed := len(source) * metrics.Insts * effectiveRegexPasses(metrics, passes)
 	expansion, matched, matches := 0, 0, 0
 	defer func() {
 		if r := recover(); r != nil {
@@ -2492,7 +2500,11 @@ func regexReplaceAllWithState(state *PackageState, pattern, source, replacement 
 	}()
 	firstPass := re.ReplaceAllStringFunc(source, func(match string) string {
 		matches++
-		if matches&63 == 0 {
+		if matches == 1 {
+			if dlErr := state.checkDeadline(); dlErr != nil {
+				panic(regexAbortError{err: dlErr})
+			}
+		} else if matches&15 == 0 {
 			if tickErr := state.chargeTicks(1); tickErr != nil {
 				panic(regexAbortError{err: tickErr})
 			}
@@ -3425,10 +3437,16 @@ func applyMatchedImageRedirect(
 func imageRedirectWithLimit(
 	url string, scope map[string]interface{}, limit int, rel *ReleaseState, pkg *PackageState,
 ) (map[string]interface{}, error) {
+	if err := pkg.checkDeadline(); err != nil {
+		return nil, err
+	}
 	if len(url) > limit {
 		return nil, textResultLimitFor("imageRedirect", limit)
 	}
-	if err := rel.chargeAlloc("imageRedirect", len(url)+256); err != nil {
+	if err := rel.chargeScan("imageRedirect", len(url)); err != nil {
+		return nil, err
+	}
+	if err := rel.chargeAlloc("imageRedirect", len(url)*2+256); err != nil {
 		return nil, err
 	}
 	table, ok := scope[ImageRedirectsKey].([]interface{})
@@ -3442,6 +3460,7 @@ func imageRedirectWithLimit(
 		return nil, err
 	}
 	cleanURL := v1alpha1.LowercaseOCIHost(url)
+	preparedURL := v1alpha1.PrepareOCIRedirectTarget(cleanURL, false)
 	newURL := cleanURL
 	var imagePullSecrets []string
 	imagePullPolicy := ""
@@ -3470,7 +3489,7 @@ func imageRedirectWithLimit(
 			}
 			scannedBytes = 0
 		}
-		matched, suffix := v1alpha1.MatchOCIRedirectPrefix(cleanURL, oldPrefix)
+		matched, suffix := preparedURL.MatchPrefix(oldPrefix)
 		if !matched {
 			continue
 		}

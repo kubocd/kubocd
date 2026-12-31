@@ -1986,3 +1986,84 @@ func TestTier2MapRangeAndFormatSortTickAccounting(t *testing.T) {
 		}
 	})
 }
+
+func TestImageRedirectPreparedTargetAndRegexRestartBounds(t *testing.T) {
+	// 1. imageRedirect with a 1 MiB (Tier 1) or 4 MiB (Tier 2) non-slash URL against 10,000
+	// mismatching entries must NOT re-scan or allocate url on every entry (completes in <1s).
+	entries := make([]interface{}, maxContainerEntries)
+	for i := range entries {
+		entries[i] = map[string]interface{}{"oldPrefix": "b"}
+	}
+	scope := map[string]interface{}{ImageRedirectsKey: entries}
+
+	t.Run("Tier 1 imageRedirect 1MiB non-slash URL x 10000 entries", func(t *testing.T) {
+		ttRel, err := New("", `{{ (imageRedirect (print "a:" (repeat 1048570 "9")) .).url }}`, "", ReleaseFunctions())
+		if err != nil {
+			t.Fatal(err)
+		}
+		start := time.Now()
+		_, err = ttRel.RenderToText(scope)
+		if err == nil || !strings.Contains(err.Error(), "image reference is invalid") {
+			t.Fatalf("expected fast invalid image error, got %v", err)
+		}
+		if elapsed := time.Since(start); elapsed > 2*time.Second {
+			t.Fatalf("Tier 1 imageRedirect took too long (%s), quadratic host scan leaked", elapsed)
+		}
+	})
+
+	t.Run("Tier 2 imageRedirect 4MiB non-slash URL x 10000 entries", func(t *testing.T) {
+		ttPkg, err := New("", `{{ (imageRedirect (print "a:" (repeat 4194300 "9")) .).url }}`, "", PackageFunctions(false))
+		if err != nil {
+			t.Fatal(err)
+		}
+		start := time.Now()
+		_, err = NewPackageRenderer().RenderToText(ttPkg, scope)
+		if err == nil || !strings.Contains(err.Error(), "image reference is invalid") {
+			t.Fatalf("expected fast invalid image error, got %v", err)
+		}
+		if elapsed := time.Since(start); elapsed > 2*time.Second {
+			t.Fatalf("Tier 2 imageRedirect took too long (%s), quadratic host scan leaked", elapsed)
+		}
+	})
+
+	// 2. regexReplaceAll O(N^2) leftmost-first restart traps (top-level multi-step +, *, {1,},
+	// multi-rune literal, nested repeat, and $0 two-pass) hit deterministic ErrLimit promptly.
+	longTailSrc := strings.Repeat("xxabya", 63) + strings.Repeat("a", 3_999_000)
+	mediumTrapSrc := strings.Repeat("xxabya", 40_000)
+	charClassParitySrc := strings.Repeat("xxaxaya", 30_000)
+	literalOverBudgetSrc := strings.Repeat("a", 400_000)
+	for name, tc := range map[string]struct {
+		pat  string
+		src  string
+		repl string
+	}{
+		"top_level_plus_4mb":         {`x(?:..)+?y`, longTailSrc, "z"},
+		"top_level_plus_240kb":       {`x(?:..)+?y`, mediumTrapSrc, "z"},
+		"top_level_plus_dollars":     {`x(?:..)+?y`, strings.Repeat("xxabya", 20_000), "$0"},
+		"top_level_charclass_parity": {`x(?:[ax][ax])+?y`, charClassParitySrc, "z"},
+		"top_level_literal_parity":   {`x(?:aa)+?y`, literalOverBudgetSrc, "z"},
+		"top_level_repeat_min1":      {`x(?:..){1,}?y`, mediumTrapSrc, "z"},
+		"top_level_star":             {`x(?:..)*?y`, mediumTrapSrc, "z"},
+		"nested_plus_group":          {`(?:x(?:..)+?y)+`, mediumTrapSrc, "z"},
+		"bounded_repeat_group":       {`(?:x(?:..)+?y){1,2}`, mediumTrapSrc, "z"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			tt, err := New("", `{{ regexReplaceAll .pat .subj .repl }}`, "", PackageFunctions(false))
+			if err != nil {
+				t.Fatal(err)
+			}
+			start := time.Now()
+			_, err = NewPackageRenderer().RenderToText(tt, map[string]interface{}{
+				"pat":  tc.pat,
+				"subj": tc.src,
+				"repl": tc.repl,
+			})
+			if !errors.Is(err, ErrLimit) || errors.Is(err, ErrRenderTimeout) {
+				t.Fatalf("%s: expected deterministic ErrLimit (not timeout), got %v", name, err)
+			}
+			if elapsed := time.Since(start); elapsed > 2*time.Second {
+				t.Fatalf("%s: took too long (%s)", name, elapsed)
+			}
+		})
+	}
+}

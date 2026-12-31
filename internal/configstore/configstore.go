@@ -219,14 +219,23 @@ func (cfg *configuration) GetPackageRedirect(oldUrl string) (packageRedirectSpec
 // change (redirect.Insecure != insecure), the target transport must also match so
 // an explicit :443 or :80 port is never silently folded into the opposite protocol.
 func (cfg *configuration) GetPackageRedirectForTransport(oldUrl string, insecure bool) (packageRedirectSpec *v1alpha1.PackageRedirectSpec, newUrl string) {
+	prepared := v1alpha1.PrepareOCIRedirectTarget(oldUrl, insecure)
+	var (
+		oppPrepared    v1alpha1.PreparedOCIRedirectTarget
+		oppPreparedSet bool
+	)
 	for _, redirect := range cfg.packageRedirects {
-		matched, suffix := v1alpha1.MatchOCIRedirectPrefixForTransport(oldUrl, redirect.OldPrefix, insecure)
+		matched, suffix := prepared.MatchPrefix(redirect.OldPrefix)
 		if !matched {
 			continue
 		}
 		if redirect.NewPrefix == "" {
 			if redirect.Insecure != insecure {
-				if targetMatched, _ := v1alpha1.MatchOCIRedirectPrefixForTransport(oldUrl, redirect.OldPrefix, redirect.Insecure); !targetMatched {
+				if !oppPreparedSet {
+					oppPrepared = v1alpha1.PrepareOCIRedirectTarget(oldUrl, redirect.Insecure)
+					oppPreparedSet = true
+				}
+				if targetMatched, _ := oppPrepared.MatchPrefix(redirect.OldPrefix); !targetMatched {
 					continue
 				}
 			}

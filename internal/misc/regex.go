@@ -546,7 +546,9 @@ func isSimpleRegexAtom(re *syntax.Regexp) bool {
 		return true
 	}
 	switch re.Op {
-	case syntax.OpLiteral, syntax.OpCharClass, syntax.OpAnyChar, syntax.OpAnyCharNotNL:
+	case syntax.OpLiteral:
+		return len(re.Rune) <= 1
+	case syntax.OpCharClass, syntax.OpAnyChar, syntax.OpAnyCharNotNL:
 		return true
 	case syntax.OpCapture:
 		return len(re.Sub) == 1 && isSimpleRegexAtom(re.Sub[0])
@@ -555,45 +557,61 @@ func isSimpleRegexAtom(re *syntax.Regexp) bool {
 	}
 }
 
-// analyzeRegexRestartRisk inspects the unsimplified AST for alternation or
-// optional/star branches and for unbounded quantifiers nested inside them,
-// which can cause repeated ReplaceAll leftmost-first restarts to scan O(N^2).
+// analyzeRegexRestartRisk inspects the unsimplified AST for alternation,
+// optional/repetition back-edges, multi-step quantifier bodies, or multiple
+// unbounded quantifiers that can cause repeated ReplaceAll leftmost-first
+// restarts to scan O(N^2).
 func analyzeRegexRestartRisk(re *syntax.Regexp, inBranchOrOpt bool) (hasBranchOrOpt, hasUnboundedRisk bool) {
+	b, u, unboundedCount := walkRegexRestartRisk(re, inBranchOrOpt)
+	if unboundedCount >= 2 {
+		b = true
+		u = true
+	}
+	return b, u
+}
+
+func walkRegexRestartRisk(re *syntax.Regexp, inBranchOrOpt bool) (hasBranchOrOpt, hasUnboundedRisk bool, unboundedCount int) {
 	if re == nil {
-		return false, false
+		return false, false, 0
 	}
 	nextBranch := inBranchOrOpt
+	nonSimpleSub := len(re.Sub) > 0 && !isSimpleRegexAtom(re.Sub[0])
 	switch re.Op {
 	case syntax.OpAlternate, syntax.OpQuest:
 		hasBranchOrOpt = true
 		nextBranch = true
 	case syntax.OpRepeat:
-		if re.Min == 0 {
-			hasBranchOrOpt = true
+		if re.Min == 0 || re.Max < 0 || re.Max > re.Min {
 			nextBranch = true
 		}
-		if inBranchOrOpt && re.Max < 0 {
-			hasUnboundedRisk = true
-		}
-	case syntax.OpStar:
-		if inBranchOrOpt {
-			hasUnboundedRisk = true
-		}
-		if len(re.Sub) > 0 && !isSimpleRegexAtom(re.Sub[0]) {
+		if re.Min == 0 || re.Max > re.Min || nonSimpleSub {
 			hasBranchOrOpt = true
 		}
+		if re.Max < 0 {
+			unboundedCount++
+			if inBranchOrOpt || nonSimpleSub {
+				hasBranchOrOpt = true
+				hasUnboundedRisk = true
+			}
+		}
+	case syntax.OpStar, syntax.OpPlus:
+		unboundedCount++
 		nextBranch = true
-	case syntax.OpPlus:
-		if inBranchOrOpt {
+		if re.Op == syntax.OpStar || nonSimpleSub {
+			hasBranchOrOpt = true
+		}
+		if inBranchOrOpt || nonSimpleSub {
+			hasBranchOrOpt = true
 			hasUnboundedRisk = true
 		}
 	}
 	for _, sub := range re.Sub {
-		b, u := analyzeRegexRestartRisk(sub, nextBranch)
+		b, u, c := walkRegexRestartRisk(sub, nextBranch)
 		hasBranchOrOpt = hasBranchOrOpt || b
 		hasUnboundedRisk = hasUnboundedRisk || u
+		unboundedCount += c
 	}
-	return hasBranchOrOpt, hasUnboundedRisk
+	return hasBranchOrOpt, hasUnboundedRisk, unboundedCount
 }
 
 func isPerlClassEscape(b byte) bool {

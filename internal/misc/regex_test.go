@@ -94,3 +94,41 @@ func TestValidateSafePathSegmentUnified(t *testing.T) {
 		t.Fatalf("PrepareOutput(254-char name) = %v, want trusted parent error", err)
 	}
 }
+
+func TestAnalyzeRegexRestartRiskClasses(t *testing.T) {
+	for _, risky := range []string{
+		`x(?:..)+?y`,
+		`x(?:aa)+?y`,
+		`x((..))+?y`,
+		`x(?:..){1,}?y`,
+		`x(?:..)*?y`,
+		`(?:x.+?y)+`,
+		`(?:x.+?y){1,2}`,
+		`x[a-z]+y[a-z]+`,
+	} {
+		m, err := ValidateBoundedRegexMetrics("test", risky, DefaultMaxRegexPatternLen, DefaultMaxRegexProgInst)
+		if err != nil {
+			t.Fatalf("ValidateBoundedRegexMetrics(%q) failed: %v", risky, err)
+		}
+		if !m.HasUnboundedRestartRisk || !m.HasBranchOrOptional {
+			t.Errorf("ValidateBoundedRegexMetrics(%q) = %+v, want HasUnboundedRestartRisk && HasBranchOrOptional", risky, m)
+		}
+	}
+
+	for _, simple := range []string{
+		` `,
+		`\s+`,
+		`[0-9]+`,
+		`([a-z]+)`,
+		`(?s)^.*$`,
+		`^[0-9a-f]{128}$`,
+	} {
+		m, err := ValidateBoundedRegexMetrics("test", simple, DefaultMaxRegexPatternLen, DefaultMaxRegexProgInst)
+		if err != nil {
+			t.Fatalf("ValidateBoundedRegexMetrics(%q) failed: %v", simple, err)
+		}
+		if m.HasUnboundedRestartRisk {
+			t.Errorf("ValidateBoundedRegexMetrics(%q) unexpectedly flagged HasUnboundedRestartRisk: %+v", simple, m)
+		}
+	}
+}
