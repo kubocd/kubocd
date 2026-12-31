@@ -948,3 +948,229 @@ modules:
 			gotDemo.Status.Phase, gotDemo.Status.WatchedInputConnections)
 	}
 }
+
+func TestWave3OptionalParentClaimAndStaticValidation(t *testing.T) {
+	// 1. Optional parent object containing a required claim succeeds when parent is omitted,
+	// and fails when parent object is explicitly provided without its required claim child.
+	const optClaimPkg = `
+apiVersion: v1alpha1
+name: app
+tag: 0.1.0
+schema:
+  parameters:
+    properties:
+      externalAuth:
+        type: object
+        properties:
+          oidc:
+            type: claim
+            required: true
+            contract: oidc-provider
+modules:
+  - name: main
+    source:
+      helmRepository:
+        url: https://example.com/charts
+        chart: demo
+        version: 1.0.0
+`
+	bed := newReleaseTestbed(t, optClaimPkg, `{}`, "", withConnectionsGate)
+	if _, err := bed.reconciler.Reconcile(context.Background(), ctrl.Request{
+		NamespacedName: types.NamespacedName{Namespace: "apps", Name: "demo"},
+	}); err != nil {
+		t.Fatalf("omitted optional parent containing required claim failed Reconcile: %v", err)
+	}
+	gotRel := &kv1alpha1.Release{}
+	if err := bed.client.Get(context.Background(), types.NamespacedName{Namespace: "apps", Name: "demo"}, gotRel); err != nil {
+		t.Fatal(err)
+	}
+	if gotRel.Status.Phase == kv1alpha1.ReleasePhaseError {
+		t.Fatalf("omitted optional parent should not enter ERROR, got msg=%q", gotRel.Status.Message)
+	}
+	// Present empty parent object must require the child claim.
+	bedPresent := newReleaseTestbed(t, optClaimPkg, `{"externalAuth":{}}`, "", withConnectionsGate)
+	if _, err := bedPresent.reconciler.Reconcile(context.Background(), ctrl.Request{
+		NamespacedName: types.NamespacedName{Namespace: "apps", Name: "demo"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := bedPresent.client.Get(context.Background(), types.NamespacedName{Namespace: "apps", Name: "demo"}, gotRel); err != nil {
+		t.Fatal(err)
+	}
+	if gotRel.Status.Phase != kv1alpha1.ReleasePhaseError {
+		t.Fatalf("expected ERROR when externalAuth={} omits required child claim, got phase=%s", gotRel.Status.Phase)
+	}
+
+	// 2. ValidateReleaseSpecStatic enforces role syntax and disabled moduleOverrides specPatch bounds offline.
+	badRoleRel := &kv1alpha1.Release{
+		Spec: kv1alpha1.ReleaseSpec{Roles: []string{""}},
+	}
+	if rerr := ValidateReleaseSpecStatic(badRoleRel); rerr == nil || rerr.GetEventReason() != "InvalidRoles" {
+		t.Fatalf("expected InvalidRoles from ValidateReleaseSpecStatic, got %v", rerr)
+	}
+	bigPatchRel := &kv1alpha1.Release{
+		Spec: kv1alpha1.ReleaseSpec{
+			ModuleOverrides: []kv1alpha1.ModuleOverrideSpec{{
+				Module:    "disabled-mod",
+				SpecPatch: &apiextensionsv1.JSON{Raw: []byte(`{"x":"` + strings.Repeat("a", MaxSpecPatchRawBytes) + `"}`)},
+			}},
+		},
+	}
+	if rerr := ValidateReleaseSpecStatic(bigPatchRel); rerr == nil || rerr.GetEventReason() != "InvalidSpecPatch" {
+		t.Fatalf("expected InvalidSpecPatch on oversized disabled moduleOverride, got %v", rerr)
+	}
+}
+
+func TestWave3SteadyReadyPruneFailSafeAndWrongContractWatch(t *testing.T) {
+	// 1. pruneOrphanedPublishedDirs preserves BOTH hr/<ns>/<rel> and meta/<ns>/<rel> on transient API errors.
+	srvRoot := t.TempDir()
+	hrPath := filepath.Join(srvRoot, "hr", "apps", "demo", "deadbeef")
+	metaPath := filepath.Join(srvRoot, "meta", "apps", "demo")
+	if err := os.MkdirAll(hrPath, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(metaPath, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(metaPath, ".transient"), []byte("1"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	errScheme := runtime.NewScheme()
+	_ = kv1alpha1.AddToScheme(errScheme)
+	transientClient := fake.NewClientBuilder().WithScheme(errScheme).WithInterceptorFuncs(interceptor.Funcs{
+		Get: func(_ context.Context, _ client.WithWatch, _ client.ObjectKey, _ client.Object, _ ...client.GetOption) error {
+			return apierrors.NewServiceUnavailable("apiserver temporarily unavailable")
+		},
+	}).Build()
+	rec := &ReleaseReconciler{Client: transientClient, APIReader: transientClient, ServerRoot: srvRoot}
+	if rec.pruneOrphanedPublishedDirs() {
+		t.Fatal("pruneOrphanedPublishedDirs reported removal during transient API error")
+	}
+	for _, p := range []string{hrPath, filepath.Join(metaPath, ".transient")} {
+		if _, err := os.Stat(p); err != nil {
+			t.Fatalf("expected %s to survive transient API error: %v", p, err)
+		}
+	}
+
+	// 2. isSteadyReadyRevision avoids uncached HelmRelease APIReader.List on steady READY reconciles
+	// and issues APIReader.List when the OCI revision advances.
+	var uncachedHRLists atomic.Int32
+	listScheme := runtime.NewScheme()
+	_ = kv1alpha1.AddToScheme(listScheme)
+	_ = fluxv2.AddToScheme(listScheme)
+	baseClient := fake.NewClientBuilder().WithScheme(listScheme).Build()
+	countingReader := interceptor.NewClient(baseClient, interceptor.Funcs{
+		List: func(ctx context.Context, cl client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+			if _, ok := list.(*fluxv2.HelmReleaseList); ok {
+				uncachedHRLists.Add(1)
+			}
+			return cl.List(ctx, list, opts...)
+		},
+	})
+	hrRec := &ReleaseReconciler{Client: baseClient, APIReader: countingReader}
+	steadyOp := &releaseOperation{
+		ctx:                  context.Background(),
+		hasEvaluatedRevision: true,
+		steadyReadyRevision:  true,
+		pckContainer:         &kubopackage.PckContainer{},
+		release: &kv1alpha1.Release{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "demo", Generation: 3},
+			Status:     kv1alpha1.ReleaseStatus{Phase: kv1alpha1.ReleasePhaseReady, ObservedGeneration: 3},
+		},
+	}
+	if _, rerr := hrRec.deleteOrphanHelmReleases(steadyOp, map[string]struct{}{}); rerr != nil {
+		t.Fatalf("steady deleteOrphanHelmReleases failed: %v", rerr)
+	}
+	if got := uncachedHRLists.Load(); got != 0 {
+		t.Fatalf("steady READY reconcile issued %d uncached HelmRelease LISTs, want 0", got)
+	}
+	advancingOp := *steadyOp
+	advancingOp.steadyReadyRevision = false
+	if _, rerr := hrRec.deleteOrphanHelmReleases(&advancingOp, map[string]struct{}{}); rerr != nil {
+		t.Fatalf("advancing deleteOrphanHelmReleases failed: %v", rerr)
+	}
+	if got := uncachedHRLists.Load(); got != 1 {
+		t.Fatalf("revision-advancing reconcile issued %d uncached HelmRelease LISTs, want 1", got)
+	}
+
+	// 3. Wrong-contract ConnectionRef still records WatchedInputConnections so fixing the Connection wakes Release.
+	const wrongContractPkg = `
+apiVersion: v1alpha1
+name: app
+tag: 0.1.0
+schema:
+  parameters:
+    properties:
+      db:
+        type: connectionRef
+        contract: pg-expected
+modules:
+  - name: main
+    source:
+      helmRepository:
+        url: https://example.com/charts
+        chart: demo
+        version: 1.0.0
+`
+	bedWrong := newReleaseTestbed(t, wrongContractPkg, `{"db":"conn-wrong"}`, "", withConnectionsGate)
+	for _, cname := range []string{"pg-expected", "pg-other"} {
+		cc := &kv1alpha1.ClusterContract{
+			ObjectMeta: metav1.ObjectMeta{Name: cname, Generation: 1, UID: types.UID("uid-" + cname)},
+			Status:     kv1alpha1.ClusterContractStatus{Phase: kv1alpha1.ContractPhaseReady, ObservedGeneration: 1},
+		}
+		if err := bedWrong.client.Create(context.Background(), cc); err != nil {
+			t.Fatal(err)
+		}
+	}
+	wrongConn := &kv1alpha1.Connection{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "conn-wrong", Generation: 1},
+		Spec:       kv1alpha1.ConnectionSpec{Contract: "pg-other"},
+	}
+	if err := bedWrong.client.Create(context.Background(), wrongConn); err != nil {
+		t.Fatal(err)
+	}
+	wrongConn.Status = kv1alpha1.ConnectionStatus{
+		Phase:              kv1alpha1.ConnectionPhaseReady,
+		ObservedGeneration: 1,
+		ContractKind:       kv1alpha1.KindClusterContract,
+		ContractGeneration: 1,
+		ContractUID:        types.UID("uid-pg-other"),
+	}
+	if err := bedWrong.client.Status().Update(context.Background(), wrongConn); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := bedWrong.reconciler.Reconcile(context.Background(), ctrl.Request{
+		NamespacedName: types.NamespacedName{Namespace: "apps", Name: "demo"},
+	}); err == nil {
+		t.Fatal("expected contract mismatch error from Reconcile")
+	}
+	gotRel := &kv1alpha1.Release{}
+	if err := bedWrong.client.Get(context.Background(), types.NamespacedName{Namespace: "apps", Name: "demo"}, gotRel); err != nil {
+		t.Fatal(err)
+	}
+	foundWatch := false
+	for _, w := range gotRel.Status.WatchedInputConnections {
+		if w.Kind == kv1alpha1.KindConnection && w.Namespace == "apps" && w.Name == "conn-wrong" {
+			foundWatch = true
+		}
+	}
+	if !foundWatch {
+		t.Fatalf("expected WatchedInputConnections to retain wrong-contract Connection, got %+v", gotRel.Status.WatchedInputConnections)
+	}
+
+	// 6. Terminating ClusterContract is not considered Ready, and PackageFetcher honors SetStagingDir.
+	now := metav1.Now()
+	terminatingCC := &kv1alpha1.ClusterContract{
+		ObjectMeta: metav1.ObjectMeta{Name: "term", Generation: 1, DeletionTimestamp: &now},
+		Status:     kv1alpha1.ClusterContractStatus{Phase: kv1alpha1.ContractPhaseReady, ObservedGeneration: 1},
+	}
+	if isClusterContractReady(terminatingCC) {
+		t.Fatal("terminating ClusterContract must not be considered Ready")
+	}
+	fetcher := NewPackageFetcher(DefaultPackageLimits, 0, "")
+	customStage := filepath.Join(srvRoot, "staging")
+	fetcher.SetStagingDir(customStage)
+	if fetcher.stagingDir != customStage {
+		t.Fatalf("fetcher.stagingDir = %q, want %q", fetcher.stagingDir, customStage)
+	}
+}

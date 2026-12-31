@@ -31,7 +31,11 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
-const schemaKeyProperties = "properties"
+const (
+	schemaKeyProperties  = "properties"
+	schemaKeyDefinitions = "definitions"
+	schemaKeyDefs        = "$defs"
+)
 
 // ClaimPreview says what a claim parameter received when rendered without a cluster binding it.
 type ClaimPreview struct {
@@ -166,53 +170,74 @@ func pruneEmptyDefaultLists(m map[string]interface{}) map[string]interface{} {
 	return out
 }
 
-func collectPredicateDefRefs(node interface{}, inPredicate bool, depth int, out map[string]bool) {
+func extractLocalDefName(ref string) string {
+	for _, prefix := range []string{"#/definitions/", "#/$defs/"} {
+		if rest, matched := strings.CutPrefix(ref, prefix); matched {
+			defName, _, _ := strings.Cut(rest, "/")
+			return defName
+		}
+	}
+	return ""
+}
+
+func collectPredicateDefRefs(node interface{}, inPredicate bool, inNameLevelMap bool, depth int, out map[string]bool) {
 	if depth > kuboschema.MaxSchemaDepth {
 		return
 	}
 	switch v := node.(type) {
 	case map[string]interface{}:
+		if inNameLevelMap {
+			for _, child := range v {
+				collectPredicateDefRefs(child, inPredicate, false, depth+1, out)
+			}
+			return
+		}
 		if inPredicate {
 			if ref, ok := v["$ref"].(string); ok {
-				for _, prefix := range []string{"#/definitions/", "#/$defs/"} {
-					if rest, matched := strings.CutPrefix(ref, prefix); matched {
-						defName, _, _ := strings.Cut(rest, "/")
-						if defName != "" {
-							out[defName] = true
-						}
-					}
+				if defName := extractLocalDefName(ref); defName != "" {
+					out[defName] = true
 				}
 			}
 		}
 		for k, child := range v {
+			if k == schemaKeyDefinitions || k == schemaKeyDefs || k == "default" ||
+				k == "examples" || k == "const" || k == "enum" {
+				continue
+			}
+			isNameMap := k == schemaKeyProperties || k == "patternProperties" || k == "dependencies"
 			nextPred := inPredicate || k == "if" || k == "not"
-			collectPredicateDefRefs(child, nextPred, depth+1, out)
+			collectPredicateDefRefs(child, nextPred, isNameMap, depth+1, out)
 		}
 	case []interface{}:
 		for _, item := range v {
-			collectPredicateDefRefs(item, inPredicate, depth+1, out)
+			collectPredicateDefRefs(item, inPredicate, false, depth+1, out)
 		}
 	}
 }
 
-func hasExplicitValueDiscriminator(branch map[string]interface{}) bool {
-	props, ok := branch[schemaKeyProperties].(map[string]interface{})
-	if !ok {
-		return false
+func expandTransitiveDefRefs(schema map[string]interface{}, protectedDefs map[string]bool) {
+	if len(protectedDefs) == 0 {
+		return
 	}
-	for _, raw := range props {
-		p, isMap := raw.(map[string]interface{})
-		if !isMap {
-			continue
-		}
-		if _, hasConst := p["const"]; hasConst {
-			return true
-		}
-		if _, hasEnum := p["enum"]; hasEnum {
-			return true
+	defs := make(map[string]interface{})
+	for _, defsKey := range []string{schemaKeyDefinitions, schemaKeyDefs} {
+		if m, ok := schema[defsKey].(map[string]interface{}); ok {
+			for k, v := range m {
+				defs[k] = v
+			}
 		}
 	}
-	return false
+	for range len(defs) + 1 {
+		before := len(protectedDefs)
+		for name := range protectedDefs {
+			if defNode, exists := defs[name]; exists {
+				collectPredicateDefRefs(defNode, true, false, 0, protectedDefs)
+			}
+		}
+		if len(protectedDefs) == before {
+			return
+		}
+	}
 }
 
 func stripCompletenessMapMap(raw interface{}, depth int) interface{} {
@@ -223,7 +248,7 @@ func stripCompletenessMapMap(raw interface{}, depth int) interface{} {
 	cloned := make(map[string]interface{}, len(m))
 	for k, v := range m {
 		if sub, isMap := v.(map[string]interface{}); isMap {
-			cloned[k] = stripCompletenessNode(sub, depth+1, true)
+			cloned[k] = stripCompletenessNode(sub, depth+1)
 		} else {
 			cloned[k] = v
 		}
@@ -231,7 +256,7 @@ func stripCompletenessMapMap(raw interface{}, depth int) interface{} {
 	return cloned
 }
 
-func stripCompletenessSlice(raw interface{}, depth int, stripBranchTop bool) interface{} {
+func stripCompletenessSlice(raw interface{}, depth int) interface{} {
 	list, ok := raw.([]interface{})
 	if !ok {
 		return raw
@@ -239,8 +264,7 @@ func stripCompletenessSlice(raw interface{}, depth int, stripBranchTop bool) int
 	cloned := make([]interface{}, len(list))
 	for i, item := range list {
 		if sub, isMap := item.(map[string]interface{}); isMap {
-			stripTop := stripBranchTop || hasExplicitValueDiscriminator(sub)
-			cloned[i] = stripCompletenessNode(sub, depth+1, stripTop)
+			cloned[i] = stripCompletenessNode(sub, depth+1)
 		} else {
 			cloned[i] = item
 		}
@@ -250,9 +274,10 @@ func stripCompletenessSlice(raw interface{}, depth int, stripBranchTop bool) int
 
 func stripCompleteness(schema map[string]interface{}, depth int) map[string]interface{} {
 	protectedDefs := make(map[string]bool)
-	collectPredicateDefRefs(schema, false, 0, protectedDefs)
-	partial := stripCompletenessNode(schema, depth, true)
-	for _, defsKey := range []string{"definitions", "$defs"} {
+	collectPredicateDefRefs(schema, false, false, 0, protectedDefs)
+	expandTransitiveDefRefs(schema, protectedDefs)
+	partial := stripCompletenessNode(schema, depth)
+	for _, defsKey := range []string{schemaKeyDefinitions, schemaKeyDefs} {
 		defsMap, ok := partial[defsKey].(map[string]interface{})
 		if !ok {
 			continue
@@ -260,7 +285,7 @@ func stripCompleteness(schema map[string]interface{}, depth int) map[string]inte
 		clonedDefs := make(map[string]interface{}, len(defsMap))
 		for name, rawDef := range defsMap {
 			if sub, isMap := rawDef.(map[string]interface{}); isMap && !protectedDefs[name] {
-				clonedDefs[name] = stripCompletenessNode(sub, depth+1, true)
+				clonedDefs[name] = stripCompletenessNode(sub, depth+1)
 			} else {
 				clonedDefs[name] = rawDef
 			}
@@ -270,27 +295,25 @@ func stripCompleteness(schema map[string]interface{}, depth int) map[string]inte
 	return partial
 }
 
-func stripCompletenessNode(schema map[string]interface{}, depth int, stripTop bool) map[string]interface{} {
+func stripCompletenessNode(schema map[string]interface{}, depth int) map[string]interface{} {
 	partial := maps.Clone(schema)
-	if stripTop {
-		delete(partial, "required")
-		delete(partial, "minProperties")
-		if deps, ok := partial["dependencies"].(map[string]interface{}); ok {
-			kept := make(map[string]interface{}, len(deps))
-			for k, v := range deps {
-				if _, isPropList := v.([]interface{}); !isPropList {
-					if sub, isMap := v.(map[string]interface{}); isMap && depth < kuboschema.MaxSchemaDepth {
-						kept[k] = stripCompletenessNode(sub, depth+1, true)
-					} else {
-						kept[k] = v
-					}
+	delete(partial, "required")
+	delete(partial, "minProperties")
+	if deps, ok := partial["dependencies"].(map[string]interface{}); ok {
+		kept := make(map[string]interface{}, len(deps))
+		for k, v := range deps {
+			if _, isPropList := v.([]interface{}); !isPropList {
+				if sub, isMap := v.(map[string]interface{}); isMap && depth < kuboschema.MaxSchemaDepth {
+					kept[k] = stripCompletenessNode(sub, depth+1)
+				} else {
+					kept[k] = v
 				}
 			}
-			if len(kept) == 0 {
-				delete(partial, "dependencies")
-			} else {
-				partial["dependencies"] = kept
-			}
+		}
+		if len(kept) == 0 {
+			delete(partial, "dependencies")
+		} else {
+			partial["dependencies"] = kept
 		}
 	}
 	if depth >= kuboschema.MaxSchemaDepth {
@@ -303,23 +326,45 @@ func stripCompletenessNode(schema map[string]interface{}, depth int, stripTop bo
 	}
 	for _, subKey := range []string{"additionalProperties", "additionalItems", "then", "else"} {
 		if sub, isMap := partial[subKey].(map[string]interface{}); isMap {
-			partial[subKey] = stripCompletenessNode(sub, depth+1, true)
+			partial[subKey] = stripCompletenessNode(sub, depth+1)
 		}
 	}
 	if itemsSub, isMap := partial["items"].(map[string]interface{}); isMap {
-		partial["items"] = stripCompletenessNode(itemsSub, depth+1, true)
+		partial["items"] = stripCompletenessNode(itemsSub, depth+1)
 	} else if _, isSlice := partial["items"].([]interface{}); isSlice {
-		partial["items"] = stripCompletenessSlice(partial["items"], depth, true)
+		partial["items"] = stripCompletenessSlice(partial["items"], depth)
 	}
-	for _, sliceKey := range []string{"allOf", "anyOf"} {
-		if _, isSlice := partial[sliceKey].([]interface{}); isSlice {
-			partial[sliceKey] = stripCompletenessSlice(partial[sliceKey], depth, true)
+	if _, isSlice := partial["allOf"].([]interface{}); isSlice {
+		partial["allOf"] = stripCompletenessSlice(partial["allOf"], depth)
+	}
+	if _, isSlice := partial["anyOf"].([]interface{}); isSlice {
+		partial["anyOf"] = stripCompletenessSlice(partial["anyOf"], depth)
+	}
+	// On partial announcements, oneOf exclusivity across incomplete branches is undecidable
+	// once unannounced required fields are omitted, so relax oneOf to anyOf (preserving branch
+	// type/const/enum validation while avoiding false multi-branch rejections).
+	if oneList, isSlice := partial["oneOf"].([]interface{}); isSlice {
+		delete(partial, "oneOf")
+		strippedOne := stripCompletenessSlice(oneList, depth)
+		if existingAny, hasAny := partial["anyOf"].([]interface{}); hasAny {
+			partial["allOf"] = append(
+				sliceOrNil(partial["allOf"]),
+				map[string]interface{}{"anyOf": existingAny},
+				map[string]interface{}{"anyOf": strippedOne},
+			)
+			delete(partial, "anyOf")
+		} else {
+			partial["anyOf"] = strippedOne
 		}
 	}
-	if _, isSlice := partial["oneOf"].([]interface{}); isSlice {
-		partial["oneOf"] = stripCompletenessSlice(partial["oneOf"], depth, false)
-	}
 	return partial
+}
+
+func sliceOrNil(raw interface{}) []interface{} {
+	if s, ok := raw.([]interface{}); ok {
+		return slices.Clone(s)
+	}
+	return nil
 }
 
 func validateAnnouncedValues(values, schema map[string]interface{}, provisioner, contract string) error {

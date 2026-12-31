@@ -197,6 +197,8 @@ type releaseOperation struct {
 	roles                       []string
 	dependencies                []string
 	config                      configstore.Configuration
+	hasEvaluatedRevision        bool
+	steadyReadyRevision         bool
 }
 
 func (r *ReleaseReconciler) opConfig(op *releaseOperation) configstore.Configuration {
@@ -266,7 +268,9 @@ func atPlace(place string, rErr ReconcileError) ReconcileError {
 // +kubebuilder:rbac:groups=kubocd.kubotal.io,resources=releases/finalizers,verbs=update
 // +kubebuilder:rbac:groups="",resources=events,verbs=create;patch
 
-func (r *ReleaseReconciler) validateReleaseSpecInputs(release *kv1alpha1.Release) ReconcileError {
+// ValidateReleaseSpecStatic validates static Release spec bounds shared between
+// ReleaseReconciler and offline CLI rendering (kubocd render).
+func ValidateReleaseSpecStatic(release *kv1alpha1.Release) ReconcileError {
 	if err := release.Spec.ValidateDurations(); err != nil {
 		return NewReconcileError(err, true, "InvalidDuration")
 	}
@@ -284,11 +288,6 @@ func (r *ReleaseReconciler) validateReleaseSpecInputs(release *kv1alpha1.Release
 	if err := ValidateOutputAllowedNamespacesSyntax(release); err != nil {
 		return NewReconcileError(err, true, "InvalidOutputAllowedNamespaces")
 	}
-	if !r.ConnectionsGate && len(release.Spec.OutputAllowedNamespaces) > 0 {
-		return NewReconcileError(
-			errors.New("spec.outputAllowedNamespaces requires the connections feature gate to be enabled"),
-			true, "ConnectionsGateDisabled")
-	}
 	for _, ovr := range release.Spec.ModuleOverrides {
 		if ovr.SpecPatch == nil {
 			continue
@@ -303,6 +302,18 @@ func (r *ReleaseReconciler) validateReleaseSpecInputs(release *kv1alpha1.Release
 				fmt.Errorf("moduleOverrides specPatch for module '%s' %w", ovr.Module, err),
 				true, "InvalidSpecPatch")
 		}
+	}
+	return nil
+}
+
+func (r *ReleaseReconciler) validateReleaseSpecInputs(release *kv1alpha1.Release) ReconcileError {
+	if rerr := ValidateReleaseSpecStatic(release); rerr != nil {
+		return rerr
+	}
+	if !r.ConnectionsGate && len(release.Spec.OutputAllowedNamespaces) > 0 {
+		return NewReconcileError(
+			errors.New("spec.outputAllowedNamespaces requires the connections feature gate to be enabled"),
+			true, "ConnectionsGateDisabled")
 	}
 	return nil
 }
@@ -391,6 +402,8 @@ func (r *ReleaseReconciler) reconcile2(ctx context.Context, req ctrl.Request, lo
 
 	// Capture the prior protection snapshot before clearing stale markers on generation bumps
 	// so suspended Releases pinned to an active served revision can restore fail-safe protection.
+	prevPhase := release.Status.Phase
+	prevObservedGen := release.Status.ObservedGeneration
 	prevProtected := release.Status.Protected
 	prevPrintProtected := release.Status.PrintProtected
 	prevProtectedRevision := release.Status.ProtectedRevision
@@ -550,6 +563,11 @@ func (r *ReleaseReconciler) reconcile2(ctx context.Context, req ctrl.Request, lo
 	if err != nil {
 		return r.reportError(op, NewReconcileError(fmt.Errorf("invalid OCI artifact revision: %w", err), true, "OCIImage"), forceUpdate)
 	}
+	op.hasEvaluatedRevision = true
+	op.steadyReadyRevision = prevPhase == kv1alpha1.ReleasePhaseReady &&
+		prevObservedGen == op.release.Generation &&
+		prevProtectedRevision != "" &&
+		prevProtectedRevision == revision
 	publishedDir := filepath.Join(helmRepositoryFolder, revisionDigest)
 	publishedIndex := filepath.Join(publishedDir, "index.yaml")
 	revisionFile := filepath.Join(metaFolder, "revision.txt")

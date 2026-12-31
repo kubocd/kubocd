@@ -14,6 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
+//nolint:goconst // test inputs read better inline
 package tmpl
 
 import (
@@ -160,5 +161,41 @@ func TestPrintfFormattingCompatibility(t *testing.T) {
 				t.Fatalf("got %d bytes (%v), want %d bytes equal to fmt", len(got), err, len(want))
 			}
 		})
+	}
+}
+
+func TestTier2EscapeBuiltinsPrecheckWorstCaseExpansion(t *testing.T) {
+	// 1 MiB of '&' expands 5x in html (&amp; = 5 MiB) and 6x in js (\u0026 = 6 MiB),
+	// exceeding maxRenderedText (4 MiB) in exceedsEscapedTextBound before allocating.
+	for _, fn := range []string{"js", "html"} {
+		tt, err := New("", fmt.Sprintf("{{ %s .s }}", fn), "", PackageFunctions(false))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tt.RenderToText(map[string]interface{}{"s": strings.Repeat("&", 1<<20)}); !errors.Is(err, ErrLimit) {
+			t.Fatalf("%s on 1 MiB '&' should fail with ErrLimit, got %v", fn, err)
+		}
+	}
+	// 2 MiB of '<' in urlquery expands 3x to 6 MiB > 4 MiB -> ErrLimit.
+	{
+		tt, err := New("", "{{ urlquery .s }}", "", PackageFunctions(false))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tt.RenderToText(map[string]interface{}{"s": strings.Repeat("<", 2<<20)}); !errors.Is(err, ErrLimit) {
+			t.Fatalf("urlquery on 2 MiB '<' should fail with ErrLimit, got %v", err)
+		}
+	}
+	// Positive case: 1 MiB of plain ASCII characters without escaping expansion succeeds cleanly.
+	{
+		tt, err := New("", "{{ html .s }}", "", PackageFunctions(false))
+		if err != nil {
+			t.Fatal(err)
+		}
+		plain := strings.Repeat("a", 1<<20)
+		got, err := tt.RenderToText(map[string]interface{}{"s": plain})
+		if err != nil || len(got) != len(plain) {
+			t.Fatalf("plain 1 MiB html failed: len=%d err=%v", len(got), err)
+		}
 	}
 }

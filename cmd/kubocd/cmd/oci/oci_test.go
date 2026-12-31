@@ -14,6 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
+//nolint:goconst // test inputs read better inline
 package oci
 
 import (
@@ -261,5 +262,79 @@ func TestDumpChartLongTruncatedAndTransformedTagsDoNotCollide(t *testing.T) {
 			t.Fatalf("PrepareOutput(%q) for tag %q failed: %v", dName, trickyTag, err)
 		}
 		_ = rd.Root.Close()
+	}
+}
+
+func TestDumpEntryRejectsDeepJSONAndDeduplicatesChartLayers(t *testing.T) {
+	root, err := misc.OpenRootedDir(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = root.Root.Close() }()
+
+	// Deeply nested (>64 levels) JSON blob is rejected cleanly by loadJSONAt instead of panicking in YAML encoding,
+	// and duplicate HelmChartMediaType layer digests in one manifest are extracted once without error.
+	deepJSON := []byte(strings.Repeat(`{"a":`, 80) + "1" + strings.Repeat("}", 80))
+	deepDg := digest.FromBytes(deepJSON)
+	deepBlobPath, err := blobName(deepDg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := root.MkdirAll(filepath.Dir(deepBlobPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := root.WriteFile(deepBlobPath, deepJSON, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := dumpEntry("deep", "application/vnd.oci.image.config.v1+json", deepDg, &Operation{
+		WorkDir: root.Path(),
+	}); err == nil {
+		t.Fatal("expected >64-depth JSON blob to be rejected by loadJSONAt")
+	}
+
+	var chartBuf bytes.Buffer
+	gz := gzip.NewWriter(&chartBuf)
+	tw := tar.NewWriter(gz)
+	body := []byte("apiVersion: v2\nname: demo\nversion: 1.0.1\n")
+	if err := tw.WriteHeader(&tar.Header{Name: "demo/Chart.yaml", Mode: 0o600, Size: int64(len(body))}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tw.Write(body); err != nil {
+		t.Fatal(err)
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := gz.Close(); err != nil {
+		t.Fatal(err)
+	}
+	dgA := digest.FromBytes(chartBuf.Bytes())
+	chartBlobPath, err := blobName(dgA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := root.MkdirAll(filepath.Dir(chartBlobPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := root.WriteFile(chartBlobPath, chartBuf.Bytes(), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	dupOut := t.TempDir()
+	dupOp := &Operation{
+		WorkDir:   root.Path(),
+		Output:    dupOut,
+		Chart:     true,
+		ImageRepo: "registry.local/org/dup-demo",
+		ImageTag:  "1.0.0",
+	}
+	for i := range 2 {
+		if err := dumpEntry("dup", global.HelmChartMediaType, dgA, dupOp); err != nil {
+			t.Fatalf("duplicate layer dumpEntry %d failed: %v", i, err)
+		}
+	}
+	dupEntries, err := os.ReadDir(dupOut)
+	if err != nil || len(dupEntries) != 1 {
+		t.Fatalf("expected duplicate chart layer digest to extract once, got %d dirs (%v)", len(dupEntries), err)
 	}
 }

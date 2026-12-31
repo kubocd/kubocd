@@ -60,9 +60,9 @@ func claimParameters(release string, decls []kuboschema.ClaimDecl, parameters ma
 	out := make([]claimParameter, 0, len(decls))
 	for _, decl := range decls {
 		alias := formatAlias(decl.Path, false)
-		target, added, ok := claimValueAt(parameters, decl.Path)
+		target, added, parentPresent, ok := claimValueAt(parameters, decl.Path)
 		if !ok {
-			if decl.Required {
+			if parentPresent && decl.Required {
 				return nil, fmt.Errorf("parameter '%s' is required: no claim target provided", alias)
 			}
 			continue
@@ -138,26 +138,41 @@ func (r *ReleaseReconciler) handleClaims(op *releaseOperation, parameters map[st
 }
 
 // claimValueAt reads the target of a claim parameter in the parameters, and the requirements the Release adds.
-func claimValueAt(parameters map[string]interface{}, path []string) (kv1alpha1.ClaimTarget, map[string]interface{}, bool) {
+// parentPresent reports whether every enclosing object along path[:len(path)-1] exists so optional parent
+// objects omitted by the Release do not trigger child required-claim errors.
+func claimValueAt(
+	parameters map[string]interface{}, path []string,
+) (kv1alpha1.ClaimTarget, map[string]interface{}, bool, bool) {
+	if len(path) == 0 {
+		return kv1alpha1.ClaimTarget{}, nil, false, false
+	}
 	var node interface{} = parameters
-	for _, seg := range path {
+	for _, seg := range path[:len(path)-1] {
 		nodeMap, ok := node.(map[string]interface{})
 		if !ok {
-			return kv1alpha1.ClaimTarget{}, nil, false
+			return kv1alpha1.ClaimTarget{}, nil, false, false
 		}
 		if node, ok = nodeMap[seg]; !ok {
-			return kv1alpha1.ClaimTarget{}, nil, false
+			return kv1alpha1.ClaimTarget{}, nil, false, false
 		}
 	}
-	values, ok := node.(map[string]interface{})
+	parentMap, ok := node.(map[string]interface{})
 	if !ok {
-		return kv1alpha1.ClaimTarget{}, nil, false
+		return kv1alpha1.ClaimTarget{}, nil, false, false
+	}
+	leaf, exists := parentMap[path[len(path)-1]]
+	if !exists {
+		return kv1alpha1.ClaimTarget{}, nil, true, false
+	}
+	values, ok := leaf.(map[string]interface{})
+	if !ok {
+		return kv1alpha1.ClaimTarget{}, nil, true, false
 	}
 	provisioner, _ := values["provisioner"].(string)
 	connection, _ := values["connection"].(string)
 	requirements, _ := values["requirements"].(map[string]interface{})
 	return kv1alpha1.ClaimTarget{Provisioner: provisioner, Connection: connection}, requirements,
-		provisioner != "" || connection != ""
+		true, provisioner != "" || connection != ""
 }
 
 // mergeRequirements adds the requirements of the Release to those of the package, which it cannot change.

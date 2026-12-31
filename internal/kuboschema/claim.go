@@ -151,6 +151,11 @@ type ClaimDecl struct {
 // declarations, sorted by path. A claim is refused in schema.context, as each
 // Release makes its own claims, and inside array items.
 func CollectClaimDecls(schema map[string]interface{}, isContext bool) ([]ClaimDecl, error) {
+	if len(schema) > 0 {
+		if err := validateMarkerAncestorDefaults(schema); err != nil {
+			return nil, err
+		}
+	}
 	decls := make([]ClaimDecl, 0)
 	nodes := 0
 	if err := collectClaimDecls(schema, nil, false, false, isContext, &decls, 0, &nodes); err != nil {

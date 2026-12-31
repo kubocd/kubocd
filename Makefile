@@ -131,9 +131,12 @@ test: manifests generate fmt vet verify-envtest-version test-only ## Run tests (
 
 .PHONY: test-only
 test-only: ## Run tests only without codegen/fmt/vet prerequisites (CI runs those as dedicated gates).
-	@if [ -z "$$KUBEBUILDER_ASSETS" ]; then \
+	@set -euo pipefail; \
+	if [ -z "$${KUBEBUILDER_ASSETS:-}" ]; then \
 		$(MAKE) setup-envtest; \
-		KUBEBUILDER_ASSETS="$$($(ENVTEST) use $(ENVTEST_K8S_VERSION) --bin-dir $(LOCALBIN) -p path)" go test ./... -coverprofile cover.out; \
+		assets="$$($(ENVTEST) use $(ENVTEST_K8S_VERSION) --bin-dir $(LOCALBIN) -p path)"; \
+		[ -n "$$assets" ] || { echo "setup-envtest returned empty KUBEBUILDER_ASSETS" >&2; exit 1; }; \
+		KUBEBUILDER_ASSETS="$$assets" go test ./... -coverprofile cover.out; \
 	else \
 		KUBEBUILDER_ASSETS="$$KUBEBUILDER_ASSETS" go test ./... -coverprofile cover.out; \
 	fi
@@ -160,11 +163,11 @@ endif
 
 .PHONY: install
 install: manifests ## Install CRDs into the K8s cluster specified in ~/.kube/config.
-	$(KUSTOMIZE) build config/crd | $(KUBECTL) apply -f -
+	@set -o pipefail; $(KUSTOMIZE) build config/crd | $(KUBECTL) apply -f -
 
 .PHONY: uninstall
 uninstall: manifests ## Uninstall CRDs from the K8s cluster specified in ~/.kube/config. Call with ignore-not-found=true to ignore resource not found errors during deletion.
-	$(KUSTOMIZE) build config/crd | $(KUBECTL) delete --ignore-not-found=$(ignore-not-found) -f -
+	@set -o pipefail; $(KUSTOMIZE) build config/crd | $(KUBECTL) delete --ignore-not-found=$(ignore-not-found) -f -
 
 HELM_REPO_ADV_ADDR ?= localhost:9090
 
@@ -446,12 +449,12 @@ verify-kubescape: ## Scan rendered Helm charts against Kubescape NSA/CISA (offli
 
 .PHONY: verify-scorecard
 verify-scorecard: ## Run local static OpenSSF Scorecard assessment on git-tracked working tree files
-	@set -eu; \
+	@set -euo pipefail; \
 	mkdir -p "$(CURDIR)/tmp"; \
 	tmpdir="$$(mktemp -d "$(CURDIR)/tmp/scorecard.XXXXXX")"; \
 	trap 'rm -rf "$$tmpdir"' EXIT; \
 	mkdir -p "$$tmpdir/repo"; \
-	git ls-files -co --exclude-standard -z | while IFS= read -r -d '' f; do [ -e "$$f" ] && printf '%s\0' "$$f"; done | tar --null -T - -cf - | tar -xf - -C "$$tmpdir/repo"; \
+	git ls-files -co --exclude-standard -z | while IFS= read -r -d '' f; do if [ -e "$$f" ]; then printf '%s\0' "$$f"; fi; done | tar --null -T - -cf - | tar -xf - -C "$$tmpdir/repo"; \
 	$(CONTAINER_TOOL) run --rm -v "$$tmpdir/repo:/workspace:ro" $(SCORECARD_IMAGE) --local /workspace --show-details
 
 .PHONY: verify-supplychain

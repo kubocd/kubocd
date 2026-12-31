@@ -158,7 +158,7 @@ func (pck *Package) groomSchemas() error {
 	if pck.Schema == nil {
 		pck.Schema = &PackageSchema{}
 	}
-	if pck.Schema.Parameters != nil {
+	if len(pck.Schema.Parameters) > 0 {
 		pck.paramSchema, err = kuboschema.Kubo2openAPISchema(pck.Schema.Parameters, false)
 		if err != nil {
 			return fmt.Errorf("invalid 'schema.parameters': %w", err)

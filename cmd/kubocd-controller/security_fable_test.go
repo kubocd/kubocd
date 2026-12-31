@@ -19,6 +19,7 @@ package main
 
 import (
 	"context"
+	"kubocd/internal/misc"
 	"net"
 	"os"
 	"path/filepath"
@@ -88,7 +89,7 @@ func TestFableMinorLimitListenerCapsConcurrentConnections(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ln := newLimitListener(rawLn, 2)
+	ln := misc.NewLimitListener(rawLn, 2)
 	defer func() { _ = ln.Close() }()
 
 	accepted := make(chan net.Conn, 4)

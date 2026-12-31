@@ -940,6 +940,12 @@ func checkRawGoShape(node interface{}, depth int, nodes *int, ancestors map[sche
 	if *nodes > MaxSchemaNodes {
 		return fmt.Errorf("schema exceeds maximum node limit of %d", MaxSchemaNodes)
 	}
+	if num, isNum := node.(json.Number); isNum {
+		if !misc.IsBoundedJSONNumber(string(num)) {
+			return errors.New("schema contains a numeric value outside supported finite JSON bounds")
+		}
+		return nil
+	}
 	rv := reflect.ValueOf(node)
 	if !rv.IsValid() {
 		return nil
@@ -1213,6 +1219,9 @@ func validateDecodedSchemaWithBudget(root map[string]interface{}) (schemaRegexSu
 	); err != nil {
 		return schemaRegexSummary{}, err
 	}
+	if err := validateMarkerAncestorDefaults(root); err != nil {
+		return schemaRegexSummary{}, err
+	}
 	return schemaRegexSummary{
 		nodes:                max(nodes, expandedNodes),
 		weightInsts:          max(rawRegexes.insts, expandedRegexes.insts),
@@ -1470,6 +1479,190 @@ func validateKuboCDMarkers(v map[string]interface{}) error {
 	if hasClaim {
 		if _, _, err := validateClaimNode("schema", v, rawClaim); err != nil {
 			return err
+		}
+	}
+	return nil
+}
+
+func validateMarkerAncestorDefaults(root map[string]interface{}) error {
+	nodes := 0
+	return walkMarkerAncestorDefaults(root, nil, false, nil, false, 0, &nodes)
+}
+
+func isEmptyInterfaceSlice(v interface{}) bool {
+	s, ok := v.([]interface{})
+	return ok && len(s) == 0
+}
+
+func walkMarkerAncestorDefaults(
+	node map[string]interface{},
+	path []string,
+	hasActiveDefault bool,
+	activeDefault interface{},
+	hasAncestorDefault bool,
+	depth int,
+	nodes *int,
+) error {
+	if depth > MaxSchemaDepth {
+		return fmt.Errorf("schema exceeds maximum nesting depth of %d", MaxSchemaDepth)
+	}
+	*nodes++
+	if *nodes > MaxSchemaNodes {
+		return fmt.Errorf("schema exceeds maximum node limit of %d", MaxSchemaNodes)
+	}
+	pathStr := strings.Join(path, ".")
+	if pathStr == "" {
+		pathStr = "schema"
+	}
+	if _, hasClaim := node[MarkerClaim]; hasClaim {
+		if hasActiveDefault {
+			return fmt.Errorf("node '%s': a %s cannot have a default", pathStr, TypeClaim)
+		}
+		return nil
+	}
+	if _, hasConnRef := node[MarkerConnectionRef]; hasConnRef {
+		if hasActiveDefault {
+			return fmt.Errorf("node '%s': a %s cannot have an ancestor default", pathStr, TypeConnectionRef)
+		}
+		if _, hasOwnDef := node[schemaKeyDefault]; hasOwnDef && hasAncestorDefault {
+			return fmt.Errorf("node '%s': ancestor 'default' cannot shadow a %s default", pathStr, TypeConnectionRef)
+		}
+		return nil
+	}
+	if ownDef, hasOwn := node[schemaKeyDefault]; hasOwn {
+		hasActiveDefault = true
+		activeDefault = ownDef
+		hasAncestorDefault = true
+	}
+	if props, ok := node[schemaKeyProperties].(map[string]interface{}); ok {
+		defMap, isDefMap := activeDefault.(map[string]interface{})
+		nonNilNonMapDef := hasActiveDefault && activeDefault != nil && !isDefMap
+		for _, k := range slices.Sorted(maps.Keys(props)) {
+			child, isMap := props[k].(map[string]interface{})
+			if !isMap {
+				continue
+			}
+			var childHasDef bool
+			var childDef interface{}
+			if isDefMap {
+				childDef, childHasDef = defMap[k]
+			} else if nonNilNonMapDef {
+				childHasDef = true
+				childDef = activeDefault
+			}
+			nextPath := append(path[:len(path):len(path)], k)
+			if err := walkMarkerAncestorDefaults(
+				child, nextPath, childHasDef, childDef, hasAncestorDefault, depth+1, nodes,
+			); err != nil {
+				return err
+			}
+		}
+	}
+	if err := walkMarkerArrayItemsDefaults(
+		node, path, hasActiveDefault, activeDefault, hasAncestorDefault, depth, nodes,
+	); err != nil {
+		return err
+	}
+	return walkMarkerSubschemaDefaults(
+		node, path, hasActiveDefault, activeDefault, hasAncestorDefault, depth, nodes,
+	)
+}
+
+func walkMarkerArrayItemsDefaults(
+	node map[string]interface{},
+	path []string,
+	hasActiveDefault bool,
+	activeDefault interface{},
+	hasAncestorDefault bool,
+	depth int,
+	nodes *int,
+) error {
+	if itemsMap, ok := node["items"].(map[string]interface{}); ok {
+		nextPath := append(path[:len(path):len(path)], "[]")
+		if defSlice, isSlice := activeDefault.([]interface{}); isSlice && len(defSlice) > 0 {
+			for _, elem := range defSlice {
+				if err := walkMarkerAncestorDefaults(
+					itemsMap, nextPath, true, elem, hasAncestorDefault, depth+1, nodes,
+				); err != nil {
+					return err
+				}
+			}
+			return nil
+		}
+		childHasDef := hasActiveDefault && activeDefault != nil && !isEmptyInterfaceSlice(activeDefault)
+		return walkMarkerAncestorDefaults(
+			itemsMap, nextPath, childHasDef, activeDefault, hasAncestorDefault, depth+1, nodes,
+		)
+	}
+	if itemsList, ok := node["items"].([]interface{}); ok {
+		nextPath := append(path[:len(path):len(path)], "[]")
+		defSlice, isSlice := activeDefault.([]interface{})
+		for i, rawItem := range itemsList {
+			itemMap, isMap := rawItem.(map[string]interface{})
+			if !isMap {
+				continue
+			}
+			var elemHasDef bool
+			var elemDef interface{}
+			if isSlice && i < len(defSlice) {
+				elemHasDef = true
+				elemDef = defSlice[i]
+			} else if hasActiveDefault && activeDefault != nil && !isSlice {
+				elemHasDef = true
+				elemDef = activeDefault
+			}
+			if err := walkMarkerAncestorDefaults(
+				itemMap, nextPath, elemHasDef, elemDef, hasAncestorDefault, depth+1, nodes,
+			); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func walkMarkerSubschemaDefaults(
+	node map[string]interface{},
+	path []string,
+	hasActiveDefault bool,
+	activeDefault interface{},
+	hasAncestorDefault bool,
+	depth int,
+	nodes *int,
+) error {
+	for _, subKey := range []string{"additionalProperties", "additionalItems", "if", "then", "else", "not"} {
+		if sub, isMap := node[subKey].(map[string]interface{}); isMap {
+			if err := walkMarkerAncestorDefaults(
+				sub, path, hasActiveDefault, activeDefault, hasAncestorDefault, depth+1, nodes,
+			); err != nil {
+				return err
+			}
+		}
+	}
+	for _, mapKey := range []string{"patternProperties", "dependencies"} {
+		if m, isMap := node[mapKey].(map[string]interface{}); isMap {
+			for _, k := range slices.Sorted(maps.Keys(m)) {
+				if sub, subIsMap := m[k].(map[string]interface{}); subIsMap {
+					if err := walkMarkerAncestorDefaults(
+						sub, path, hasActiveDefault, activeDefault, hasAncestorDefault, depth+1, nodes,
+					); err != nil {
+						return err
+					}
+				}
+			}
+		}
+	}
+	for _, sliceKey := range []string{"allOf", "anyOf", "oneOf"} {
+		if list, isSlice := node[sliceKey].([]interface{}); isSlice {
+			for _, item := range list {
+				if sub, isMap := item.(map[string]interface{}); isMap {
+					if err := walkMarkerAncestorDefaults(
+						sub, path, hasActiveDefault, activeDefault, hasAncestorDefault, depth+1, nodes,
+					); err != nil {
+						return err
+					}
+				}
+			}
 		}
 	}
 	return nil

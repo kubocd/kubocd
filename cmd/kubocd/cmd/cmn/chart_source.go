@@ -417,7 +417,7 @@ func redactDependencyOutput(raw string) string {
 	redacted := gitDiagnosticURL.ReplaceAllStringFunc(raw, redactDependencyURL)
 	redacted = dependencyAuthHeaderPattern.ReplaceAllString(redacted, "$1 <redacted>")
 	redacted = dependencySecretParamPattern.ReplaceAllString(redacted, "$1=<redacted>")
-	redacted = strings.TrimSpace(redacted)
+	redacted = misc.SanitizePrintableMultiline(strings.TrimSpace(redacted))
 	if len(redacted) > maxDependencyErrorDetailBytes {
 		redacted = redacted[:maxDependencyErrorDetailBytes] + "... [truncated]"
 	}

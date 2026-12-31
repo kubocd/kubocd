@@ -154,7 +154,8 @@ func checkConnection(contract *kv1alpha1.ClusterContract, connection *kv1alpha1.
 }
 
 func isClusterContractReady(contract *kv1alpha1.ClusterContract) bool {
-	if contract == nil || contract.GetStatusPhase() != kv1alpha1.ContractPhaseReady {
+	if contract == nil || !contract.DeletionTimestamp.IsZero() ||
+		contract.GetStatusPhase() != kv1alpha1.ContractPhaseReady {
 		return false
 	}
 	return contract.Status.ObservedGeneration == 0 || contract.Status.ObservedGeneration == contract.GetGeneration()

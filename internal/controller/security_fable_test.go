@@ -294,8 +294,12 @@ func TestFableS3DisabledModuleUninstalledAndZeroSteadyStateAPIReaderList(t *test
 		t.Fatal("disabled demo-mod-a was wedged instead of being deleted")
 	}
 
-	// 3. Steady-state reconcile with no orphans issues ZERO uncached APIReader.List calls.
+	// 3. Steady-state reconcile with no orphans issues ZERO uncached APIReader.List calls
+	// even when pckContainer is populated on releaseOperation.
 	rel.Status.Phase = kv1alpha1.ReleasePhaseReady
+	op.pckContainer = &kubopackage.PckContainer{Revision: "0123456789ab"}
+	op.hasEvaluatedRevision = true
+	op.steadyReadyRevision = true
 	apiCounter.listCalls = 0
 	remaining, rerr = rec.deleteOrphanHelmReleases(op, map[string]struct{}{"demo-mod-b": {}})
 	if rerr != nil || len(remaining) != 0 {
@@ -542,9 +546,8 @@ func TestFableSF2PublishedBudget(t *testing.T) {
 		t.Fatalf("idempotent rel1 check failed: %v", rerr)
 	}
 
-	// D4 fail-safe: missing served-revision.txt with live rev1 protected by HelmRepository marks nothing reclaimable,
-	// and unreadable served-revision.txt (non-ENOENT) also marks nothing reclaimable.
-	if reclaim := findReclaimableDirsForStage(rel1HR, rel1Meta, rev2Digest, rev1Digest); len(reclaim) != 0 {
+	// D4 fail-safe: live rev1 protected by HelmRepository marks nothing reclaimable.
+	if reclaim := collectUnprotectedPublishedDirs(rel1HR, rev2Digest, rev1Digest); len(reclaim) != 0 {
 		t.Fatalf("D4 fail-safe violated: live HelmRepository digest marked %v reclaimable", reclaim)
 	}
 
@@ -566,9 +569,8 @@ func TestFableSF2PublishedBudget(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Multi-step upgrade: rev3 arrives before rev2 HelmRepository is Ready.
-	// served-revision.txt still points to rev1, so rev2 (unserved) is reclaimable and rev1 stays protected.
-	reclaimForRev3 := findReclaimableDirsForStage(rel1HR, rel1Meta, rev3Digest)
+	// Multi-step upgrade: rev3 arrives before rev2 HelmRepository is Ready while rev1 stays protected.
+	reclaimForRev3 := collectUnprotectedPublishedDirs(rel1HR, rev3Digest, rev1Digest)
 	if len(reclaimForRev3) != 1 || reclaimForRev3[0] != rel1Pub2 {
 		t.Fatalf("expected only unserved rev2 to be reclaimable, got %v", reclaimForRev3)
 	}
@@ -792,13 +794,13 @@ func TestPreFirstReadyDigestPruningPreventsQuotaExhaustion(t *testing.T) {
 	}
 
 	// 1. Before any HelmRepository exists (liveDigests empty), all unserved digest dirs other than incoming d4 are reclaimable.
-	reclaimNoHR := findReclaimableDirsForStage(relHR, relMeta, d4)
+	reclaimNoHR := collectUnprotectedPublishedDirs(relHR, d4)
 	if len(reclaimNoHR) != 3 {
 		t.Fatalf("expected all 3 unserved pre-first-Ready digest dirs reclaimable when no HelmRepository exists, got %v", reclaimNoHR)
 	}
 
 	// 2. When a live HelmRepository points to d1 before first Ready, d1 stays protected while unserved d2 and d3 are reclaimed.
-	reclaimWithLiveHR := findReclaimableDirsForStage(relHR, relMeta, d4, d1)
+	reclaimWithLiveHR := collectUnprotectedPublishedDirs(relHR, d4, d1)
 	if len(reclaimWithLiveHR) != 2 {
 		t.Fatalf("expected 2 unserved digest dirs (d2, d3) reclaimable while keeping live d1 and incoming d4, got %v", reclaimWithLiveHR)
 	}

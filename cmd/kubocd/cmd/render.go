@@ -32,6 +32,7 @@ import (
 	"kubocd/internal/k8sapi"
 	"kubocd/internal/kubopackage"
 	"kubocd/internal/misc"
+	"kubocd/internal/rolestore"
 	"kubocd/internal/tmpl"
 	"maps"
 	"os"
@@ -160,8 +161,8 @@ var renderCmd = &cobra.Command{
 			if err != nil {
 				return fmt.Errorf("error loading release: %w", err)
 			}
-			if err := release.Spec.ValidateDurations(); err != nil {
-				return fmt.Errorf("invalid release: %w", err)
+			if rerr := controller.ValidateReleaseSpecStatic(release); rerr != nil {
+				return fmt.Errorf("invalid release: %w", rerr.GetBaseError())
 			}
 			target, output, err := misc.PrepareOutput(output, release.Name)
 			if err != nil {
@@ -399,7 +400,13 @@ var renderCmd = &cobra.Command{
 			}
 			rendered.Inputs = inputsRendered // Just for the dump.
 			roles := misc.RemoveDuplicates(append(rendered.Roles, release.Spec.Roles...))
+			if err := rolestore.ValidateRoleList("roles", roles, rolestore.MaxReleaseRoles); err != nil {
+				return err
+			}
 			dependencies := misc.RemoveDuplicates(append(rendered.Dependencies, release.Spec.Dependencies...))
+			if err := rolestore.ValidateRoleList("dependencies", dependencies, rolestore.MaxReleaseDependencies); err != nil {
+				return err
+			}
 			for _, item := range []struct {
 				name string
 				val  interface{}
@@ -470,8 +477,7 @@ var renderCmd = &cobra.Command{
 			return nil
 		}()
 		if err != nil {
-			//fmt.Printf("************** err type: %T\n", err)
-			_, _ = fmt.Fprintf(os.Stderr, "ERROR: %s\n", err.Error())
+			cmn.PrintCLIError(err)
 			os.Exit(1)
 		}
 	},

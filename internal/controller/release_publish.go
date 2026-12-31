@@ -743,29 +743,6 @@ func hasOtherPublishedDirs(releaseHRDir, incomingDigest string) bool {
 	return false
 }
 
-// findReclaimableDirsForStage returns unserved digest directories under
-// releaseHRDir that can be reclaimed before publishing incomingDigest. When
-// served-revision.txt does not exist yet (before the Release reaches its first
-// Ready), every unserved hex digest directory other than incomingDigest and any
-// digest currently referenced by the live HelmRepository is reclaimable so rapid
-// revision changes before first Ready cannot exhaust the global storage budget.
-func findReclaimableDirsForStage(
-	releaseHRDir, releaseMetaDir, incomingDigest string, extraProtectedDigests ...string,
-) []string {
-	raw, err := os.ReadFile(filepath.Join(releaseMetaDir, servedRevisionFileName))
-	if err == nil {
-		_, servedDigest, parseErr := kubopackage.ExtractRevisionDigest(strings.TrimSpace(string(raw)))
-		if parseErr != nil || servedDigest == "" {
-			return nil
-		}
-		return collectUnprotectedPublishedDirs(releaseHRDir, incomingDigest, append([]string{servedDigest}, extraProtectedDigests...)...)
-	}
-	if !os.IsNotExist(err) {
-		return nil
-	}
-	return collectUnprotectedPublishedDirs(releaseHRDir, incomingDigest, extraProtectedDigests...)
-}
-
 func collectUnprotectedPublishedDirs(releaseHRDir, incomingDigest string, extraProtectedDigests ...string) []string {
 	entries, err := os.ReadDir(releaseHRDir)
 	if err != nil {
@@ -958,9 +935,13 @@ func (r *ReleaseReconciler) pruneOrphanedPublishedDirs() bool {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
+	type pruneLookup struct {
+		rel      *kv1alpha1.Release
+		notFound bool
+		failed   bool
+	}
 	removed := false
-	seen := make(map[types.NamespacedName]*kv1alpha1.Release)
-	checked := make(map[types.NamespacedName]bool)
+	lookups := make(map[types.NamespacedName]pruneLookup)
 	for _, sub := range []string{"hr", "meta"} {
 		root := filepath.Join(r.ServerRoot, sub)
 		nsEntries, err := os.ReadDir(root)
@@ -980,26 +961,30 @@ func (r *ReleaseReconciler) pruneOrphanedPublishedDirs() bool {
 					continue
 				}
 				key := types.NamespacedName{Namespace: nsEntry.Name(), Name: relEntry.Name()}
-				rel, wasChecked := seen[key], checked[key]
+				lu, wasChecked := lookups[key]
 				if !wasChecked {
-					checked[key] = true
 					fetched := &kv1alpha1.Release{}
 					if getErr := reader.Get(ctx, key, fetched); getErr == nil {
-						rel = fetched
-					} else if !apierrors.IsNotFound(getErr) {
-						// Fail-safe on transient API read error: keep directory intact.
-						continue
+						lu = pruneLookup{rel: fetched}
+					} else if apierrors.IsNotFound(getErr) {
+						lu = pruneLookup{notFound: true}
+					} else {
+						lu = pruneLookup{failed: true}
 					}
-					seen[key] = rel
+					lookups[key] = lu
+				}
+				if lu.failed {
+					// Fail-safe on transient API read error: keep both hr and meta directories intact.
+					continue
 				}
 				relPath := filepath.Join(root, key.Namespace, key.Name)
-				if rel == nil {
+				if lu.notFound {
 					if err := misc.SafeRemove(relPath); err == nil {
 						removed = true
 					}
 					continue
 				}
-				if sub == "hr" && r.pruneUnservedDirsForLiveRelease(ctx, rel, relPath) {
+				if sub == "hr" && r.pruneUnservedDirsForLiveRelease(ctx, lu.rel, relPath) {
 					removed = true
 				}
 			}

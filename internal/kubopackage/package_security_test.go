@@ -370,4 +370,21 @@ func TestPackageGroomEnforcesTemplateHeaderAndExpansionCaps(t *testing.T) {
 			t.Fatalf("expected headerless CacheWeight to account AST nodes, got %d", got)
 		}
 	})
+
+	t.Run("empty map schema.parameters compiles closed noParamSchema instead of nil wildcard", func(t *testing.T) {
+		pck := newMinimal()
+		pck.Schema = &PackageSchema{Parameters: map[string]interface{}{}}
+		if err := pck.Groom(nil, tmpl.PackageFunctions(false)); err != nil {
+			t.Fatalf("Groom failed on empty parameters schema map: %v", err)
+		}
+		if pck.paramSchema == nil {
+			t.Fatal("expected non-nil paramSchema when schema.parameters is {}")
+		}
+		if res, err := pck.paramSchema.Validate(map[string]interface{}{}); err != nil || !res.Valid() {
+			t.Fatalf("empty parameters map rejected by empty schema.parameters: res=%v err=%v", res, err)
+		}
+		if res, err := pck.paramSchema.Validate(map[string]interface{}{"undeclared": "val"}); err != nil || res.Valid() {
+			t.Fatalf("expected undeclared parameter to fail validation when schema.parameters is {}, got res=%v err=%v", res, err)
+		}
+	})
 }

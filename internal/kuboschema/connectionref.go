@@ -164,6 +164,9 @@ func CollectConnectionDecls(schema map[string]interface{}, isContext bool) ([]Co
 	if len(schema) == 0 {
 		return nil, nil
 	}
+	if err := validateMarkerAncestorDefaults(schema); err != nil {
+		return nil, err
+	}
 	decls := make([]ConnectionDecl, 0)
 	nodes := 0
 	err := collectConnectionDecls(schema, nil, false, false, isContext, &decls, 0, &nodes)

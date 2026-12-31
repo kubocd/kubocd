@@ -191,7 +191,7 @@ func (s *ChartSource) copyTree(name string, dst *os.Root, target string, preserv
 	if err := tracker.chargeEntry(); err != nil {
 		return err
 	}
-	if preserveLinks {
+	if preserveLinks && filepath.Clean(name) != "." {
 		linkInfo, err := s.Root.Lstat(filepath.Join(s.prefix, name))
 		if err != nil {
 			return err
@@ -281,5 +281,9 @@ func rootLinkTarget(root, target string) (string, bool) {
 	if !strings.HasPrefix(target, prefix) {
 		return "", false
 	}
-	return strings.TrimPrefix(target, prefix), true
+	rel := strings.TrimLeft(strings.TrimPrefix(target, prefix), string(filepath.Separator))
+	if rel == "" {
+		return ".", true
+	}
+	return rel, true
 }

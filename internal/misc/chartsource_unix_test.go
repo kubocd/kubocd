@@ -61,3 +61,52 @@ func TestChartReaderRejectsFIFOWithoutOpening(t *testing.T) {
 		t.Fatalf("special file probe failed: %s", output)
 	}
 }
+
+func TestChartSourceSymlinkedRootCopyAndRootLinkTargetNormalization(t *testing.T) {
+	base := t.TempDir()
+	realChart := filepath.Join(base, "real-chart")
+	if err := os.MkdirAll(realChart, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(realChart, "Chart.yaml"), []byte("apiVersion: v2\nname: demo\nversion: 0.1.0\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	linkChart := filepath.Join(base, "linked-chart")
+	if err := os.Symlink("real-chart", linkChart); err != nil {
+		t.Fatal(err)
+	}
+
+	src, err := OpenChartSource(linkChart, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = src.Close() }()
+
+	dstDir := t.TempDir()
+	dstRoot, err := os.OpenRoot(dstDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = dstRoot.Close() }()
+
+	if err := src.CopyTreeWithTracker(".", dstRoot, "staged", true, nil); err != nil {
+		t.Fatalf("CopyTreeWithTracker on symlinked root chart failed: %v", err)
+	}
+	st, err := dstRoot.Lstat("staged")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Mode()&os.ModeSymlink != 0 || !st.IsDir() {
+		t.Fatalf("expected staged target to be a real directory copy, got mode=%v", st.Mode())
+	}
+	if _, err := dstRoot.Stat("staged/Chart.yaml"); err != nil {
+		t.Fatalf("staged Chart.yaml missing: %v", err)
+	}
+
+	if rel, ok := rootLinkTarget("/workspace/root", "/workspace/root/"); !ok || rel != "." {
+		t.Fatalf("rootLinkTarget trailing slash = (%q, %v), want (\".\", true)", rel, ok)
+	}
+	if rel, ok := rootLinkTarget("/workspace/root", "/workspace/root//charts/demo"); !ok || rel != "charts/demo" {
+		t.Fatalf("rootLinkTarget repeated slash = (%q, %v), want (\"charts/demo\", true)", rel, ok)
+	}
+}

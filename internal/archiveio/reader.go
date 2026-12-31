@@ -329,7 +329,7 @@ func ReadMetadata(input io.Reader, size int64, options ...*Limits) ([]byte, erro
 		return nil, err
 	}
 	b := &budget{limits: limits}
-	if err := b.reserveMetadata(size); err != nil {
+	if err := b.reserve(&b.metadata, size, limits.MetadataSize, "archive metadata exceeds %d bytes"); err != nil {
 		return nil, err
 	}
 	b.metadata = 0
@@ -344,7 +344,7 @@ func ReadMetadata(input io.Reader, size int64, options ...*Limits) ([]byte, erro
 			}
 		}
 		n, err := input.Read(p)
-		if limitErr := b.reserveMetadata(int64(n)); limitErr != nil {
+		if limitErr := b.reserve(&b.metadata, int64(n), limits.MetadataSize, "archive metadata exceeds %d bytes"); limitErr != nil {
 			return nil, limitErr
 		}
 		_, _ = out.Write(p[:n])

@@ -100,11 +100,12 @@ func (r *ReleaseReconciler) handleHelmRelease(op *releaseOperation, rendered *ku
 // uncached LIST calls during steady-state reconciles. Deletions always carry a UID
 // precondition. Returns the sorted names of unwanted HelmReleases still present.
 func isSteadyReadyRevision(op *releaseOperation) bool {
-	if op.release.Status.Phase != kv1alpha1.ReleasePhaseReady ||
-		op.release.Status.ObservedGeneration != op.release.Generation {
-		return false
+	if op.hasEvaluatedRevision {
+		return op.steadyReadyRevision
 	}
-	return op.pckContainer == nil || op.release.Status.ProtectedRevision == op.pckContainer.Revision
+	return op.release.Status.Phase == kv1alpha1.ReleasePhaseReady &&
+		op.release.Status.ObservedGeneration == op.release.Generation &&
+		op.pckContainer == nil
 }
 
 func (r *ReleaseReconciler) deleteOrphanHelmReleases(op *releaseOperation, enabledNames map[string]struct{}) ([]string, ReconcileError) {

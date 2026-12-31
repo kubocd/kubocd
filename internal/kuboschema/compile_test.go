@@ -1611,3 +1611,121 @@ func TestSchemaCumulativeRegexParseCostCap(t *testing.T) {
 		t.Fatalf("legitimate multi-regex schema rejected: %v", err)
 	}
 }
+
+func TestAncestorDefaultsOnMarkersAndRawJSONNumberBounds(t *testing.T) {
+	const draft07 = "http://json-schema.org/draft-07/schema#"
+
+	// 1. Ancestor default populating x-kubocd-claim is rejected everywhere.
+	claimViaParentDefault := map[string]interface{}{
+		"$schema": draft07,
+		"type":    "object",
+		"default": map[string]interface{}{"db": "prod-pg"},
+		"properties": map[string]interface{}{
+			"db": map[string]interface{}{
+				"type":      "string",
+				MarkerClaim: map[string]interface{}{"contract": "postgres"},
+			},
+		},
+	}
+	if _, err := CompileSchema(claimViaParentDefault); err == nil || !strings.Contains(err.Error(), "cannot have a default") {
+		t.Fatalf("CompileSchema accepted or misreported ancestor default populating x-kubocd-claim: %v", err)
+	}
+	if _, err := CollectClaimDecls(claimViaParentDefault, false); err == nil || !strings.Contains(err.Error(), "cannot have a default") {
+		t.Fatalf("CollectClaimDecls accepted or misreported ancestor default populating x-kubocd-claim: %v", err)
+	}
+
+	// 2. Ancestor default populating x-kubocd-connection-ref or array items is rejected.
+	connViaParentDefault := map[string]interface{}{
+		"$schema": draft07,
+		"type":    "object",
+		"default": map[string]interface{}{"db": "prod-pg"},
+		"properties": map[string]interface{}{
+			"db": map[string]interface{}{
+				"type":              "string",
+				MarkerConnectionRef: map[string]interface{}{"contract": "postgres"},
+			},
+		},
+	}
+	if _, err := CompileSchema(connViaParentDefault); err == nil || !strings.Contains(err.Error(), "ancestor default") {
+		t.Fatalf("CompileSchema accepted or misreported ancestor default populating x-kubocd-connection-ref: %v", err)
+	}
+	if _, err := CollectConnectionDecls(connViaParentDefault, false); err == nil || !strings.Contains(err.Error(), "ancestor default") {
+		t.Fatalf("CollectConnectionDecls accepted or misreported ancestor default populating x-kubocd-connection-ref: %v", err)
+	}
+
+	arrayItemsConnDefault := map[string]interface{}{
+		"$schema": draft07,
+		"type":    "object",
+		"properties": map[string]interface{}{
+			"dbs": map[string]interface{}{
+				"type":    "array",
+				"default": []interface{}{"prod-pg"},
+				"items": map[string]interface{}{
+					"type":              "string",
+					MarkerConnectionRef: map[string]interface{}{"contract": "postgres"},
+				},
+			},
+		},
+	}
+	if _, err := CompileSchema(arrayItemsConnDefault); err == nil || !strings.Contains(err.Error(), "ancestor default") {
+		t.Fatalf("CompileSchema accepted non-empty array default on x-kubocd-connection-ref items: %v", err)
+	}
+
+	shadowedLeafConnDefault := map[string]interface{}{
+		"$schema": draft07,
+		"type":    "object",
+		"default": map[string]interface{}{"listenPort": 5432},
+		"properties": map[string]interface{}{
+			"listenPort": map[string]interface{}{"type": "integer"},
+			"db": map[string]interface{}{
+				"type":              "string",
+				"default":           "{{ .Context.defaultPg }}",
+				MarkerConnectionRef: map[string]interface{}{"contract": "postgres"},
+			},
+		},
+	}
+	if _, err := CompileSchema(shadowedLeafConnDefault); err == nil || !strings.Contains(err.Error(), "shadow") {
+		t.Fatalf("CompileSchema accepted ancestor default shadowing a leaf connectionRef default: %v", err)
+	}
+
+	// 3. Positive cases: ancestor default populating only non-marker siblings and empty [] array default pass.
+	validSiblingAndEmptyArray := map[string]interface{}{
+		"$schema": draft07,
+		"type":    "object",
+		"default": map[string]interface{}{"listenPort": 5432},
+		"properties": map[string]interface{}{
+			"listenPort": map[string]interface{}{"type": "integer"},
+			"dbClaim": map[string]interface{}{
+				"type":      "string",
+				MarkerClaim: map[string]interface{}{"contract": "postgres"},
+			},
+			"extraConns": map[string]interface{}{
+				"type":    "array",
+				"default": []interface{}{},
+				"items": map[string]interface{}{
+					"type":              "string",
+					MarkerConnectionRef: map[string]interface{}{"contract": "postgres"},
+				},
+			},
+		},
+	}
+	if _, err := CompileSchema(validSiblingAndEmptyArray); err != nil {
+		t.Fatalf("legitimate sibling default and empty array default rejected: %v", err)
+	}
+
+	// 4. Raw json.Number exponent bounds enforced in checkRawGoShape.
+	if _, err := CompileSchema(map[string]interface{}{
+		"$schema": draft07,
+		"type":    "number",
+		"minimum": json.Number("1e-500000"),
+	}); err == nil {
+		t.Fatal("expected unbounded json.Number exponent to be rejected")
+	}
+	if _, err := CompileSchema(map[string]interface{}{
+		"$schema": draft07,
+		"type":    "number",
+		"minimum": json.Number("3.14"),
+	}); err != nil {
+		t.Fatalf("valid json.Number rejected: %v", err)
+	}
+}

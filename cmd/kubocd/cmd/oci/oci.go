@@ -46,7 +46,15 @@ const (
 	ociPullTimeout             = 5 * time.Minute
 	credentialHelperTimeout    = 10 * time.Second
 	maxCredentialHelperOutByte = 64 << 10
+	maxDumpOCILayers           = 256
+	maxOCIJSONDepth            = 64
+	maxOCIJSONNodes            = 50000
 )
+
+type ociEntryKey struct {
+	mediaType string
+	digest    digest.Digest
+}
 
 type Operation struct {
 	AllowInsecureCredentials bool
@@ -59,6 +67,7 @@ type Operation struct {
 	Chart                    bool
 	Output                   string
 	extractedChartDigests    map[digest.Digest]bool
+	cumulativeChartLimits    *archiveio.Limits
 }
 
 func DumpOci(op *Operation) error {
@@ -73,12 +82,18 @@ func DumpOci(op *Operation) error {
 	}
 	defer func() { _ = work.Root.Close() }()
 	index := &v1.Index{}
-	if err = loadJSONAt(work, "oci-image/index.json", index); err != nil {
+	if err = loadJSONAt(work, "oci-image/index.json", op.ArchiveLimits, index); err != nil {
 		return fmt.Errorf("fail to decode index.json: %v", err)
 	}
-	fmt.Printf("---------------------- index.json:\n%s\n", misc.SanitizePrintableMultiline(string(misc.Any2Yaml(index))))
+	indexYAML, err := misc.MarshalYAML(index)
+	if err != nil {
+		return fmt.Errorf("fail to format index.json: %w", err)
+	}
+	fmt.Printf("---------------------- index.json:\n%s\n", misc.SanitizePrintableMultiline(string(indexYAML)))
 
 	seenDigests := make(map[digest.Digest]struct{}, len(index.Manifests))
+	seenEntries := make(map[ociEntryKey]struct{})
+	totalLayers := 0
 	for idx, descriptor := range index.Manifests {
 		if _, dup := seenDigests[descriptor.Digest]; dup {
 			continue
@@ -87,18 +102,26 @@ func DumpOci(op *Operation) error {
 		if err := dumpEntry(fmt.Sprintf("index.descriptor#%d", idx), descriptor.MediaType, descriptor.Digest, op); err != nil {
 			return err
 		}
-		if descriptor.MediaType == "application/vnd.oci.image.manifest.v1+json" || descriptor.MediaType == "application/vnd.docker.distribution.manifest.v2+json" {
+		if descriptor.MediaType == "application/vnd.oci.image.manifest.v1+json" ||
+			descriptor.MediaType == "application/vnd.docker.distribution.manifest.v2+json" {
 			manifest := &v1.Manifest{}
-			if err := loadBlobJSON(work, descriptor.Digest, manifest); err != nil {
+			if err := loadBlobJSON(work, descriptor.Digest, op.ArchiveLimits, manifest); err != nil {
 				return fmt.Errorf("fail to decode manifest %q: %w", descriptor.Digest, err)
 			}
-			// Dump config
+			if len(manifest.Layers) > maxDumpOCILayers-totalLayers {
+				return fmt.Errorf("OCI manifest exceeds maximum of %d layers", maxDumpOCILayers)
+			}
+			totalLayers += len(manifest.Layers)
 			err := dumpEntry(fmt.Sprintf("index.descriptor#%d.config", idx), manifest.Config.MediaType, manifest.Config.Digest, op)
 			if err != nil {
 				return err
 			}
-			// And dump loyers
 			for idx2, layer := range manifest.Layers {
+				key := ociEntryKey{mediaType: layer.MediaType, digest: layer.Digest}
+				if _, dup := seenEntries[key]; dup {
+					continue
+				}
+				seenEntries[key] = struct{}{}
 				err := dumpEntry(fmt.Sprintf("index.descriptor#%d.layer[%d]", idx, idx2), layer.MediaType, layer.Digest, op)
 				if err != nil {
 					return err
@@ -136,7 +159,8 @@ func FetchOciImage(printPrefix string, op *Operation) (string, error) {
 	//fmt.Printf("Connect to repo '%s'\n", imageRepo)
 	repo, err := remote.NewRepository(op.ImageRepo)
 	if err != nil {
-		return loc, fmt.Errorf("fail to connect to repo '%s': %v", op.ImageRepo, err)
+		return loc, fmt.Errorf("fail to connect to repo '%s': %s",
+			misc.SanitizePrintableText(op.ImageRepo), misc.SanitizePrintableMultiline(err.Error()))
 	}
 	repo.PlainHTTP = op.Insecure
 
@@ -158,7 +182,9 @@ func FetchOciImage(printPrefix string, op *Operation) (string, error) {
 	// Pull the image
 	_, err = oras.Copy(ctx, repo, op.ImageTag, dst, op.ImageTag, oras.DefaultCopyOptions)
 	if err != nil {
-		return loc, fmt.Errorf("fail to pull image '%s%s%s': %v", op.ImageRepo, refSep, op.ImageTag, err)
+		return loc, fmt.Errorf("fail to pull image '%s%s%s': %s",
+			misc.SanitizePrintableText(op.ImageRepo), refSep,
+			misc.SanitizePrintableText(op.ImageTag), misc.SanitizePrintableMultiline(err.Error()))
 	}
 	//fmt.Printf("OCI image downloaded to %s\n", loc)
 	//fmt.Printf("---------------------- descriptor:\n%v\n", misc.Map2YamlStr(descriptor))
@@ -178,11 +204,15 @@ func dumpEntry(prefix string, mediaType string, value digest.Digest, op *Operati
 	safeMediaType := misc.SanitizePrintableText(mediaType)
 	if strings.HasSuffix(mediaType, "+json") {
 		content := make(map[string]interface{})
-		if err := loadJSONAt(work, name, &content); err != nil {
+		if err := loadJSONAt(work, name, op.ArchiveLimits, &content); err != nil {
+			return err
+		}
+		yamlBytes, err := misc.MarshalYAML(content)
+		if err != nil {
 			return err
 		}
 		fmt.Printf("-------------------- %s blob:%s... mediaType:'%s'\n%s\n",
-			prefix, value[:15], safeMediaType, misc.SanitizePrintableMultiline(string(misc.Any2Yaml(content))))
+			prefix, value[:15], safeMediaType, misc.SanitizePrintableMultiline(string(yamlBytes)))
 	} else if strings.HasSuffix(mediaType, "tar+gzip") || strings.HasSuffix(mediaType, "tar.gzip") {
 		contents, err := misc.ListTarGzContentsAt(work, name, op.ArchiveLimits)
 		if err != nil {
@@ -190,11 +220,14 @@ func dumpEntry(prefix string, mediaType string, value digest.Digest, op *Operati
 		}
 		fmt.Printf("-------------------- %s blob:%s... mediaType:'%s'\n%s\n", prefix, value[:15], safeMediaType, contents)
 		if op.Chart && op.Output != "" && mediaType == global.HelmChartMediaType {
-			tagForDir := op.ImageTag
 			if op.extractedChartDigests == nil {
 				op.extractedChartDigests = make(map[digest.Digest]bool)
 			}
-			if len(op.extractedChartDigests) > 0 && !op.extractedChartDigests[value] {
+			if op.extractedChartDigests[value] {
+				return nil
+			}
+			tagForDir := op.ImageTag
+			if len(op.extractedChartDigests) > 0 {
 				tagForDir = op.ImageTag + "@" + value.String()
 			}
 			op.extractedChartDigests[value] = true
@@ -208,7 +241,13 @@ func dumpEntry(prefix string, mediaType string, value digest.Digest, op *Operati
 				misc.SanitizePrintableText(path.Base(op.ImageRepo)),
 				misc.SanitizePrintableText(op.ImageTag),
 				target.Path())
-			return tgz.ExtractAllAt(work, name, target, op.ArchiveLimits)
+			extractLimits := op.nextChartExtractLimits()
+			stats, err := tgz.ExtractAllAtWithStats(work, name, target, extractLimits)
+			if err != nil {
+				return err
+			}
+			op.consumeChartExtractStats(stats)
+			return nil
 		}
 	} else {
 		fmt.Printf("-------------------- %s blob:%s... mediaType:'%s'\n%s\n",
@@ -263,20 +302,73 @@ func blobName(value digest.Digest) (string, error) {
 	return path.Join("oci-image", "blobs", value.Algorithm().String(), value.Encoded()), nil
 }
 
-func loadJSONAt(source misc.RootedDir, name string, value interface{}) error {
-	data, err := source.ReadFile(name)
+func loadJSONAt(source misc.RootedDir, name string, limits *archiveio.Limits, value interface{}) error {
+	f, err := source.OpenRegular(name)
 	if err != nil {
+		return err
+	}
+	defer func() { _ = f.Close() }()
+	info, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	data, err := archiveio.ReadMetadata(f, info.Size(), limits)
+	if err != nil {
+		return err
+	}
+	if err := misc.CheckJSONBounds(data, maxOCIJSONDepth, maxOCIJSONNodes); err != nil {
 		return err
 	}
 	return json.Unmarshal(data, value)
 }
 
-func loadBlobJSON(source misc.RootedDir, value digest.Digest, object interface{}) error {
+func loadBlobJSON(source misc.RootedDir, value digest.Digest, limits *archiveio.Limits, object interface{}) error {
 	name, err := blobName(value)
 	if err != nil {
 		return err
 	}
-	return loadJSONAt(source, name, object)
+	return loadJSONAt(source, name, limits, object)
+}
+
+func (op *Operation) nextChartExtractLimits() *archiveio.Limits {
+	base := archiveio.Defaults()
+	if op.ArchiveLimits != nil {
+		base = *op.ArchiveLimits
+	}
+	if base.Disabled {
+		return &base
+	}
+	if op.cumulativeChartLimits == nil {
+		cum := base
+		cum.StreamSize = scaleOCIBudget(base.StreamSize, 4)
+		cum.ContentSize = scaleOCIBudget(base.ContentSize, 4)
+		cum.Entries = min(scaleOCIBudget(base.Entries, 4), 1<<20)
+		op.cumulativeChartLimits = &cum
+	}
+	next := base
+	next.StreamSize = min(base.StreamSize, op.cumulativeChartLimits.StreamSize)
+	next.ContentSize = min(base.ContentSize, op.cumulativeChartLimits.ContentSize)
+	next.Entries = min(base.Entries, op.cumulativeChartLimits.Entries)
+	return &next
+}
+
+func (op *Operation) consumeChartExtractStats(stats archiveio.Stats) {
+	if op.cumulativeChartLimits == nil || op.cumulativeChartLimits.Disabled {
+		return
+	}
+	op.cumulativeChartLimits.StreamSize -= stats.StreamBytes
+	op.cumulativeChartLimits.ContentSize -= stats.ContentBytes
+	op.cumulativeChartLimits.Entries -= stats.Entries
+}
+
+func scaleOCIBudget(base, mult int64) int64 {
+	if base <= 0 {
+		return 0
+	}
+	if base > (1<<62)/mult {
+		return 1 << 62
+	}
+	return base * mult
 }
 
 // GetCredentials retrieves registry-scoped credentials from environment variables
@@ -468,13 +560,13 @@ func GetContentFromOci(printPrefix string, op *Operation, mediaType string) (arc
 	}
 	defer func() { _ = work.Root.Close() }()
 	index := &v1.Index{}
-	if err = loadJSONAt(work, "oci-image/index.json", index); err != nil {
+	if err = loadJSONAt(work, "oci-image/index.json", op.ArchiveLimits, index); err != nil {
 		return "", fmt.Errorf("fail to decode index.json: %v", err)
 	}
 	for _, descriptor := range index.Manifests {
 		if descriptor.MediaType == "application/vnd.oci.image.manifest.v1+json" || descriptor.MediaType == "application/vnd.docker.distribution.manifest.v2+json" {
 			manifest := &v1.Manifest{}
-			if err := loadBlobJSON(work, descriptor.Digest, manifest); err != nil {
+			if err := loadBlobJSON(work, descriptor.Digest, op.ArchiveLimits, manifest); err != nil {
 				return "", fmt.Errorf("fail to decode manifest %q: %w", descriptor.Digest, err)
 			}
 			// And dump layers

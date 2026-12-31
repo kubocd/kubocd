@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"kubocd/api/v1alpha1"
+	"kubocd/cmd/kubocd/cmd/cmn"
 	"kubocd/internal/k8sapi"
 	"kubocd/internal/misc"
 	"os"
@@ -128,7 +129,7 @@ var connectionsCmd = &cobra.Command{
 			return displayLinks(links)
 		}()
 		if err != nil {
-			_, _ = fmt.Fprintf(os.Stderr, "ERROR: %s\n", err.Error())
+			cmn.PrintCLIError(err)
 			os.Exit(1)
 		}
 	},
@@ -170,7 +171,8 @@ func buildLinks(ctx context.Context, k8sClient client.Client, releaseName string
 	for _, connection := range connections {
 		// The parent release of a Connection is its controller, in the same namespace
 		source := v1alpha1.NamespacedName{}
-		if owner := metav1.GetControllerOf(&connection); owner != nil {
+		if owner := metav1.GetControllerOf(&connection); owner != nil &&
+			owner.APIVersion == v1alpha1.GroupVersion.String() && owner.Kind == "Release" {
 			source.Namespace = connection.Namespace
 			source.Name = owner.Name
 		}
@@ -287,11 +289,16 @@ func displayLinks(links []Link) error {
 		if err != nil {
 			return fmt.Errorf("unable to encode links as json: %w", err)
 		}
-		fmt.Println(string(out))
+		fmt.Println(misc.SanitizePrintableMultiline(string(out)))
 	case "yaml":
-		fmt.Print(string(misc.Any2Yaml(links)))
+		out, err := misc.MarshalYAML(links)
+		if err != nil {
+			return fmt.Errorf("unable to encode links as yaml: %w", err)
+		}
+		fmt.Print(misc.SanitizePrintableMultiline(string(out)))
 	default:
-		return fmt.Errorf("invalid output format: '%s'. Must be one of table|json|yaml", connectionsParams.output)
+		return fmt.Errorf("invalid output format: '%s'. Must be one of table|json|yaml",
+			misc.SanitizePrintableText(connectionsParams.output))
 	}
 	return nil
 }
@@ -307,7 +314,7 @@ func displayLinksAsTable(links []Link) error {
 	for _, link := range links {
 		row := []string{
 			displayNamespacedName(link.SourceRelease.Namespace, link.SourceRelease.Name),
-			link.Contract,
+			misc.SanitizePrintableText(link.Contract),
 		}
 		if connectionsParams.showConnection {
 			row = append(row, displayConnection(link.Connection.Kind, link.Connection.Namespace, link.Connection.Name))
@@ -325,7 +332,7 @@ func displayNamespacedName(namespace, name string) string {
 	if name == "" {
 		return "-"
 	}
-	return fmt.Sprintf("%s:%s", namespace, name)
+	return fmt.Sprintf("%s:%s", misc.SanitizePrintableText(namespace), misc.SanitizePrintableText(name))
 }
 
 // displayConnection renders a connection reference.

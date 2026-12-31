@@ -244,18 +244,19 @@ func bimHandleConnectionRef(ctx context.Context, idx int, consumerNamespace stri
 		ns = consumerNamespace
 	}
 	nsName := types.NamespacedName{Namespace: ns, Name: input.ConnectionRef.Name}
+	// Record watch reference upfront for all outcomes (NotFound, disallowed, wrong contract, or ready)
+	// so creating, authorizing, or fixing the Connection triggers Release reconciliation.
+	if rerr := resultCollector.addWatchedInputConnection(idx, kv1alpha1.InputConnectionReference{
+		Kind:      kv1alpha1.KindConnection,
+		Name:      nsName.Name,
+		Namespace: nsName.Namespace,
+	}); rerr != nil {
+		return rerr
+	}
 	connection := &kv1alpha1.Connection{}
 	err := helper.Get(ctx, nsName, connection)
 	if err != nil {
 		if k8serrors.IsNotFound(err) {
-			// Record watch reference even if missing so creation triggers reconciliation.
-			if rerr := resultCollector.addWatchedInputConnection(idx, kv1alpha1.InputConnectionReference{
-				Kind:      kv1alpha1.KindConnection,
-				Name:      nsName.Name,
-				Namespace: nsName.Namespace,
-			}); rerr != nil {
-				return rerr
-			}
 			return bimFilterConnection(ctx, helper, consumerNamespace, nil, idx, input, resultCollector)
 		}
 		return NewReconcileError(fmt.Errorf("input#%d: could not get the %s: %s", idx+1, kv1alpha1.KindConnection, apiError(err)), false, "")
@@ -263,13 +264,6 @@ func bimHandleConnectionRef(ctx context.Context, idx int, consumerNamespace stri
 	// Anti-oracle gate: a cross-namespace Connection that does not allow consumerNamespace
 	// must behave identically to NotFound (same status, message, and optional handling).
 	if !connection.AllowsNamespace(consumerNamespace) {
-		if rerr := resultCollector.addWatchedInputConnection(idx, kv1alpha1.InputConnectionReference{
-			Kind:      kv1alpha1.KindConnection,
-			Name:      nsName.Name,
-			Namespace: nsName.Namespace,
-		}); rerr != nil {
-			return rerr
-		}
 		return bimFilterConnection(ctx, helper, consumerNamespace, nil, idx, input, resultCollector)
 	}
 	if connection.Spec.Contract != input.Contract {

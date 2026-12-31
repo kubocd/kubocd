@@ -23,40 +23,57 @@ import (
 	"path"
 )
 
+// PrintCLIError writes a terminal-safe error line to os.Stderr, escaping ANSI/OSC/C1
+// control codes and Unicode BiDi overrides that could originate from remote responses.
+func PrintCLIError(err error) {
+	if err == nil {
+		return
+	}
+	_, _ = fmt.Fprintf(os.Stderr, "ERROR: %s\n", misc.SanitizePrintableMultiline(err.Error()))
+}
+
 func Dump(output string, fileName string, ap interface{}) {
 	if err := DumpErr(output, fileName, ap); err != nil {
-		_, _ = fmt.Fprintf(os.Stderr, "ERROR: %s\n", err.Error())
+		PrintCLIError(err)
 		os.Exit(1)
 	}
 }
 
 func DumpErr(output string, fileName string, ap interface{}) error {
+	yamlBytes, err := misc.MarshalYAML(ap)
+	if err != nil {
+		return err
+	}
 	var out string
 	if fileName != "" {
-		out = fmt.Sprintf("# ====================================  %s:\n---\n%s\n", fileName, misc.Any2Yaml(ap))
+		out = fmt.Sprintf("# ====================================  %s:\n---\n%s\n", fileName, yamlBytes)
 	} else {
-		out = fmt.Sprintf("---\n%s\n", misc.Any2Yaml(ap))
+		out = fmt.Sprintf("---\n%s\n", yamlBytes)
 	}
 	if output != "" {
 		target := path.Join(output, fileName)
 		if err := os.WriteFile(target, []byte(out), 0o600); err != nil {
 			return err
 		}
-		fmt.Printf("Create %s\n", target)
+		fmt.Printf("Create %s\n", misc.SanitizePrintableText(target))
 	} else {
-		fmt.Print(out)
+		fmt.Print(misc.SanitizePrintableMultiline(out))
 	}
 	return nil
 }
 
 func DumpAppend(target misc.RootedDir, fileName string, ap interface{}) error {
-	out := fmt.Sprintf("---\n%s\n", misc.Any2Yaml(ap))
+	yamlBytes, err := misc.MarshalYAML(ap)
+	if err != nil {
+		return err
+	}
+	out := fmt.Sprintf("---\n%s\n", yamlBytes)
 	return target.AppendFile(fileName, []byte(out))
 }
 
 func DumpTxt(output string, fileName string, txt string) {
 	if err := DumpTxtErr(output, fileName, txt); err != nil {
-		_, _ = fmt.Fprintf(os.Stderr, "ERROR: %s\n", err.Error())
+		PrintCLIError(err)
 		os.Exit(1)
 	}
 }
@@ -73,9 +90,9 @@ func DumpTxtErr(output string, fileName string, txt string) error {
 		if err := os.WriteFile(target, []byte(out), 0o600); err != nil {
 			return err
 		}
-		fmt.Printf("Create %s\n", target)
+		fmt.Printf("Create %s\n", misc.SanitizePrintableText(target))
 	} else {
-		fmt.Print(out)
+		fmt.Print(misc.SanitizePrintableMultiline(out))
 	}
 	return nil
 }

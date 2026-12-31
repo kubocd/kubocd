@@ -102,6 +102,9 @@ func isBenignEmptyPathQueryAt(u *url.URL, rest string, qIdx, atIdx int, reparsed
 // leaving credential material outside u.User.
 // Real dotted hostnames with a non-empty path are never rewritten.
 func stripMalformedUserinfo(rawURL string, u *url.URL, hadUser bool) (string, bool) {
+	if u != nil && strings.EqualFold(u.Scheme, "file") {
+		return rawURL, false
+	}
 	schemeIdx := strings.Index(rawURL, "://")
 	if schemeIdx < 0 {
 		return rawURL, false
@@ -175,7 +178,9 @@ func StripURLCredentials(rawURL string) string {
 		if u.User != nil {
 			_, hasPass := u.User.Password()
 			isSSH := strings.EqualFold(u.Scheme, "ssh")
-			hadSecretUserinfo := hasPass || !isSSH
+			benignPasswordlessSSH := isSSH && !hasPass &&
+				u.Path != "" && !strings.Contains(u.RawQuery, "@") && !strings.Contains(u.Fragment, "@")
+			hadSecretUserinfo := !benignPasswordlessSSH
 			sshUser := ""
 			if isSSH {
 				sshUser = u.User.Username()
@@ -185,6 +190,9 @@ func StripURLCredentials(rawURL string) string {
 			if hadSecretUserinfo {
 				if stripped, ok := stripMalformedUserinfo(cleaned, u, true); ok {
 					cleaned = stripped
+					if !hasPass {
+						sshUser = ""
+					}
 				}
 				if strings.Contains(cleaned, "@") {
 					return redactedURLPlaceholder
@@ -219,7 +227,8 @@ func StripURLCredentials(rawURL string) string {
 func hasMalformedGitUserinfo(rawURL string, u *url.URL) bool {
 	if u.User != nil {
 		_, hasPass := u.User.Password()
-		if strings.EqualFold(u.Scheme, "ssh") && !hasPass {
+		if strings.EqualFold(u.Scheme, "ssh") && !hasPass &&
+			u.Path != "" && !strings.Contains(u.RawQuery, "@") && !strings.Contains(u.Fragment, "@") {
 			return false
 		}
 		uCopy := *u
@@ -465,7 +474,7 @@ func newGitCredentialPolicy(rawURL string) (*gitCredentialPolicy, error) {
 	}
 	lowerURL := strings.ToLower(rawURL)
 	if !strings.HasPrefix(lowerURL, gitHTTPS+"://") && !strings.HasPrefix(lowerURL, gitHTTP+"://") {
-		if err == nil && u.User != nil && hasMalformedGitUserinfo(rawURL, u) {
+		if err == nil && hasMalformedGitUserinfo(rawURL, u) {
 			return nil, errors.New("invalid Git URL")
 		}
 		return policy, nil

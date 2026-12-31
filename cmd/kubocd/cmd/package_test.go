@@ -14,17 +14,26 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
+//nolint:goconst // test inputs read better inline
 package cmd
 
 import (
+	"context"
 	kv1alpha1 "kubocd/api/v1alpha1"
+	"kubocd/cmd/kubocd/cmd/cmn"
+	"kubocd/internal/archiveio"
 	"kubocd/internal/controller"
 	"kubocd/internal/misc"
+	"kubocd/internal/testarchive"
 	"os"
 	"path"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 )
 
 // The registry address is closed, and the credentials come from the
@@ -135,6 +144,139 @@ modules:
 	t.Run("strips oci:// prefix cleanly before path.Join", func(t *testing.T) {
 		if got := path.Join(kv1alpha1.StripOCIScheme("oci://quay.io/org/pkgs"), "demo"); got != "quay.io/org/pkgs/demo" {
 			t.Fatalf("stripped repo join = %q, want quay.io/org/pkgs/demo", got)
+		}
+	})
+}
+
+func TestBuildPackageChartIndexAndConnectionsOutput(t *testing.T) {
+	t.Run("buildPackageChartIndexAt ignores values.yaml alias bomb and rejects Chart.yaml alias bomb", func(t *testing.T) {
+		assembly, err := misc.OpenRootedDir(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = assembly.Root.Close() }()
+
+		var bomb strings.Builder
+		bomb.WriteString("a0: &a0 [\"x\",\"x\",\"x\",\"x\",\"x\",\"x\",\"x\",\"x\"]\n")
+		for i := 1; i <= 20; i++ {
+			bomb.WriteString("a")
+			bomb.WriteString(strings.Repeat("", 0))
+			bomb.WriteString(string(rune('a' + (i % 26))))
+		}
+		// Classic exponential YAML alias chain inside values.yaml.
+		aliasValues := `
+l0: &l0 ["boom","boom","boom","boom","boom","boom","boom","boom"]
+l1: &l1 [*l0,*l0,*l0,*l0,*l0,*l0,*l0,*l0]
+l2: &l2 [*l1,*l1,*l1,*l1,*l1,*l1,*l1,*l1]
+l3: &l3 [*l2,*l2,*l2,*l2,*l2,*l2,*l2,*l2]
+l4: &l4 [*l3,*l3,*l3,*l3,*l3,*l3,*l3,*l3]
+l5: &l5 [*l4,*l4,*l4,*l4,*l4,*l4,*l4,*l4]
+l6: &l6 [*l5,*l5,*l5,*l5,*l5,*l5,*l5,*l5]
+l7: &l7 [*l6,*l6,*l6,*l6,*l6,*l6,*l6,*l6]
+`
+		validChartTgz := testarchive.Gzip(t, testarchive.Raw(t,
+			testarchive.Entry{Name: "demo/Chart.yaml", Data: "apiVersion: v2\nname: demo\nversion: 1.2.3\n"},
+			testarchive.Entry{Name: "demo/values.yaml", Data: aliasValues},
+		))
+		if err := assembly.WriteFile("demo-1.2.3.tgz", validChartTgz, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		lim := archiveio.Defaults()
+		idx, err := buildPackageChartIndexAt(assembly, []cmn.ArchiveInfo{{Name: "demo-1.2.3.tgz"}}, &lim)
+		if err != nil {
+			t.Fatalf("buildPackageChartIndexAt failed on chart with values.yaml aliases: %v", err)
+		}
+		if len(idx.Entries["demo"]) != 1 || idx.Entries["demo"][0].Version != "1.2.3" {
+			t.Fatalf("unexpected indexed chart entries: %+v", idx.Entries)
+		}
+
+		// Alias bomb or colliding keys inside Chart.yaml itself is rejected fail-closed by CheckYAMLKeys.
+		badChartTgz := testarchive.Gzip(t, testarchive.Raw(t,
+			testarchive.Entry{Name: "demo/Chart.yaml", Data: "apiVersion: v2\nname: demo\nversion: 1.0.0\n" + aliasValues},
+		))
+		if err := assembly.WriteFile("bad-1.0.0.tgz", badChartTgz, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := buildPackageChartIndexAt(assembly, []cmn.ArchiveInfo{{Name: "bad-1.0.0.tgz"}}, &lim); err == nil {
+			t.Fatal("expected Chart.yaml YAML alias bomb to be rejected by buildPackageChartIndexAt")
+		}
+	})
+
+	t.Run("connections verifies Release controller owner and escapes terminal sequences", func(t *testing.T) {
+		sch := runtime.NewScheme()
+		_ = kv1alpha1.AddToScheme(sch)
+		isCtrl := true
+		relConn := kv1alpha1.Connection{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: "apps",
+				Name:      "pg-rel",
+				OwnerReferences: []metav1.OwnerReference{{
+					APIVersion: kv1alpha1.GroupVersion.String(),
+					Kind:       "Release",
+					Name:       "provider-rel",
+					Controller: &isCtrl,
+				}},
+			},
+			Spec: kv1alpha1.ConnectionSpec{Contract: "pg\x1b]52;c;X\x07\u202e"},
+		}
+		spoofConn := kv1alpha1.Connection{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: "apps",
+				Name:      "pg-spoof",
+				OwnerReferences: []metav1.OwnerReference{{
+					APIVersion: "v1",
+					Kind:       "ConfigMap",
+					Name:       "not-a-release",
+					Controller: &isCtrl,
+				}},
+			},
+			Spec: kv1alpha1.ConnectionSpec{Contract: "postgres"},
+		}
+		k8sCl := fake.NewClientBuilder().WithScheme(sch).WithObjects(&relConn, &spoofConn).Build()
+		origParams := connectionsParams
+		t.Cleanup(func() { connectionsParams = origParams })
+		connectionsParams.allNamespaces = true
+		connectionsParams.unused = true
+		connectionsParams.showConnection = true
+		connectionsParams.contract = ""
+
+		links, err := buildLinks(context.Background(), k8sCl, "")
+		if err != nil {
+			t.Fatalf("buildLinks failed: %v", err)
+		}
+		if len(links) != 2 {
+			t.Fatalf("expected 2 links, got %d", len(links))
+		}
+		for _, lk := range links {
+			if lk.Connection.Name == "pg-spoof" && lk.SourceRelease.Name != "" {
+				t.Fatalf("non-Release controller owner wrongly attributed as SourceRelease: %+v", lk)
+			}
+			if lk.Connection.Name == "pg-rel" && lk.SourceRelease.Name != "provider-rel" {
+				t.Fatalf("Release controller owner missing from SourceRelease: %+v", lk)
+			}
+		}
+
+		for _, fmtMode := range []string{"table", "yaml", "json"} {
+			connectionsParams.output = fmtMode
+			origStdout := os.Stdout
+			rPipe, wPipe, perr := os.Pipe()
+			if perr != nil {
+				t.Fatal(perr)
+			}
+			os.Stdout = wPipe
+			derr := displayLinks(links)
+			_ = wPipe.Close()
+			os.Stdout = origStdout
+			if derr != nil {
+				t.Fatalf("displayLinks(%s) failed: %v", fmtMode, derr)
+			}
+			var outBuf [2048]byte
+			n, _ := rPipe.Read(outBuf[:])
+			_ = rPipe.Close()
+			rendered := string(outBuf[:n])
+			if strings.ContainsRune(rendered, '\x1b') || strings.ContainsRune(rendered, '\u202e') {
+				t.Fatalf("displayLinks(%s) leaked raw ANSI/BiDi rune: %q", fmtMode, rendered)
+			}
 		}
 	})
 }

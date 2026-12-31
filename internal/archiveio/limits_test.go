@@ -25,6 +25,8 @@ import (
 	"io"
 	"kubocd/internal/testarchive"
 	"math"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -336,5 +338,40 @@ func TestCLIArchiveCumulativeCopyMetadataBudget(t *testing.T) {
 	var third bytes.Buffer
 	if err := r.CopyMetadata(&third); !errors.Is(err, ErrLimit) {
 		t.Fatalf("expected ErrLimit on third CopyMetadata call, got %v", err)
+	}
+}
+
+func TestReadMetadataMultiChunkBoundaryWithoutSpinOrOffByOne(t *testing.T) {
+	for _, metaLimit := range []int64{64 << 10, Defaults().MetadataSize} {
+		lim := Defaults()
+		lim.MetadataSize = metaLimit
+
+		// Exact limit succeeds on both in-memory Reader and *os.File.
+		exactData := bytes.Repeat([]byte("m"), int(metaLimit))
+		got, err := ReadMetadata(bytes.NewReader(exactData), 0, &lim)
+		if err != nil || int64(len(got)) != metaLimit {
+			t.Fatalf("exact limit=%d bytes.Reader failed: len=%d err=%v", metaLimit, len(got), err)
+		}
+
+		// MetadataSize+1 and MetadataSize+2 fail immediately with ErrLimit (no spin loop, no off-by-one).
+		for _, delta := range []int64{1, 2} {
+			over := bytes.Repeat([]byte("x"), int(metaLimit+delta))
+			if _, err := ReadMetadata(bytes.NewReader(over), 0, &lim); !errors.Is(err, ErrLimit) {
+				t.Fatalf("limit=%d+%d bytes.Reader: got %v, want ErrLimit", metaLimit, delta, err)
+			}
+			fp := filepath.Join(t.TempDir(), "meta.yaml")
+			if werr := os.WriteFile(fp, over, 0o600); werr != nil {
+				t.Fatal(werr)
+			}
+			f, oerr := os.Open(fp)
+			if oerr != nil {
+				t.Fatal(oerr)
+			}
+			_, ferr := ReadMetadata(f, 0, &lim)
+			_ = f.Close()
+			if !errors.Is(ferr, ErrLimit) {
+				t.Fatalf("limit=%d+%d *os.File: got %v, want ErrLimit", metaLimit, delta, ferr)
+			}
+		}
 	}
 }

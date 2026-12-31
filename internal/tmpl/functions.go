@@ -1589,17 +1589,66 @@ func escapeBuiltinWithState(state *PackageState, name string, fn func(...interfa
 		return "", err
 	}
 	size, nodes, mapEntries := boundedArgsStats(args, false)
-	if err := state.chargeTicks(max(1, len(args)/16, containerFormatTicks(nodes, mapEntries))); err != nil {
+	if err := state.chargeTicks(max(1, len(args)/16, size/4096, containerFormatTicks(nodes, mapEntries))); err != nil {
 		return "", err
 	}
 	if size > maxRenderedText {
 		return "", textBoundLimit(name)
+	}
+	if size > maxRenderedText/6 && exceedsEscapedTextBound(name, args, size) {
+		return "", textResultLimit(name)
 	}
 	res := fn(args...)
 	if len(res) > maxRenderedText {
 		return "", textResultLimit(name)
 	}
 	return res, nil
+}
+
+func isURLQuerySafeByte(b byte) bool {
+	return (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') ||
+		b == '-' || b == '_' || b == '.' || b == '~' || b == ' '
+}
+
+func escapedByteDelta(name string, b byte) int {
+	switch name {
+	case "html":
+		switch b {
+		case '&', '\'', '"':
+			return 4
+		case '<', '>':
+			return 3
+		case 0:
+			return 2
+		}
+	case "js":
+		if b < 0x20 || b >= 0x7f || b == '<' || b == '>' || b == '&' || b == '=' || b == '\'' || b == '"' || b == '\\' {
+			return 5
+		}
+	case "urlquery":
+		if !isURLQuerySafeByte(b) {
+			return 2
+		}
+	}
+	return 0
+}
+
+func exceedsEscapedTextBound(name string, args []interface{}, baseSize int) bool {
+	extra := 0
+	limit := maxRenderedText - baseSize
+	for _, arg := range args {
+		s, ok := arg.(string)
+		if !ok {
+			continue
+		}
+		for i := 0; i < len(s); i++ {
+			extra += escapedByteDelta(name, s[i])
+			if extra > limit {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func boundedArgsSize(args []interface{}, addNewline bool) int {

@@ -122,7 +122,7 @@ var dumpOciCmd = &cobra.Command{
 			return oci.DumpOci(op)
 		}()
 		if err != nil {
-			_, _ = fmt.Fprintf(os.Stderr, "ERROR: %s\n", err)
+			cmn.PrintCLIError(err)
 			os.Exit(1)
 		}
 	},
@@ -186,7 +186,7 @@ var dumpHrCmd = &cobra.Command{
 			return helmrepo.DumpHelmRepo(op)
 		}()
 		if err != nil {
-			_, _ = fmt.Fprintf(os.Stderr, "ERROR: %s\n", err)
+			cmn.PrintCLIError(err)
 			os.Exit(1)
 		}
 	},
@@ -240,7 +240,7 @@ var dumpPackageCmd = &cobra.Command{
 				dumpPackageParams.charts, output, dumpPackageParams.sourceOptions)
 		}()
 		if err != nil {
-			_, _ = fmt.Fprintf(os.Stderr, "ERROR: %s\n", err)
+			cmn.PrintCLIError(err)
 			os.Exit(1)
 		}
 
@@ -319,7 +319,7 @@ var dumpContextCmd = &cobra.Command{
 			return nil
 		}()
 		if err != nil {
-			_, _ = fmt.Fprintf(os.Stderr, "ERROR: %s\n", err.Error())
+			cmn.PrintCLIError(err)
 			os.Exit(1)
 		}
 	},
@@ -360,7 +360,7 @@ var dumpConfigCmd = &cobra.Command{
 			return nil
 		}()
 		if err != nil {
-			_, _ = fmt.Fprintf(os.Stderr, "ERROR: %s\n", err.Error())
+			cmn.PrintCLIError(err)
 			os.Exit(1)
 		}
 	},

@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"os"
 	"strconv"
 	"strings"
 	"testing"
@@ -213,4 +214,47 @@ func TestGitShortHostSSHAtInPathAndHTTPQueryTokenGates(t *testing.T) {
 	if strings.Contains(redacted, "SECRET_Q_TOKEN") || strings.Contains(redacted, "DYN_SIG_999") {
 		t.Fatalf("query secret leaked in redacted diagnostic: %q", redacted)
 	}
+
+	// Malformed non-HTTP(S) userinfo (e.g. unencoded '#' in SSH token before '@') is rejected and scrubbed,
+	// whereas local file:/// paths containing '@' in directory names remain intact.
+	for _, badSSH := range []string{
+		"ssh://s3cr3tToken#pass@git.test/repo.git",
+		"ssh://tok@en#sec@git.test/repo.git",
+	} {
+		if _, err := newGitCredentialPolicy(badSSH); err == nil {
+			t.Fatalf("expected malformed SSH userinfo %q to be rejected", badSSH)
+		}
+		stripped := StripURLCredentials(badSSH)
+		if strings.Contains(stripped, "s3cr3tToken") ||
+			strings.Contains(stripped, "tok") || strings.Contains(stripped, "sec") {
+			t.Fatalf("StripURLCredentials(%q) leaked malformed secret: %q", badSSH, stripped)
+		}
+	}
+	const localAtFile = "file:///tmp/repo@v1/demo.git"
+	if got := StripURLCredentials(localAtFile); got != localAtFile {
+		t.Fatalf("StripURLCredentials(%q) = %q, want preserved", localAtFile, got)
+	}
+
+	// PrintCLIError escapes ANSI/OSC/C1/BiDi terminal control sequences on stderr.
+	origStderr := os.Stderr
+	rPipe, wPipe, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	os.Stderr = wPipe
+	PrintCLIError(&urlErrorStub{msg: "bad \x1b]52;c;ZWNobw==\x07 \u202e evil \x9b2J"})
+	_ = wPipe.Close()
+	os.Stderr = origStderr
+	var buf [512]byte
+	n, _ := rPipe.Read(buf[:])
+	_ = rPipe.Close()
+	gotStderr := string(buf[:n])
+	if strings.ContainsRune(gotStderr, '\x1b') ||
+		strings.ContainsRune(gotStderr, '\u202e') || strings.ContainsRune(gotStderr, '\x9b') {
+		t.Fatalf("PrintCLIError leaked raw terminal/BiDi control runes: %q", gotStderr)
+	}
 }
+
+type urlErrorStub struct{ msg string }
+
+func (e *urlErrorStub) Error() string { return e.msg }

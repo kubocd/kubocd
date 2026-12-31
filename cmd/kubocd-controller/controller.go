@@ -410,6 +410,7 @@ var controllerCmd = &cobra.Command{
 			setupLog.Error(err, "unable to clean stale chart server staging directories")
 			os.Exit(1)
 		}
+		packageFetcher.SetStagingDir(filepath.Join(serverRoot, "staging"))
 
 		// We need to set up our own kubeClient, as mgr.GetClient() will not be usable until manager is started
 		kubeClient, err := k8sapi.GetKubeClientFromConfig(ctrl.GetConfigOrDie(), scheme)
@@ -850,10 +851,6 @@ func (h *helmRepoServerRunnable) Start(ctx context.Context) error {
 		}
 		return <-serveErr
 	}
-}
-
-func newLimitListener(l net.Listener, n int) net.Listener {
-	return misc.NewLimitListener(l, n)
 }
 
 var chartDigestSegmentPattern = regexp.MustCompile(`^[0-9a-f]{12,64}$`)

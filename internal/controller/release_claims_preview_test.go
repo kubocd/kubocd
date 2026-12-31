@@ -350,4 +350,55 @@ func TestPreviewClaimsRejectsUntrustedUnreadyAmbiguousAndInvalidProvisioners(t *
 	if err := runSchemaPreview(combinatorSchema, `{"mode":"s3","bucket":42}`); err == nil {
 		t.Fatal("if:$ref predicate should trigger then type error when mode==s3 and bucket is integer")
 	}
+
+	// Asymmetric oneOf, unannounced-discriminator oneOf via $ref, literal properties named "if"/"not",
+	// and multi-hop if -> $ref outer -> $ref inner must all behave without false rejections.
+	const wave3PreviewSchema = `{
+		"$schema": "http://json-schema.org/draft-07/schema#",
+		"definitions": {
+			"innerMode": {"properties": {"mode": {"const": "tls"}}, "required": ["mode"]},
+			"outerMode": {"$ref": "#/definitions/innerMode"},
+			"branchA": {"properties": {"auth": {"const": "mtls"}}, "required": ["auth", "clientCert"]},
+			"branchB": {"properties": {"auth": {"const": "token"}}, "required": ["auth", "bearerToken"]}
+		},
+		"type": "object",
+		"properties": {
+			"mode": {"type": "string"},
+			"auth": {"type": "string"},
+			"port": {"type": "integer"},
+			"if": {"type": "string"},
+			"not": {"type": "string"}
+		},
+		"if": {"$ref": "#/definitions/outerMode"},
+		"then": {"properties": {"port": {"minimum": 443}}},
+		"oneOf": [
+			{"$ref": "#/definitions/branchA"},
+			{"$ref": "#/definitions/branchB"}
+		]
+	}`
+	// Discriminator "auth" not yet announced at all -> relaxed oneOf->anyOf succeeds.
+	if err := runSchemaPreview(wave3PreviewSchema, `{"mode":"plain","if":"literal-if","not":"literal-not","port":80}`); err != nil {
+		t.Fatalf("unannounced oneOf discriminator with literal if/not properties failed PreviewClaims: %v", err)
+	}
+	// Multi-hop if -> outerMode -> innerMode triggers then constraint when mode=="tls" and port < 443.
+	if err := runSchemaPreview(wave3PreviewSchema, `{"mode":"tls","port":80}`); err == nil {
+		t.Fatal("expected multi-hop if:$ref predicate to enforce then minimum:443 when mode==tls")
+	}
+	// Asymmetric oneOf where both stripped branches remain compatible with partial announced values succeeds.
+	const asymmetricOneOfSchema = `{
+		"$schema": "http://json-schema.org/draft-07/schema#",
+		"type": "object",
+		"properties": {
+			"host": {"type": "string"},
+			"tlsSecret": {"type": "string"},
+			"caBundle": {"type": "string"}
+		},
+		"oneOf": [
+			{"required": ["host", "tlsSecret"]},
+			{"required": ["host", "caBundle"]}
+		]
+	}`
+	if err := runSchemaPreview(asymmetricOneOfSchema, `{"host":"db.internal"}`); err != nil {
+		t.Fatalf("asymmetric oneOf with partial announced host failed PreviewClaims: %v", err)
+	}
 }

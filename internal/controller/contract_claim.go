@@ -132,6 +132,8 @@ func (c *contractClaim) unmetRequirement(ctx context.Context, requirements, conn
 	return "", nil
 }
 
+var errCELTimeout = errors.New("CEL evaluation deadline exceeded")
+
 func (c *contractClaim) check(ctx context.Context, name string, requirements, connection map[string]interface{}, limits ConditionLimits) (bool, error) {
 	ast, ok := c.checks[name]
 	if !ok {
@@ -156,7 +158,7 @@ func (c *contractClaim) check(ctx context.Context, name string, requirements, co
 		return false, ctx.Err()
 	}
 	if errors.Is(evalCtx.Err(), context.DeadlineExceeded) {
-		return false, fmt.Errorf("the check '%s': CEL evaluation deadline exceeded", name)
+		return false, fmt.Errorf("the check '%s': %w", name, errCELTimeout)
 	}
 	var stopped interpreter.EvalCancelledError
 	if errors.As(err, &stopped) && stopped.Cause == interpreter.CostLimitExceeded {

@@ -244,7 +244,7 @@ func (g *boundedHTTPGetter) Get(href string, _ ...getter.Option) (*bytes.Buffer,
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("failed to fetch %s: %s", redactURL(href), resp.Status)
+		return nil, fmt.Errorf("failed to fetch %s: %s", redactURL(href), misc.SanitizePrintableText(resp.Status))
 	}
 	if resp.ContentLength > g.maxBytes {
 		return nil, fmt.Errorf("helm repository response exceeds %d bytes", g.maxBytes)
@@ -716,11 +716,15 @@ func dumpFetchedChartAt(work misc.RootedDir, name string, _ *chart.Chart, op *Op
 	if err != nil {
 		return err
 	}
+	metaYAML, err := misc.MarshalYAML(metadata)
+	if err != nil {
+		return err
+	}
 	fmt.Printf(
 		"\nChart: %s:%s\n\n---------------------- Chart.yaml:\n%s\n\n-------------------- content:\n%s\n",
 		misc.SanitizePrintableText(metadata.Name),
 		misc.SanitizePrintableText(metadata.Version),
-		misc.SanitizePrintableMultiline(string(misc.Any2Yaml(metadata))),
+		misc.SanitizePrintableMultiline(string(metaYAML)),
 		tarList,
 	)
 	if op.Chart && op.Output != "" {

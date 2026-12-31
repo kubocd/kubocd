@@ -112,8 +112,15 @@ const fetchTimeout = 5 * time.Minute
 type PackageFetcher struct {
 	limits            PackageLimits
 	hostnameOverwrite string
+	stagingDir        string
 	client            *retryablehttp.Client
 	timeout           time.Duration
+}
+
+// SetStagingDir directs transient artifact downloads into dir (for example
+// <serverRoot>/staging, swept on controller startup) instead of the OS temp dir.
+func (f *PackageFetcher) SetStagingDir(dir string) {
+	f.stagingDir = dir
 }
 
 // NewPackageFetcher returns a fetcher that retries a failed download up to
@@ -134,7 +141,12 @@ func (f *PackageFetcher) Fetch(ctx context.Context, artifact *meta.Artifact, fol
 	if artifact.Size != nil && *artifact.Size > f.limits.ArtifactSize {
 		return packageLimitf("the package artifact is %d bytes, more than the limit of %d bytes", *artifact.Size, f.limits.ArtifactSize)
 	}
-	tmp, err := os.MkdirTemp("", "kubocd-package-")
+	if f.stagingDir != "" {
+		if err := os.MkdirAll(f.stagingDir, 0o700); err != nil {
+			return err
+		}
+	}
+	tmp, err := os.MkdirTemp(f.stagingDir, "kubocd-package-")
 	if err != nil {
 		return err
 	}

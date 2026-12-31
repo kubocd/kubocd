@@ -236,7 +236,12 @@ func parentCycle(ctx context.Context, reader client.Reader, kcontext *kv1alpha1.
 			return true, 0
 		}
 		bestHeight := 0
+		seenInStep := make(map[kv1alpha1.NamespacedName]bool, len(parents))
 		for _, parent := range parents {
+			if seenInStep[parent] {
+				continue
+			}
+			seenInStep[parent] = true
 			if parent == self {
 				if kcontext.AllowsNamespace(childNamespace) {
 					cycle = append(slices.Clone(path), parent)

@@ -20,6 +20,8 @@ import (
 	"archive/tar"
 	"compress/gzip"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -27,6 +29,7 @@ import (
 	"kubocd/cmd/kubocd/cmd/cmn"
 	"kubocd/cmd/kubocd/cmd/oci"
 	"kubocd/cmd/kubocd/cmd/tgz"
+	"kubocd/internal/archiveio"
 	"kubocd/internal/controller"
 	"kubocd/internal/global"
 	"kubocd/internal/kubopackage"
@@ -41,10 +44,12 @@ import (
 
 	v1 "github.com/opencontainers/image-spec/specs-go/v1"
 	"github.com/spf13/cobra"
+	chart "helm.sh/helm/v4/pkg/chart/v2"
 	"helm.sh/helm/v4/pkg/repo/v1"
 	"oras.land/oras-go/v2"
 	"oras.land/oras-go/v2/content/file"
 	"oras.land/oras-go/v2/registry/remote"
+	"sigs.k8s.io/yaml"
 )
 
 /*
@@ -136,7 +141,7 @@ var packageCmd = &cobra.Command{
 	Run: func(cmd *cobra.Command, args []string) {
 		err := pack(args[0])
 		if err != nil {
-			_, _ = fmt.Fprintf(os.Stderr, "ERROR: %s\n", err.Error())
+			cmn.PrintCLIError(err)
 			os.Exit(1)
 		}
 	},
@@ -206,9 +211,9 @@ func pack(pck string) error {
 
 	fmt.Printf("--- Packaging\n")
 
-	// ------------------------------------- Build index.yaml file to be a helm repository
+	// ------------------------------------- Build index.yaml from validated Chart.yaml metadata only
 	fmt.Printf("    Generating index file\n")
-	index, err := repo.IndexDirectory(assemblyPath, "")
+	index, err := buildPackageChartIndexAt(assembly, chartSet, packageParams.sourceOptions.ArchiveLimits)
 	if err != nil {
 		return err
 	}
@@ -218,25 +223,22 @@ func pack(pck string) error {
 	cmn.SanitizePackageURLCredentials(pckGroomed)
 
 	// ------------------------------------- Produce meta files
-	// Generate the index file to be included in archive
-	err = assembly.WriteFile(chartIndexFileName, misc.Any2Yaml(index), 0o600)
-	if err != nil {
-		return err
-	}
-	// Generate the original.yaml file to be included in archive
-	err = assembly.WriteFile(originalManifestFileName, misc.Any2Yaml(pckOriginal), 0o600)
-	if err != nil {
-		return err
-	}
-	// Generate the groomed.yaml file to be included in archive
-	err = assembly.WriteFile(groomedManifestFileName, misc.Any2Yaml(pckGroomed), 0o600)
-	if err != nil {
-		return err
-	}
-	// Generate the status.yaml file to be included in archive
-	err = assembly.WriteFile(statusManifestFileName, misc.Any2Yaml(status), 0o600)
-	if err != nil {
-		return err
+	for _, metaSpec := range []struct {
+		name string
+		val  interface{}
+	}{
+		{chartIndexFileName, index},
+		{originalManifestFileName, pckOriginal},
+		{groomedManifestFileName, pckGroomed},
+		{statusManifestFileName, status},
+	} {
+		data, merr := misc.MarshalYAML(metaSpec.val)
+		if merr != nil {
+			return fmt.Errorf("unable to encode %s: %w", metaSpec.name, merr)
+		}
+		if err := assembly.WriteFile(metaSpec.name, data, 0o600); err != nil {
+			return err
+		}
 	}
 	// Generate the file to be set as config in the image
 	image, config := packageImage, misc.Map2Json(pckGroomed)
@@ -379,9 +381,49 @@ func warnIfPackageExceedsControllerDefaults(assembly misc.RootedDir, archives []
 	}
 }
 
+func buildPackageChartIndexAt(
+	assembly misc.RootedDir, chartSet []cmn.ArchiveInfo, limits *archiveio.Limits,
+) (*repo.IndexFile, error) {
+	index := repo.NewIndexFile()
+	for _, arch := range chartSet {
+		rawChartYAML, err := tgz.ExtractChartMetadataAt(assembly, arch.Name, limits)
+		if err != nil {
+			return nil, fmt.Errorf("unable to extract Chart.yaml from '%s': %w", arch.Name, err)
+		}
+		if err := misc.CheckYAMLKeys(rawChartYAML); err != nil {
+			return nil, fmt.Errorf("invalid Chart.yaml in '%s': %w", arch.Name, err)
+		}
+		var md chart.Metadata
+		if err := yaml.Unmarshal(rawChartYAML, &md); err != nil {
+			return nil, fmt.Errorf("unable to decode Chart.yaml in '%s': %w", arch.Name, err)
+		}
+		if md.APIVersion == "" {
+			md.APIVersion = chart.APIVersionV1
+		}
+		if err := md.Validate(); err != nil {
+			return nil, fmt.Errorf("invalid chart metadata in '%s': %w", arch.Name, err)
+		}
+		f, err := assembly.OpenRegular(arch.Name)
+		if err != nil {
+			return nil, err
+		}
+		h := sha256.New()
+		_, copyErr := io.Copy(h, f)
+		closeErr := f.Close()
+		if copyErr != nil || closeErr != nil {
+			return nil, errors.Join(copyErr, closeErr)
+		}
+		if err := index.MustAdd(&md, arch.Name, "", hex.EncodeToString(h.Sum(nil))); err != nil {
+			return nil, fmt.Errorf("unable to add '%s' to chart index: %w", arch.Name, err)
+		}
+	}
+	index.SortEntries()
+	return index, nil
+}
+
 func pushImage(assemblyPath string, repository string, tag string, plainHTTP bool, image imageConfig,
 	credentialOptions ...oci.CredentialOptions) (err error) {
-	fmt.Printf("--- push OCI image: %s:%s\n", repository, tag)
+	fmt.Printf("--- push OCI image: %s:%s\n", misc.SanitizePrintableText(repository), misc.SanitizePrintableText(tag))
 	// 0. Create a file store
 	ociFs, err := file.New(assemblyPath)
 	if err != nil {
