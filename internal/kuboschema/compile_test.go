@@ -1861,4 +1861,50 @@ func TestAncestorDefaultsOnMarkersAndRawJSONNumberBounds(t *testing.T) {
 	}); err == nil {
 		t.Fatal("expected distinct-pointer definitions chain literal amplification to be rejected")
 	}
+
+	// 8. Multiple $ref usages to a single shared large enum definition (e.g. 900 instance types)
+	// succeed without per-usage uniqueness overcharging, while multiple unreferenced definitions
+	// exceeding cumulative maxSchemaUniqueListWork fail closed.
+	sharedEnum := make([]interface{}, 900)
+	for i := range sharedEnum {
+		sharedEnum[i] = fmt.Sprintf("inst-%07d", i)
+	}
+	sharedSch, err := CompileSchema(map[string]interface{}{
+		"$schema": draft07,
+		"type":    "object",
+		"definitions": map[string]interface{}{
+			"instanceType": map[string]interface{}{"type": "string", "enum": sharedEnum},
+		},
+		"properties": map[string]interface{}{
+			"masterType":  map[string]interface{}{"$ref": "#/definitions/instanceType"},
+			"workerType":  map[string]interface{}{"$ref": "#/definitions/instanceType"},
+			"bastionType": map[string]interface{}{"$ref": "#/definitions/instanceType"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("shared large enum definition referenced across multiple properties failed: %v", err)
+	}
+	if res, verr := sharedSch.Validate(map[string]interface{}{"masterType": "inst-0000042"}); verr != nil || !res.Valid() {
+		t.Fatalf("shared large enum validation failed: res=%v err=%v", res, verr)
+	}
+
+	heavyReq := make([]interface{}, 200)
+	prefix := strings.Repeat("p", 395)
+	for i := range heavyReq {
+		heavyReq[i] = fmt.Sprintf("%s%05d", prefix, i)
+	}
+	unrefDefs := make(map[string]interface{}, 3)
+	for i := range 3 {
+		unrefDefs[fmt.Sprintf("d%d", i)] = map[string]interface{}{
+			"type":     "object",
+			"required": heavyReq,
+		}
+	}
+	if _, err := CompileSchema(map[string]interface{}{
+		"$schema":     draft07,
+		"type":        "object",
+		"definitions": unrefDefs,
+	}); err == nil {
+		t.Fatal("expected unreferenced definitions exceeding cumulative uniqueness budget to be rejected")
+	}
 }

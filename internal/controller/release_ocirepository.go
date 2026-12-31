@@ -472,6 +472,9 @@ func isExistingSourceDisallowed(
 		return true
 	}
 	repo := kv1alpha1.StripOCIScheme(existing.Spec.URL)
+	if _, _, _, err := misc.DecodeOCIReference(repo); err != nil {
+		return true
+	}
 	if !cfg.IsPackageSourceAllowedForTransport(repo, existing.Spec.Insecure) {
 		return true
 	}

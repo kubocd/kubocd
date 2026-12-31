@@ -189,7 +189,7 @@ type strictPredicateRewriter struct {
 	partialRefSeq int
 }
 
-func resolveLocalJSONPointer(root map[string]interface{}, ref string) (map[string]interface{}, string, bool) {
+func resolveLocalJSONPointer(root map[string]interface{}, ref string) (interface{}, string, bool) {
 	if !strings.HasPrefix(ref, "#/") {
 		return nil, "", false
 	}
@@ -220,11 +220,23 @@ func resolveLocalJSONPointer(root map[string]interface{}, ref string) (map[strin
 			return nil, "", false
 		}
 	}
-	targetMap, ok := cur.(map[string]interface{})
-	if !ok {
+	_, isMap := cur.(map[string]interface{})
+	_, isBool := cur.(bool)
+	if !isMap && !isBool {
 		return nil, "", false
 	}
-	return targetMap, "#/" + strings.Join(canonParts, "/"), true
+	return cur, "#/" + strings.Join(canonParts, "/"), true
+}
+
+func (rw *strictPredicateRewriter) nextDefName(prefix string, seq *int) string {
+	existingDefs, _ := rw.rawRoot[schemaKeyDefinitions].(map[string]interface{})
+	for {
+		candidate := fmt.Sprintf("%s%d", prefix, *seq)
+		*seq++
+		if _, collision := existingDefs[candidate]; !collision {
+			return candidate
+		}
+	}
 }
 
 func (rw *strictPredicateRewriter) cloneStrictNode(
@@ -246,8 +258,7 @@ func (rw *strictPredicateRewriter) cloneStrictNode(
 			if target, canonRef, resolved := resolveLocalJSONPointer(rw.rawRoot, ref); resolved && !rw.inProgress[canonRef] {
 				defName, exists := rw.byRef[canonRef]
 				if !exists {
-					defName = fmt.Sprintf("%s%d", strictRefDefPrefix, rw.seq)
-					rw.seq++
+					defName = rw.nextDefName(strictRefDefPrefix, &rw.seq)
 					rw.byRef[canonRef] = defName
 					rw.inProgress[canonRef] = true
 					rw.strictDefs[defName] = rw.cloneStrictNode(target, false, depth+1)
@@ -264,7 +275,8 @@ func (rw *strictPredicateRewriter) cloneStrictNode(
 				cloned[k] = child
 				continue
 			}
-			isNameMap := k == schemaKeyProperties || k == "patternProperties" || k == "dependencies"
+			isNameMap := k == schemaKeyProperties || k == "patternProperties" || k == "dependencies" ||
+				k == schemaKeyDefinitions || k == schemaKeyDefs
 			cloned[k] = rw.cloneStrictNode(child, isNameMap, depth+1)
 		}
 		return cloned
@@ -322,21 +334,6 @@ func stripCompleteness(schema map[string]interface{}, depth int) map[string]inte
 		partialInProg: make(map[string]bool),
 	}
 	partial := stripCompletenessNode(schema, depth, rw)
-	for _, defsKey := range []string{schemaKeyDefinitions, schemaKeyDefs} {
-		defsMap, ok := partial[defsKey].(map[string]interface{})
-		if !ok {
-			continue
-		}
-		clonedDefs := make(map[string]interface{}, len(defsMap))
-		for name, rawDef := range defsMap {
-			if sub, isMap := rawDef.(map[string]interface{}); isMap {
-				clonedDefs[name] = stripCompletenessNode(sub, depth+1, rw)
-			} else {
-				clonedDefs[name] = rawDef
-			}
-		}
-		partial[defsKey] = clonedDefs
-	}
 	if len(rw.strictDefs) > 0 || len(rw.partialDefs) > 0 {
 		defsMap, ok := partial[schemaKeyDefinitions].(map[string]interface{})
 		if !ok {
@@ -366,11 +363,14 @@ func stripCompletenessNode(schema map[string]interface{}, depth int, rw *strictP
 			refTraversesRelaxedCombinator(canonRef) && !rw.partialInProg[canonRef] {
 			defName, exists := rw.byPartialRef[canonRef]
 			if !exists {
-				defName = fmt.Sprintf("%s%d", partialRefDefPrefix, rw.partialRefSeq)
-				rw.partialRefSeq++
+				defName = rw.nextDefName(partialRefDefPrefix, &rw.partialRefSeq)
 				rw.byPartialRef[canonRef] = defName
 				rw.partialInProg[canonRef] = true
-				rw.partialDefs[defName] = stripCompletenessNode(target, depth+1, rw)
+				if targetMap, isMap := target.(map[string]interface{}); isMap {
+					rw.partialDefs[defName] = stripCompletenessNode(targetMap, depth+1, rw)
+				} else {
+					rw.partialDefs[defName] = target
+				}
 				delete(rw.partialInProg, canonRef)
 			}
 			partial["$ref"] = "#/definitions/" + defName
@@ -398,17 +398,17 @@ func stripCompletenessNode(schema map[string]interface{}, depth int, rw *strictP
 	if depth >= kuboschema.MaxSchemaDepth {
 		return partial
 	}
-	for _, predKey := range []string{"if", "not"} {
+	for _, predKey := range []string{"if", "not", "propertyNames"} {
 		if predSub, isMap := partial[predKey].(map[string]interface{}); isMap {
 			partial[predKey] = rw.cloneStrictNode(predSub, false, depth+1)
 		}
 	}
-	for _, mapKey := range []string{schemaKeyProperties, "patternProperties"} {
+	for _, mapKey := range []string{schemaKeyProperties, "patternProperties", schemaKeyDefinitions, schemaKeyDefs} {
 		if _, exists := partial[mapKey]; exists {
 			partial[mapKey] = stripCompletenessMapMap(partial[mapKey], depth, rw)
 		}
 	}
-	for _, subKey := range []string{"additionalProperties", "additionalItems", "then", "else"} {
+	for _, subKey := range []string{"additionalProperties", "additionalItems", "contains", "then", "else"} {
 		if sub, isMap := partial[subKey].(map[string]interface{}); isMap {
 			partial[subKey] = stripCompletenessNode(sub, depth+1, rw)
 		}

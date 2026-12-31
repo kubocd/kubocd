@@ -496,4 +496,54 @@ func TestPreviewClaimsNestedPredicateRefsAndOneOfRefs(t *testing.T) {
 	if err := runSchemaPreview(refIntoOneOfSchema, `{"backupTls":{"host":"s3.internal"}}`); err != nil {
 		t.Fatalf("$ref into relaxed oneOf branch failed PreviewClaims: %v", err)
 	}
+
+	// Boolean subschemas inside relaxed oneOf, contains/$ref into relaxed oneOf, propertyNames predicates,
+	// and nested definitions with required fields must all work cleanly in PreviewClaims.
+	const boolContainsPropNamesNestedDefsSchema = `{
+		"$schema": "http://json-schema.org/draft-07/schema#",
+		"definitions": {
+			"keyName": {"type": "string", "pattern": "^[a-z]+$"}
+		},
+		"type": "object",
+		"properties": {
+			"tls": {
+				"oneOf": [
+					false,
+					{"type": "object", "properties": {"host": {"type": "string"}}}
+				]
+			},
+			"disabled": {"$ref": "#/properties/tls/oneOf/0"},
+			"tags": {
+				"type": "array",
+				"contains": {"$ref": "#/properties/tls/oneOf/1"}
+			},
+			"labels": {
+				"type": "object",
+				"propertyNames": {"$ref": "#/definitions/keyName"}
+			},
+			"db": {
+				"definitions": {
+					"cfg": {
+						"type": "object",
+						"required": ["host", "password"],
+						"properties": {
+							"host": {"type": "string"},
+							"password": {"type": "string"}
+						}
+					}
+				},
+				"$ref": "#/properties/db/definitions/cfg"
+			}
+		}
+	}`
+	validAnnounced := `{"tls":{"host":"s3.internal"},"tags":[{"host":"s3"}],"labels":{"env":"prod"},"db":{"host":"pg"}}`
+	if err := runSchemaPreview(boolContainsPropNamesNestedDefsSchema, validAnnounced); err != nil {
+		t.Fatalf("boolean/contains/propertyNames/nested-definitions schema failed PreviewClaims: %v", err)
+	}
+	if err := runSchemaPreview(boolContainsPropNamesNestedDefsSchema, `{"labels":{"BAD_KEY":"prod"}}`); err == nil {
+		t.Fatal("expected propertyNames $ref predicate to reject uppercase label key")
+	}
+	if err := runSchemaPreview(boolContainsPropNamesNestedDefsSchema, `{"disabled":"nope"}`); err == nil {
+		t.Fatal("expected boolean false $ref target into relaxed oneOf to reject announced value")
+	}
 }

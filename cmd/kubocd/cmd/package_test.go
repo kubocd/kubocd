@@ -319,3 +319,27 @@ func TestCheckRenderVerificationEscapesTerminalSequences(t *testing.T) {
 		t.Fatalf("checkRenderVerification leaked raw terminal/BiDi rune: %q", warn.String())
 	}
 }
+
+func TestDigFolderForFilePrefersTopLevelChartOverEarlierSubfolder(t *testing.T) {
+	base := t.TempDir()
+	topChart := filepath.Join(base, "demo")
+	subDecoy := filepath.Join(topChart, "A")
+	if err := os.MkdirAll(subDecoy, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	topYAML := []byte("apiVersion: v2\nname: demo\nversion: 1.0.0\n")
+	decoyYAML := []byte("apiVersion: v2\nname: decoy\nversion: 1.0.0\n")
+	if err := os.WriteFile(filepath.Join(topChart, "Chart.yaml"), topYAML, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(subDecoy, "Chart.yaml"), decoyYAML, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got, err := DigFolderForFile(base, "Chart.yaml")
+	if err != nil {
+		t.Fatalf("DigFolderForFile failed: %v", err)
+	}
+	if filepath.Clean(got) != filepath.Clean(topChart) {
+		t.Fatalf("DigFolderForFile selected %q instead of top-level %q", got, topChart)
+	}
+}

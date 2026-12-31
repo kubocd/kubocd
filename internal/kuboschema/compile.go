@@ -1338,9 +1338,9 @@ func sumUniqueStringListBytes(items []interface{}) int {
 	return total
 }
 
-func recordSchemaLiteralWorkBytes(v map[string]interface{}, regexes *schemaRegexBudget) {
+func recordSchemaLiteralWorkBytes(v map[string]interface{}, regexes *schemaRegexBudget) error {
 	if regexes == nil || regexes.nodeWork == nil {
-		return
+		return nil
 	}
 	var nw schemaNodeWork
 	for _, kw := range scalarAssertionKeywords {
@@ -1392,6 +1392,18 @@ func recordSchemaLiteralWorkBytes(v map[string]interface{}, regexes *schemaRegex
 		nw.formatBytes > 0 || nw.propsKeyBytes > 0 || nw.uniqueListWork > 0 || len(nw.depListBytes) > 0 {
 		regexes.nodeWork[reflect.ValueOf(v).Pointer()] = nw
 	}
+	return chargeRawUniqueListWork(nw.uniqueListWork, regexes)
+}
+
+func chargeRawUniqueListWork(work int, regexes *schemaRegexBudget) error {
+	if work <= 0 {
+		return nil
+	}
+	if work > maxSchemaUniqueListWork-regexes.uniqueListWork {
+		return errors.New("schema exceeds compile-time uniqueness budget")
+	}
+	regexes.uniqueListWork += work
+	return nil
 }
 
 func validateSchemaUniqueListBudgets(v map[string]interface{}) error {
@@ -1464,7 +1476,9 @@ func validateSchemaObjectKeywords(v map[string]interface{}, regexes *schemaRegex
 	if err := validateSchemaUniqueListBudgets(v); err != nil {
 		return err
 	}
-	recordSchemaLiteralWorkBytes(v, regexes)
+	if err := recordSchemaLiteralWorkBytes(v, regexes); err != nil {
+		return err
+	}
 	if rawFmt, ok := v["format"]; ok {
 		fmtStr, isStr := rawFmt.(string)
 		if !isStr {
@@ -1912,7 +1926,7 @@ func checkSchemaPoolMapIDs(
 	return childRef, nil
 }
 
-func chargeExpandedSchemaBudgets(v map[string]interface{}, regexes *schemaRegexBudget) error {
+func chargeExpandedSchemaBudgets(v map[string]interface{}, regexes *schemaRegexBudget, chargeUniqueList bool) error {
 	if regexes == nil {
 		return nil
 	}
@@ -1940,7 +1954,7 @@ func chargeExpandedSchemaBudgets(v map[string]interface{}, regexes *schemaRegexB
 			}
 			regexes.literalBytes += lit
 		}
-		if nw.uniqueListWork > 0 {
+		if chargeUniqueList && nw.uniqueListWork > 0 {
 			if nw.uniqueListWork > maxSchemaUniqueListWork-regexes.uniqueListWork {
 				return errors.New("schema reference expansion exceeds compile-time uniqueness budget")
 			}
@@ -1964,7 +1978,7 @@ func chargeCompiledRefSubtree(node interface{}, kind schemaNodeKind, depth int, 
 	switch v := node.(type) {
 	case map[string]interface{}:
 		if kind == nodeSchemaObject {
-			if err := chargeExpandedSchemaBudgets(v, pool); err != nil {
+			if err := chargeExpandedSchemaBudgets(v, pool, true); err != nil {
 				return err
 			}
 		}
@@ -2018,7 +2032,7 @@ func checkRefGraph(
 		childInRef := inRefTarget
 		if kind == nodeSchemaObject {
 			if trackBudget {
-				if err := chargeExpandedSchemaBudgets(v, regexes); err != nil {
+				if err := chargeExpandedSchemaBudgets(v, regexes, false); err != nil {
 					return err
 				}
 			}

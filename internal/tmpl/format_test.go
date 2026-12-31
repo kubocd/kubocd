@@ -224,3 +224,54 @@ func TestTier2EscapeBuiltinsPrecheckWorstCaseExpansion(t *testing.T) {
 		}
 	}
 }
+
+func TestReleaseTruncSubstrNegativeBoundsAndMalformedImageRedirect(t *testing.T) {
+	big := strings.Repeat("x", 1500<<10) + "0123456789abcdef"
+	state := NewReleaseState(false)
+	prepared, err := PrepareModel(map[string]interface{}{"bundle": big})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		expr string
+		want string
+	}{
+		{"{{ trunc -16 .bundle }}", "0123456789abcdef"},
+		{"{{ substr -1 16 .bundle }}", strings.Repeat("x", 16)},
+		{fmt.Sprintf("{{ substr %d -1 .bundle }}", len(big)-16), "0123456789abcdef"},
+		{"{{ substr 0 0 .bundle }}", ""},
+	} {
+		for range 5 {
+			tt, err := New("", tc.expr, "", ReleaseFunctions())
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := tt.RenderPrepared(prepared, state)
+			if err != nil || got != tc.want {
+				t.Fatalf("Release template %s = (%q, %v), want (%q, nil)", tc.expr, got, err, tc.want)
+			}
+		}
+	}
+	over, err := New("", "{{ trunc 1200000 .bundle }}", "", ReleaseFunctions())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := over.RenderPrepared(prepared, NewReleaseState(false)); !errors.Is(err, ErrLimit) {
+		t.Fatalf("expected oversized trunc result to hit ErrLimit, got %v", err)
+	}
+
+	redirData := map[string]interface{}{
+		"ImageRedirects": []interface{}{
+			map[string]interface{}{"oldPrefix": "quay.io/org/", "newPrefix": "mirror.corp/cache"},
+		},
+	}
+	for _, badImg := range []string{`{{ imageRedirect "quay.io/org/:1.0" . }}`, `{{ imageRedirect ":1.0" . }}`} {
+		tt, err := New("", badImg, "", PackageFunctions(false))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tt.RenderToText(redirData); err == nil {
+			t.Fatalf("expected malformed imageRedirect input %s to fail closed", badImg)
+		}
+	}
+}

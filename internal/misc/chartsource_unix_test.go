@@ -163,3 +163,66 @@ func TestChartSourceSymlinkedRootCopyAndRootLinkTargetNormalization(t *testing.T
 		t.Fatal("MergeMapsInPlace mutated nested map owned by b")
 	}
 }
+
+func TestChartSourcePreserveLinksBlocksChainedBounceAndCyclicSymlinks(t *testing.T) {
+	base := t.TempDir()
+	if err := os.WriteFile(filepath.Join(base, "secret.txt"), []byte("top-secret"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(base, "chart", "d1"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(base, "chart", "d1", "ok.txt"), []byte("inside"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	subDir := filepath.Join(base, "chart", "d2", "sub")
+	if err := os.MkdirAll(subDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("../../d1", filepath.Join(subDir, "bridge")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("bridge/../../secret.txt", filepath.Join(subDir, "leak.txt")); err != nil {
+		t.Fatal(err)
+	}
+
+	src, err := OpenChartSource(base, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = src.Close() }()
+
+	dstDir := t.TempDir()
+	dstRoot, err := os.OpenRoot(dstDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = dstRoot.Close() }()
+
+	if err := src.CopyTree("chart", dstRoot, "out", true); err != nil {
+		t.Fatalf("CopyTree on chained relative symlink failed: %v", err)
+	}
+	// Genuine internal symlink stays preserved, while chained bounce escaping "chart" is materialized.
+	bridgeInfo, err := dstRoot.Lstat("out/d2/sub/bridge")
+	if err != nil || bridgeInfo.Mode()&os.ModeSymlink == 0 {
+		t.Fatalf("expected confined internal symlink bridge to remain a symlink, got mode=%v err=%v", bridgeInfo, err)
+	}
+	leakInfo, err := dstRoot.Lstat("out/d2/sub/leak.txt")
+	if err != nil || leakInfo.Mode()&os.ModeSymlink != 0 {
+		t.Fatalf("expected chained escaping symlink leak.txt to be materialized as regular file, got %v (%v)", leakInfo, err)
+	}
+
+	// Cyclic directory symlink must still fail closed even when preserveLinks=true.
+	cycBase := t.TempDir()
+	if err := os.Symlink(".", filepath.Join(cycBase, "loop")); err != nil {
+		t.Fatal(err)
+	}
+	cycSrc, err := OpenChartSource(cycBase, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = cycSrc.Close() }()
+	if err := cycSrc.CopyTree(".", dstRoot, "cyc", true); err == nil || !strings.Contains(err.Error(), "dangling or cyclic") {
+		t.Fatalf("expected cyclic directory symlink rejection with preserveLinks=true, got %v", err)
+	}
+}

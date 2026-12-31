@@ -18,6 +18,7 @@ package helmrepo
 
 import (
 	"errors"
+	"fmt"
 	"io"
 	"kubocd/cmd/kubocd/cmd/oci"
 	"kubocd/internal/misc"
@@ -602,5 +603,30 @@ func TestHelmRepoRedirectQueryTLSGateOpaqueURLAndLongOutputName(t *testing.T) {
 	_ = resp2.Body.Close()
 	if err == nil {
 		t.Fatal("expected cumulative helm OCI pull cap rejection on second blob")
+	}
+}
+
+func TestLargeRealisticHelmIndexYAMLSucceedsWhileAliasBombStillFails(t *testing.T) {
+	var b strings.Builder
+	b.WriteString("apiVersion: v1\nentries:\n  demo:\n")
+	for i := range 5000 {
+		fmt.Fprintf(&b,
+			"  - apiVersion: v2\n    appVersion: 1.0.%d\n    created: \"2026-01-01T00:00:00Z\"\n"+
+				"    description: Production chart release %d\n    digest: sha256:%064x\n"+
+				"    name: demo\n    type: application\n    urls:\n"+
+				"    - https://charts.example.com/packages/demo-1.0.%d.tgz\n    version: 1.0.%d\n",
+			i, i, i, i, i,
+		)
+	}
+	raw := []byte(b.String())
+	if len(raw) < 1500<<10 {
+		t.Fatalf("expected >1.5 MiB index fixture, got %d bytes", len(raw))
+	}
+	idx, err := loadChartIndex(raw, "index.yaml")
+	if err != nil {
+		t.Fatalf("loadChartIndex rejected valid %.2f MiB Helm index.yaml: %v", float64(len(raw))/(1<<20), err)
+	}
+	if len(idx.Entries["demo"]) != 5000 {
+		t.Fatalf("loaded %d chart versions, want 5000", len(idx.Entries["demo"]))
 	}
 }

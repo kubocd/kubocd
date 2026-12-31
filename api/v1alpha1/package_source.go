@@ -350,6 +350,26 @@ func hasImplicitPlainHTTPInFluxHost(hostPort string) bool {
 	return false
 }
 
+// isStrictEligibleIPv6Host reports whether hostPort is a zone-less bracketed
+// IPv6 literal whose address is neither loopback nor RFC 1918 IPv4-mapped,
+// meaning any implicit-HTTP flag on its RFC 5952 form comes solely from "::1".
+func isStrictEligibleIPv6Host(hostPort string) bool {
+	lower := lowercaseASCII(hostPort)
+	if !strings.HasPrefix(lower, "[") {
+		return false
+	}
+	closeIdx := strings.IndexByte(lower, ']')
+	if closeIdx <= 1 {
+		return false
+	}
+	addr, err := netip.ParseAddr(lower[1:closeIdx])
+	if err != nil || !addr.Is6() || addr.Zone() != "" {
+		return false
+	}
+	unmapped := addr.Unmap()
+	return !unmapped.IsLoopback() && (!unmapped.Is4() || !unmapped.IsPrivate())
+}
+
 func defaultPortForOCIHost(hostPort string, insecure bool) string {
 	if insecure {
 		return "80"
@@ -414,6 +434,7 @@ type PreparedOCIRedirectTarget struct {
 	refImplicitPlainHTTP  bool
 	canonRefDefaultPort   string
 	canonRefNoDefaultPort string
+	canonRefStrictIPv6    string
 }
 
 // PrepareOCIRedirectTarget precomputes host normalization and transport-aware
@@ -434,8 +455,12 @@ func PrepareOCIRedirectTarget(ref string, insecure bool) PreparedOCIRedirectTarg
 	}
 	canonNoDefault := canonicalOCIHostWithOptions(refHost, "", !insecure)
 	canonDefault := canonNoDefault
+	canonStrictIPv6 := ""
 	if insecure || !refImplicit {
 		canonDefault = canonicalOCIHostWithOptions(refHost, defaultPort, !insecure)
+	}
+	if !insecure && !refImplicit {
+		canonStrictIPv6 = canonicalOCIHostWithOptions(refHost, "443", false)
 	}
 	return PreparedOCIRedirectTarget{
 		cleanRef:              cleanRef,
@@ -446,7 +471,21 @@ func PrepareOCIRedirectTarget(ref string, insecure bool) PreparedOCIRedirectTarg
 		refImplicitPlainHTTP:  refImplicit,
 		canonRefDefaultPort:   canonDefault,
 		canonRefNoDefaultPort: canonNoDefault,
+		canonRefStrictIPv6:    canonStrictIPv6,
 	}
+}
+
+func (t PreparedOCIRedirectTarget) matchesPrefixHost(normPrefixHost string) bool {
+	if t.insecure {
+		return t.canonRefDefaultPort == canonicalOCIHostWithOptions(normPrefixHost, "80", false)
+	}
+	if !t.refImplicitPlainHTTP && isStrictEligibleIPv6Host(normPrefixHost) {
+		return t.canonRefStrictIPv6 == canonicalOCIHostWithOptions(normPrefixHost, "443", false)
+	}
+	if t.refImplicitPlainHTTP || hasImplicitPlainHTTPInFluxHost(normPrefixHost) {
+		return t.canonRefNoDefaultPort == canonicalOCIHostWithOptions(normPrefixHost, "", true)
+	}
+	return t.canonRefDefaultPort == canonicalOCIHostWithOptions(normPrefixHost, "443", true)
 }
 
 // MatchPrefix matches oldPrefix against the prepared target reference on OCI
@@ -458,15 +497,7 @@ func (t PreparedOCIRedirectTarget) MatchPrefix(oldPrefix string) (matched bool, 
 	}
 	prefixHost, afterSlash, hasSlash := strings.Cut(cleanPrefix, "/")
 	normPrefixHost := normalizeEmittedOCIHost(prefixHost)
-	defaultPort := "443"
-	canonRef := t.canonRefDefaultPort
-	if t.insecure {
-		defaultPort = "80"
-	} else if t.refImplicitPlainHTTP || hasImplicitPlainHTTPInFluxHost(normPrefixHost) {
-		defaultPort = ""
-		canonRef = t.canonRefNoDefaultPort
-	}
-	if canonRef != canonicalOCIHostWithOptions(normPrefixHost, defaultPort, !t.insecure) {
+	if !t.matchesPrefixHost(normPrefixHost) {
 		return false, ""
 	}
 	if hasSlash {
@@ -536,6 +567,10 @@ func MatchOCIRedirectPrefixForTransport(ref, oldPrefix string, insecure bool) (m
 	return PrepareOCIRedirectTarget(ref, insecure).MatchPrefix(oldPrefix)
 }
 
+func hasLeadingOCIRedirectDelimiter(s string) bool {
+	return len(s) > 0 && (s[0] == '/' || s[0] == ':' || s[0] == '@')
+}
+
 // ApplyOCIRedirectPrefix joins a scheme-stripped newPrefix and the suffix returned
 // by MatchOCIRedirectPrefix or MatchOCIRedirectPrefixForTransport while normalizing
 // slash boundaries and asserting that the rewritten registry authority stays equal
@@ -550,12 +585,16 @@ func ApplyOCIRedirectPrefix(oldPrefix, newPrefix, suffix string) (string, error)
 	if newHost == "" {
 		return "", fmt.Errorf("redirect newPrefix %q must include a registry host", newPrefix)
 	}
+	oldEndsWithDelim := cleanOld == "" ||
+		strings.HasSuffix(cleanOld, "/") ||
+		strings.HasSuffix(cleanOld, ":") ||
+		strings.HasSuffix(cleanOld, "@")
 	var joined string
 	switch {
 	case suffix == "":
 		joined = cleanNew
-	case strings.HasSuffix(cleanOld, "/") && strings.HasPrefix(suffix, "/"):
-		return "", fmt.Errorf("redirected OCI reference contains an empty path segment")
+	case oldEndsWithDelim && hasLeadingOCIRedirectDelimiter(suffix):
+		return "", fmt.Errorf("redirected OCI reference contains an empty path or selector segment")
 	case strings.HasPrefix(suffix, "/"):
 		if strings.HasSuffix(cleanNew, "/") {
 			joined = strings.TrimSuffix(cleanNew, "/") + suffix
@@ -600,18 +639,29 @@ func MatchAllowedPackageSourceForTransport(repository string, insecure bool, all
 	if _, err := NormalizePackageSource(repository); err != nil {
 		return false
 	}
+	repoImplicit := !insecure && HasImplicitPlainHTTPInFlux(repository)
 	canonRepo := CanonicalizeOCIHostForTransport(repository, insecure)
+	canonRepoStrict := ""
+	if !insecure && !repoImplicit {
+		canonRepoStrict = canonicalizeOCIHostWithOptions(repository, "443", false)
+	}
 	for _, entry := range allowed {
 		normEntry, err := NormalizePackageSource(entry)
 		if err != nil {
 			continue
 		}
+		entryHost, _, _ := strings.Cut(normEntry, "/")
+		targetRepo := canonRepo
 		canonEntry := CanonicalizeOCIHostForTransport(normEntry, insecure)
+		if !insecure && !repoImplicit && isStrictEligibleIPv6Host(entryHost) {
+			targetRepo = canonRepoStrict
+			canonEntry = canonicalizeOCIHostWithOptions(normEntry, "443", false)
+		}
 		if strings.HasSuffix(canonEntry, "/") {
-			if strings.HasPrefix(canonRepo, canonEntry) {
+			if strings.HasPrefix(targetRepo, canonEntry) {
 				return true
 			}
-		} else if canonRepo == canonEntry {
+		} else if targetRepo == canonEntry {
 			return true
 		}
 	}

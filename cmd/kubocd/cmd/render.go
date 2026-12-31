@@ -744,32 +744,36 @@ func validatePreviewChart(folder misc.RootedDir) error {
 }
 
 func digFolderAt(folder misc.RootedDir, lookedUpFile string) (string, error) {
-	entries, err := folder.ReadDir(".")
-	if err != nil {
-		return "", err
-	}
-	for _, entry := range entries {
-		if entry.Type()&os.ModeSymlink != 0 {
-			return "", fmt.Errorf("path %q is not a regular file", entry.Name())
+	queue := []misc.RootedDir{folder}
+	for len(queue) > 0 {
+		cur := queue[0]
+		queue = queue[1:]
+		entries, err := cur.ReadDir(".")
+		if err != nil {
+			return "", err
 		}
-		if !entry.IsDir() && entry.Name() == lookedUpFile {
-			f, err := folder.OpenRegular(entry.Name())
-			if err != nil {
-				return "", err
+		for _, entry := range entries {
+			if entry.Type()&os.ModeSymlink != 0 {
+				return "", fmt.Errorf("path %q is not a regular file", entry.Name())
 			}
-			if err := f.Close(); err != nil {
-				return "", err
+			if !entry.IsDir() && entry.Name() == lookedUpFile {
+				f, err := cur.OpenRegular(entry.Name())
+				if err != nil {
+					return "", err
+				}
+				if err := f.Close(); err != nil {
+					return "", err
+				}
+				return cur.Path(), nil
 			}
-			return folder.Path(), nil
 		}
-		if entry.IsDir() {
-			child, err := folder.Child(entry.Name())
-			if err != nil {
-				return "", err
-			}
-			result, err := digFolderAt(child, lookedUpFile)
-			if err != nil || result != "" {
-				return result, err
+		for _, entry := range entries {
+			if entry.IsDir() {
+				child, err := cur.Child(entry.Name())
+				if err != nil {
+					return "", err
+				}
+				queue = append(queue, child)
 			}
 		}
 	}

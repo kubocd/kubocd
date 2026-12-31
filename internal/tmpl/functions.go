@@ -445,35 +445,25 @@ func bindReleaseStringFuncs(base, funcs template.FuncMap, state *ReleaseState) {
 	}
 	origTrunc := mustFunc[func(int, string) string](base, "trunc")
 	funcs["trunc"] = func(c int, s string) (string, error) {
-		n := len(s)
-		if c >= 0 && c < n {
-			n = c
-		}
-		if n > maxReleaseDerivedString {
+		res := origTrunc(c, s)
+		if len(res) > maxReleaseDerivedString {
 			return "", textResultLimitFor("trunc", maxReleaseDerivedString)
 		}
-		if err := state.chargeAlloc("trunc", n); err != nil {
+		if err := state.chargeAlloc("trunc", len(res)); err != nil {
 			return "", err
 		}
-		return origTrunc(c, s), nil
+		return res, nil
 	}
 	funcs["substr"] = func(start, end int, s string) (string, error) {
-		n := len(s)
-		if start >= 0 && end > start && end <= n {
-			n = end - start
-		}
-		if n > maxReleaseDerivedString {
-			return "", textResultLimitFor("substr", maxReleaseDerivedString)
-		}
-		if err := state.chargeAlloc("substr", n); err != nil {
-			return "", err
-		}
 		res, err := safeSubstr(start, end, s)
 		if err != nil {
 			return "", err
 		}
 		if len(res) > maxReleaseDerivedString {
 			return "", textResultLimitFor("substr", maxReleaseDerivedString)
+		}
+		if err := state.chargeAlloc("substr", len(res)); err != nil {
+			return "", err
 		}
 		return res, nil
 	}
@@ -930,26 +920,15 @@ func bindPackageRetainedSprigStringFuncs(base, funcs template.FuncMap, state *Pa
 		if err := state.chargeTicks(1); err != nil {
 			return "", err
 		}
-		n := len(s)
-		if c >= 0 && c < n {
-			n = c
-		}
-		if n > maxRenderedText {
+		res := origTrunc(c, s)
+		if len(res) > maxRenderedText {
 			return "", textResultLimit("trunc")
 		}
-		res := origTrunc(c, s)
 		return res, state.chargeRetained("trunc", len(res))
 	}
 	funcs["substr"] = func(start, end int, s string) (string, error) {
 		if err := state.chargeTicks(1); err != nil {
 			return "", err
-		}
-		n := len(s)
-		if start >= 0 && end > start && end <= n {
-			n = end - start
-		}
-		if n > maxRenderedText {
-			return "", textResultLimit("substr")
 		}
 		res, err := safeSubstr(start, end, s)
 		if err != nil {
@@ -3646,6 +3625,9 @@ func imageRedirectWithLimit(
 		return nil, err
 	}
 	cleanURL := v1alpha1.LowercaseOCIHost(url)
+	if _, _, _, err := misc.DecodeOCIReference(cleanURL); err != nil {
+		return nil, shownf("imageRedirect: the image reference is invalid")
+	}
 	preparedURL := v1alpha1.PrepareOCIRedirectTarget(cleanURL, false)
 	newURL := cleanURL
 	var imagePullSecrets []string

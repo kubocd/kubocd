@@ -432,3 +432,42 @@ func TestNonCanonicalIPv6TransportParityAcrossNormalizeAndMatchers(t *testing.T)
 		t.Fatal("raw implicit-HTTP [0:0:0:0:0:ffff::1] wrongly folded into strict-HTTPS [::ffff:0000:0001]")
 	}
 }
+
+func TestOneWayStrictHTTPSIPv6MatchesRFC5952RulesAndDelimiterSuffixRejection(t *testing.T) {
+	const (
+		rfcRule        = "[2001:db8::100]/org/"
+		rfcRule443     = "[2001:db8::100]:443/org/"
+		expandedTarget = "[2001:db8:0:0:0:0:0:100]/org/app"
+		altTarget443   = "[2001:db8::0:100]:443/org/app"
+	)
+	for _, target := range []string{expandedTarget, altTarget443} {
+		for _, rule := range []string{rfcRule, rfcRule443} {
+			if ok, suffix := MatchOCIRedirectPrefix(target+":1.0", rule); !ok || suffix != "app:1.0" {
+				t.Fatalf("MatchOCIRedirectPrefix(%q, %q) = (%v, %q), want (true, app:1.0)", target+":1.0", rule, ok, suffix)
+			}
+			if !MatchAllowedPackageSourceForTransport(target, false, []string{rule}) {
+				t.Fatalf("MatchAllowedPackageSourceForTransport(%q, %q) = false, want true", target, rule)
+			}
+		}
+	}
+	// Non-default explicit port :5000 must still NOT match portless :443 rule.
+	if ok, _ := MatchOCIRedirectPrefix("[2001:db8:0:0:0:0:0:100]:5000/org/app:1.0", rfcRule); ok {
+		t.Fatal("explicit :5000 strict-HTTPS IPv6 wrongly matched portless :443 rule")
+	}
+	// Reverse (implicit-HTTP candidate "[2001:db8::100]/org/app" vs strict-HTTPS rule) remains blocked.
+	if ok, _ := MatchOCIRedirectPrefix("[2001:db8::100]/org/app:1.0", "[2001:db8:0:0:0:0:0:100]/org/"); ok {
+		t.Fatal("implicit-HTTP [2001:db8::100] candidate wrongly matched strict-HTTPS expanded rule")
+	}
+
+	for _, bad := range [][3]string{
+		{"quay.io/org/", "mirror.corp/cache", ":1.0"},
+		{"quay.io/org/", "mirror.corp/cache", "@sha256:0123456789abcdef"},
+		{"", "mirror.corp/cache", ":1.0"},
+		{"quay.io/org/pkg:", "mirror.corp/org/pkg", "/other:1.0"},
+		{"quay.io/org/pkg@", "mirror.corp/org/pkg", ":1.0"},
+	} {
+		if got, err := ApplyOCIRedirectPrefix(bad[0], bad[1], bad[2]); err == nil {
+			t.Fatalf("ApplyOCIRedirectPrefix(%q, %q, %q) = %q, want delimiter error", bad[0], bad[1], bad[2], got)
+		}
+	}
+}

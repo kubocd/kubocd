@@ -274,8 +274,11 @@ func checkHelmIndexYAML(data []byte) error {
 	if len(data) == 0 {
 		return nil
 	}
-	maxDecodedBytes := min(max(len(data)*4, 4<<20), maxHelmRepoResponseBytes)
+	// CheckLargeYAMLKeys charges 64 bytes per YAML AST node plus scalar text,
+	// so scale the decoded budget with 64 * (len(data)/4) = len(data)*16 so large
+	// alias-free repository index.yaml files pass while YAML alias bombs abort fast.
 	maxNodes := min(max(len(data)/4, 50000), 4_000_000)
+	maxDecodedBytes := min(max(len(data)*16, 4<<20), maxHelmRepoResponseBytes*4)
 	return misc.CheckLargeYAMLKeys(data, maxDecodedBytes, maxNodes)
 }
 

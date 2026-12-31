@@ -1212,3 +1212,28 @@ modules:
 			gotCtx.Status.Phase, gotCtx.Status.Context)
 	}
 }
+
+func TestExistingSourceDisallowedRejectsMalformedOCIRepositoryPath(t *testing.T) {
+	cs := configstore.New()
+	if err := cs.AddConfigs(&kv1alpha1.ConfigList{
+		Items: []kv1alpha1.Config{{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "kubocd-system", Name: "cfg"},
+			Spec:       kv1alpha1.ConfigSpec{AllowedPackageSources: []string{"registry.corp/approved/"}},
+		}},
+	}, "kubocd-system"); err != nil {
+		t.Fatal(err)
+	}
+	opts := OCIRepositoryOptions{RestrictPackageSources: true}
+	badExisting := &sourcev1.OCIRepository{
+		Spec: sourcev1.OCIRepositorySpec{URL: "oci://registry.corp/approved/%2e%2e/evil"},
+	}
+	if !isExistingSourceDisallowed(opts, cs, badExisting, false) {
+		t.Fatal("expected percent-encoded OCI repository path to be treated as disallowed on existing OCIRepository")
+	}
+	goodExisting := &sourcev1.OCIRepository{
+		Spec: sourcev1.OCIRepositorySpec{URL: "oci://registry.corp/approved/app"},
+	}
+	if isExistingSourceDisallowed(opts, cs, goodExisting, false) {
+		t.Fatal("expected valid allowed OCI repository path to remain permitted")
+	}
+}
