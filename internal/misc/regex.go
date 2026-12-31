@@ -558,21 +558,11 @@ func isSimpleRegexAtom(re *syntax.Regexp) bool {
 }
 
 // analyzeRegexRestartRisk inspects the unsimplified AST for alternation,
-// optional/repetition back-edges, multi-step quantifier bodies, or multiple
-// unbounded quantifiers that can cause repeated ReplaceAll leftmost-first
-// restarts to scan O(N^2).
+// optional/repetition back-edges, or multi-step quantifier bodies that can
+// cause repeated ReplaceAll leftmost-first restarts to scan O(N^2).
 func analyzeRegexRestartRisk(re *syntax.Regexp, inBranchOrOpt bool) (hasBranchOrOpt, hasUnboundedRisk bool) {
-	b, u, unboundedCount := walkRegexRestartRisk(re, inBranchOrOpt)
-	if unboundedCount >= 2 {
-		b = true
-		u = true
-	}
-	return b, u
-}
-
-func walkRegexRestartRisk(re *syntax.Regexp, inBranchOrOpt bool) (hasBranchOrOpt, hasUnboundedRisk bool, unboundedCount int) {
 	if re == nil {
-		return false, false, 0
+		return false, false
 	}
 	nextBranch := inBranchOrOpt
 	nonSimpleSub := len(re.Sub) > 0 && !isSimpleRegexAtom(re.Sub[0])
@@ -587,15 +577,11 @@ func walkRegexRestartRisk(re *syntax.Regexp, inBranchOrOpt bool) (hasBranchOrOpt
 		if re.Min == 0 || re.Max > re.Min || nonSimpleSub {
 			hasBranchOrOpt = true
 		}
-		if re.Max < 0 {
-			unboundedCount++
-			if inBranchOrOpt || nonSimpleSub {
-				hasBranchOrOpt = true
-				hasUnboundedRisk = true
-			}
+		if re.Max < 0 && (inBranchOrOpt || nonSimpleSub) {
+			hasBranchOrOpt = true
+			hasUnboundedRisk = true
 		}
 	case syntax.OpStar, syntax.OpPlus:
-		unboundedCount++
 		nextBranch = true
 		if re.Op == syntax.OpStar || nonSimpleSub {
 			hasBranchOrOpt = true
@@ -606,12 +592,11 @@ func walkRegexRestartRisk(re *syntax.Regexp, inBranchOrOpt bool) (hasBranchOrOpt
 		}
 	}
 	for _, sub := range re.Sub {
-		b, u, c := walkRegexRestartRisk(sub, nextBranch)
+		b, u := analyzeRegexRestartRisk(sub, nextBranch)
 		hasBranchOrOpt = hasBranchOrOpt || b
 		hasUnboundedRisk = hasUnboundedRisk || u
-		unboundedCount += c
 	}
-	return hasBranchOrOpt, hasUnboundedRisk, unboundedCount
+	return hasBranchOrOpt, hasUnboundedRisk
 }
 
 func isPerlClassEscape(b byte) bool {

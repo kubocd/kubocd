@@ -2026,12 +2026,47 @@ func TestImageRedirectPreparedTargetAndRegexRestartBounds(t *testing.T) {
 		}
 	})
 
+	// Zero-copy refSlashSuffix check: host-matching bare trailing-colon oldPrefix ("a:")
+	// against a 1 MiB / 4 MiB "a:/..." URL must NOT allocate "/" + refAfterSlash per entry.
+	colonEntries := make([]interface{}, maxContainerEntries)
+	for i := range colonEntries {
+		colonEntries[i] = map[string]interface{}{"oldPrefix": "a:"}
+	}
+	colonScope := map[string]interface{}{ImageRedirectsKey: colonEntries}
+	t.Run("Tier 1 and Tier 2 imageRedirect zero-copy slash suffix on a:/... x 10000 a: entries", func(t *testing.T) {
+		ttRel, err := New("", `{{ (imageRedirect (print "a:/" (repeat 1048565 "x")) .).url }}`, "", ReleaseFunctions())
+		if err != nil {
+			t.Fatal(err)
+		}
+		start := time.Now()
+		_, err = ttRel.RenderToText(colonScope)
+		if err == nil || !strings.Contains(err.Error(), "image reference is invalid") {
+			t.Fatalf("expected invalid image error on a:/..., got %v", err)
+		}
+		if elapsed := time.Since(start); elapsed > 2*time.Second {
+			t.Fatalf("Tier 1 a:/... x a: took too long (%s), per-entry path copy leaked", elapsed)
+		}
+
+		ttPkg, err := New("", `{{ (imageRedirect (print "a:/" (repeat 4194290 "x")) .).url }}`, "", PackageFunctions(false))
+		if err != nil {
+			t.Fatal(err)
+		}
+		start = time.Now()
+		_, err = NewPackageRenderer().RenderToText(ttPkg, colonScope)
+		if err == nil || !strings.Contains(err.Error(), "image reference is invalid") {
+			t.Fatalf("expected invalid image error on Tier 2 a:/..., got %v", err)
+		}
+		if elapsed := time.Since(start); elapsed > 2*time.Second {
+			t.Fatalf("Tier 2 a:/... x a: took too long (%s), per-entry path copy leaked", elapsed)
+		}
+	})
+
 	// 2. regexReplaceAll O(N^2) leftmost-first restart traps (top-level multi-step +, *, {1,},
 	// multi-rune literal, nested repeat, and $0 two-pass) hit deterministic ErrLimit promptly.
 	longTailSrc := strings.Repeat("xxabya", 63) + strings.Repeat("a", 3_999_000)
 	mediumTrapSrc := strings.Repeat("xxabya", 40_000)
 	charClassParitySrc := strings.Repeat("xxaxaya", 30_000)
-	literalOverBudgetSrc := strings.Repeat("a", 400_000)
+	literalParitySrc := strings.Repeat("aaayb", 40_000)
 	for name, tc := range map[string]struct {
 		pat  string
 		src  string
@@ -2041,7 +2076,7 @@ func TestImageRedirectPreparedTargetAndRegexRestartBounds(t *testing.T) {
 		"top_level_plus_240kb":       {`x(?:..)+?y`, mediumTrapSrc, "z"},
 		"top_level_plus_dollars":     {`x(?:..)+?y`, strings.Repeat("xxabya", 20_000), "$0"},
 		"top_level_charclass_parity": {`x(?:[ax][ax])+?y`, charClassParitySrc, "z"},
-		"top_level_literal_parity":   {`x(?:aa)+?y`, literalOverBudgetSrc, "z"},
+		"top_level_literal_parity":   {`a(?:aa)+?y`, literalParitySrc, "z"},
 		"top_level_repeat_min1":      {`x(?:..){1,}?y`, mediumTrapSrc, "z"},
 		"top_level_star":             {`x(?:..)*?y`, mediumTrapSrc, "z"},
 		"nested_plus_group":          {`(?:x(?:..)+?y)+`, mediumTrapSrc, "z"},
@@ -2066,4 +2101,23 @@ func TestImageRedirectPreparedTargetAndRegexRestartBounds(t *testing.T) {
 			}
 		})
 	}
+
+	// 3. Positive: sequential simple-atom quantifiers (such as key = value config rewriting and CSV
+	// whitespace normalization) remain linear O(N) and succeed across multi-KiB inputs.
+	t.Run("positive sequential simple-atom quantifiers", func(t *testing.T) {
+		kvConf := strings.Repeat("alpha = bravo\n", 600)
+		csvData := strings.Repeat("item , ", 600) + "tail"
+		ttKV, err := New("", `{{ len (regexReplaceAll "(\\w+) *= *(\\w+)" .kv "$1: $2") }}|{{ len (regexReplaceAll "\\s*,\\s*" .csv ",") }}`, "", PackageFunctions(false))
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := NewPackageRenderer().RenderToText(ttKV, map[string]interface{}{
+			"kv":  kvConf,
+			"csv": csvData,
+		})
+		want := fmt.Sprintf("%d|%d", len("alpha: bravo\n")*600, len("item,")*600+len("tail"))
+		if err != nil || got != want {
+			t.Fatalf("sequential simple-atom regexReplaceAll got %q (%v), want %q", got, err, want)
+		}
+	})
 }

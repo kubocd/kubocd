@@ -365,10 +365,12 @@ func lowercaseASCII(s string) string {
 // PreparedOCIRedirectTarget holds the precomputed normalized and transport-aware
 // canonicalized host forms of an OCI reference so matching it against a table of
 // redirect rules runs in O(|oldPrefix|) per entry with zero per-entry re-scanning
-// or heap allocation on the target reference host.
+// or heap allocation on the target reference.
+// +kubebuilder:object:generate=false
 type PreparedOCIRedirectTarget struct {
 	cleanRef              string
 	refAfterSlash         string
+	refSlashSuffix        string
 	refHasSlash           bool
 	insecure              bool
 	refImplicitPlainHTTP  bool
@@ -381,6 +383,10 @@ type PreparedOCIRedirectTarget struct {
 func PrepareOCIRedirectTarget(ref string, insecure bool) PreparedOCIRedirectTarget {
 	cleanRef := StripOCIScheme(ref)
 	refHost, refAfterSlash, refHasSlash := strings.Cut(cleanRef, "/")
+	refSlashSuffix := ""
+	if refHasSlash {
+		refSlashSuffix = cleanRef[len(refHost):]
+	}
 	normRefHost := normalizeEmittedOCIHost(refHost)
 	defaultPort := "443"
 	refImplicit := false
@@ -397,6 +403,7 @@ func PrepareOCIRedirectTarget(ref string, insecure bool) PreparedOCIRedirectTarg
 	return PreparedOCIRedirectTarget{
 		cleanRef:              cleanRef,
 		refAfterSlash:         refAfterSlash,
+		refSlashSuffix:        refSlashSuffix,
 		refHasSlash:           refHasSlash,
 		insecure:              insecure,
 		refImplicitPlainHTTP:  refImplicit,
@@ -434,7 +441,7 @@ func (t PreparedOCIRedirectTarget) MatchPrefix(oldPrefix string) (matched bool, 
 		if !t.refHasSlash {
 			return true, ""
 		}
-		suffix = "/" + t.refAfterSlash
+		suffix = t.refSlashSuffix
 	}
 	return matchOCIRedirectSuffix(cleanPrefix, afterSlash, suffix, hasSlash)
 }

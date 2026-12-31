@@ -104,7 +104,6 @@ func TestAnalyzeRegexRestartRiskClasses(t *testing.T) {
 		`x(?:..)*?y`,
 		`(?:x.+?y)+`,
 		`(?:x.+?y){1,2}`,
-		`x[a-z]+y[a-z]+`,
 	} {
 		m, err := ValidateBoundedRegexMetrics("test", risky, DefaultMaxRegexPatternLen, DefaultMaxRegexProgInst)
 		if err != nil {
@@ -120,6 +119,8 @@ func TestAnalyzeRegexRestartRiskClasses(t *testing.T) {
 		`\s+`,
 		`[0-9]+`,
 		`([a-z]+)`,
+		`(\w+) *= *(\w+)`,
+		`\s*,\s*`,
 		`(?s)^.*$`,
 		`^[0-9a-f]{128}$`,
 	} {
