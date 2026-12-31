@@ -297,3 +297,19 @@ func TestGitShortHostSSHAtInPathAndHTTPQueryTokenGates(t *testing.T) {
 type urlErrorStub struct{ msg string }
 
 func (e *urlErrorStub) Error() string { return e.msg }
+
+func TestGitSmartHTTPUploadPackPunctuatedDiagnostics(t *testing.T) {
+	p, err := newGitCredentialPolicy("https://git.test/charts.git")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, uploadDiag := range []string{
+		"fatal: repository 'https://git.test/charts.git/info/refs?service=git-upload-pack' not found",
+		"clone failed (https://git.test/charts.git/info/refs?service=git-upload-pack)",
+		"https://git.test/charts.git/info/refs?service=git-upload-pack: 500",
+	} {
+		if got := p.redact(uploadDiag); got != uploadDiag {
+			t.Fatalf("policy.redact(%q) = %q, want preserved Smart HTTP diagnostic", uploadDiag, got)
+		}
+	}
+}

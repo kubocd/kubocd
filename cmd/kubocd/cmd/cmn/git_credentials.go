@@ -719,22 +719,23 @@ func (p *gitCredentialPolicy) redact(text string) string {
 	secrets := append([]string(nil), p.secrets...)
 	malformed := false
 	var verifiedCleanURLs map[string]bool
-	text = gitDiagnosticURL.ReplaceAllStringFunc(text, func(raw string) string {
-		if origU, origErr := url.Parse(raw); origErr == nil &&
-			origU.RawQuery != "" && origU.RawQuery != gitUploadPackQuery {
-			secrets = append(secrets, extractURLQuerySecrets(origU)...)
-		}
-		raw, suffix := splitDiagnosticURLTrailingPunct(raw)
+	text = gitDiagnosticURL.ReplaceAllStringFunc(text, func(origRaw string) string {
+		raw, suffix := splitDiagnosticURLTrailingPunct(origRaw)
 		u, err := url.Parse(raw)
 		if err != nil {
 			malformed = true
-			return raw + suffix
+			return origRaw
 		}
 		if u.User != nil {
 			secrets = append(secrets, extractURLUserSecrets(u)...)
 		}
 		if u.RawQuery != "" && u.RawQuery != gitUploadPackQuery {
 			secrets = append(secrets, extractURLQuerySecrets(u)...)
+			if suffix != "" {
+				if origU, origErr := url.Parse(origRaw); origErr == nil && origU.RawQuery != "" {
+					secrets = append(secrets, extractURLQuerySecrets(origU)...)
+				}
+			}
 		}
 		if hasMalformedGitUserinfo(raw, u) {
 			malformed = true
