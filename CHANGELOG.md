@@ -157,8 +157,9 @@
   publication must stay within `--maxServerPublishedBytes`, or a recoverable `ChartStorageLimit` is reported. The
   default `controller.volumeSize.works` is raised to `200Mi`, and `helm/kubocd-ctrl` automatically derives
   `--maxServerPublishedBytes` as `controller.volumeSize.works` minus `80 MiB` (`125829120` / `120 MiB` by default,
-  reserving `40 MiB` for transient staging and `40 MiB` of filesystem headroom, and failing chart rendering when `works`
+  reserving `60 MiB` for transient staging at the default package limits and `20 MiB` of filesystem headroom, and failing chart rendering when `works`
   is `80Mi` or smaller or when an explicit `controller.maxServerPublishedBytes` exceeds `works` minus `80 MiB`).
+- YAML pre-parsing rejects `%YAML`/`%TAG` directives and bounds raw comment work before invoking `yaml.v3`.
 - Removed and disabled package modules uninstall their owned `HelmRelease`s in reverse `dependsOn` order under strict
   `IsControlledBy` and UID preconditions, holding `WAIT_HREL` until gone.
 - Package template functions keep intrinsic caps on `repeat`, `until`, `seq`, `indent`, `set`, `toYaml`, `toJson`,

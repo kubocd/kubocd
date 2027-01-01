@@ -17,6 +17,7 @@ limitations under the License.
 package misc
 
 import (
+	"bytes"
 	"errors"
 	"strconv"
 
@@ -45,7 +46,13 @@ const (
 	maxYAMLDecodedBytes  = 8 << 20
 	MaxYAMLDecodedBytes  = maxYAMLDecodedBytes
 	maxRawYAMLIndicators = maxYAMLNodes * 2
-	yamlNodeByteOverhead = 64
+	// maxYAMLCommentWork bounds comment records times indentation levels yaml.v3 walks
+	// while closing levels, maxRawYAMLComments bounds the comment records it allocates,
+	// and maxYAMLScannerIndents is the yaml.v3 scanner nesting limit (max_indents).
+	maxYAMLCommentWork    = 1 << 28
+	maxRawYAMLComments    = maxRawYAMLIndicators
+	maxYAMLScannerIndents = 10000
+	yamlNodeByteOverhead  = 64
 )
 
 // YAMLStats reports structural work and decoded scalar bytes observed while
@@ -220,6 +227,10 @@ func jsonEncodedScalarBytes(s string) int {
 // Because comments, quotes, and block scalars are never skipped, no YAML
 // scanner differential (CR/NEL/LS/PS line breaks, BOMs, multiline plain
 // scalars, or block indentation) can hide nodes from this guard.
+// It also bounds raw comment markers: yaml.v3 allocates one comment record per
+// comment and walks the pending comments once per closed indentation level. Each
+// level needs an indicator byte and yaml.v3 refuses more than maxYAMLScannerIndents
+// levels, so comments times min(indicators, maxYAMLScannerIndents) bounds that work.
 func precheckYAMLNodeBound(doc []byte, maxDecodedBytes, maxIndicators int) (int, error) {
 	if len(doc) > maxDecodedBytes {
 		return 0, ErrYAMLTooManyNodes
@@ -227,7 +238,7 @@ func precheckYAMLNodeBound(doc []byte, maxDecodedBytes, maxIndicators int) (int,
 	if len(doc) >= 2 && ((doc[0] == 0xff && doc[1] == 0xfe) || (doc[0] == 0xfe && doc[1] == 0xff)) {
 		return 0, errors.New("UTF-16 YAML documents are not supported")
 	}
-	indicators := 0
+	indicators, comments := 0, 0
 	for i := 0; i < len(doc); i++ {
 		switch doc[i] {
 		case 0:
@@ -237,7 +248,21 @@ func precheckYAMLNodeBound(doc []byte, maxDecodedBytes, maxIndicators int) (int,
 			if indicators > maxIndicators {
 				return indicators, ErrYAMLTooManyNodes
 			}
+		case '#':
+			comments++
+			if comments > maxRawYAMLComments {
+				return indicators, ErrYAMLTooManyNodes
+			}
+		case '%':
+			// Reject %YAML/%TAG directives before yaml.v3 parses them: %TAG prefixes
+			// can amplify memory quadratically and %TAG directives are compared pairwise.
+			if (i == 0 || isYAMLLineStartByte(doc[i-1])) && isYAMLDirectivePrefix(doc[i:]) {
+				return indicators, errors.New("YAML directives are not supported")
+			}
 		}
+	}
+	if comments > 0 && min(indicators, maxYAMLScannerIndents) > maxYAMLCommentWork/comments {
+		return indicators, ErrYAMLTooManyNodes
 	}
 	return indicators, nil
 }
@@ -371,4 +396,14 @@ func jsonKey(key interface{}) (string, bool) {
 		return strconv.FormatBool(k), true
 	}
 	return "", false
+}
+
+// isYAMLLineStartByte reports whether the byte before a '%' may leave yaml.v3 at the start
+// of a line: LF, CR, the last byte of NEL, LS and PS, or the last byte of a UTF-8 BOM.
+func isYAMLLineStartByte(b byte) bool {
+	return b == '\n' || b == '\r' || b == 0x85 || b == 0xa8 || b == 0xa9 || b == 0xbf
+}
+
+func isYAMLDirectivePrefix(rest []byte) bool {
+	return bytes.HasPrefix(rest, []byte("%TAG")) || bytes.HasPrefix(rest, []byte("%YAML"))
 }

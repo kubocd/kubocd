@@ -365,7 +365,10 @@ Input: dict "value" <quantity> "name" <values path used in error messages>.
 
 {{/*
 Resolve controller.maxServerPublishedBytes, bounded by controller.volumeSize.works minus 80 MiB (83886080 bytes:
-40 MiB transient staging + 40 MiB filesystem/headroom slack).
+60 MiB transient staging at the default package limits, 20 MiB archive + 40 MiB extracted content,
+plus 20 MiB filesystem headroom). When raising --maxPackageArtifactSize or --maxPackageContentSize through
+controller.additionalArgs, raise controller.volumeSize.works and set controller.maxServerPublishedBytes
+explicitly (for example 125829120, its derived default), so the extra space goes to staging instead of published charts.
 When controller.maxServerPublishedBytes is unset or empty, derives worksBytes - 80 MiB automatically.
 Fails chart rendering if worksBytes <= 80 MiB or if an explicit maxServerPublishedBytes exceeds worksBytes - 80 MiB.
 */}}
@@ -374,7 +377,7 @@ Fails chart rendering if worksBytes <= 80 MiB or if an explicit maxServerPublish
 {{- $worksBytes := int64 (include "kubocd.parseQuantityBytes" (dict "value" (index $vol "works") "name" "controller.volumeSize.works")) -}}
 {{- $reserveBytes := int64 83886080 -}}
 {{- if le $worksBytes $reserveBytes -}}
-  {{- fail (printf "invalid controller.volumeSize.works %q (%d bytes): must exceed 80Mi (83886080 bytes) to reserve 40 MiB for staging and 40 MiB headroom" (toString (index $vol "works")) $worksBytes) -}}
+  {{- fail (printf "invalid controller.volumeSize.works %q (%d bytes): must exceed 80Mi (83886080 bytes) to reserve 60 MiB for staging and 20 MiB headroom" (toString (index $vol "works")) $worksBytes) -}}
 {{- end -}}
 {{- $maxAllowed := sub $worksBytes $reserveBytes -}}
 {{- $val := .Values.controller.maxServerPublishedBytes -}}

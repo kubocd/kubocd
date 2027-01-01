@@ -19,6 +19,7 @@ package misc
 
 import (
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -242,5 +243,80 @@ func TestCheckYAMLKeysWithLimitBoundsAliasesAndHTMLEscaping(t *testing.T) {
 	}
 	if _, err := CheckYAMLKeysWithLimit([]byte("b: !!binary SGVsbG8=\n"), 4096); err != nil {
 		t.Fatalf("expected small valid !!binary scalar to succeed, got %v", err)
+	}
+}
+
+// Deep block nesting combined with a comment burst is quadratic in yaml.v3, so raw comment
+// markers times raw indicators are bounded before parsing, whatever precedes the nesting
+// (BOM, a value indicator, or a NEL/LS/PS line break), while legitimate documents still decode.
+func TestCheckYAMLKeysPrecheckBoundsCommentWorkBeforeParsing(t *testing.T) {
+	burst := strings.Repeat("- ", 9999) + "x\n" + strings.Repeat(" #\n#\n", 800000)
+	for name, prefix := range map[string]string{
+		"none": "", "bom": "\xef\xbb\xbf", "value indicator": ": ", "nel": "a\xc2\x85", "ls": "a\xe2\x80\xa8",
+	} {
+		doc := prefix + burst
+		start := time.Now()
+		if _, err := checkYAMLNodeLimitsWithStats([]byte(doc), len(doc)+1, maxYAMLNodes); !errors.Is(err, ErrYAMLTooManyNodes) {
+			t.Fatalf("%s: expected ErrYAMLTooManyNodes on nested comment burst, got %v", name, err)
+		}
+		if elapsed := time.Since(start); elapsed > time.Second {
+			t.Fatalf("%s: nested comment burst was not rejected before parsing: took %s", name, elapsed)
+		}
+	}
+	// The worst admitted document stays cheap: alternating comment columns create one record
+	// per comment, at the yaml.v3 nesting limit, just under the work bound.
+	comments := maxYAMLCommentWork/maxYAMLScannerIndents - 1
+	worst := strings.Repeat("- ", maxYAMLScannerIndents-1) + "x\n" + strings.Repeat(" #\n#\n", comments/2)
+	start := time.Now()
+	_, _ = checkYAMLNodeLimitsWithStats([]byte(worst), len(worst)+1, maxYAMLNodes)
+	elapsed := time.Since(start)
+	t.Logf("worst admitted comment work took %s", elapsed)
+	// About 0.3s on a laptop: the bound leaves a wide margin for 2-vCPU runners, and the race
+	// detector multiplies the cost without reflecting production, so it only logs the duration.
+	if !raceEnabled && elapsed > 3*time.Second {
+		t.Fatalf("worst admitted comment work took %s", elapsed)
+	}
+	// A large flat index keeps its indicator budget with a few hundred '#' in its scalars.
+	flat := strings.Repeat("- {u: \"https://x/c#f\", d: C#}\n", 300)
+	if _, err := precheckYAMLNodeBound([]byte(flat+strings.Repeat("- a: 1\n", 400000)), 1<<30, 1<<30); err != nil {
+		t.Fatalf("large flat index with a few hundred '#' was rejected: %v", err)
+	}
+	var commented strings.Builder
+	for i := range 5000 {
+		fmt.Fprintf(&commented, "# setting %d\nkey%d: {a: 1, b: 2}\n", i, i)
+	}
+	literal := "script: |\n  " + strings.Repeat("-", 300) + "\n" + strings.Repeat(" ", 1000) + "echo indented\n"
+	for name, doc := range map[string]string{"commented values": commented.String(), "indented literal": literal} {
+		if _, err := checkYAMLNodeLimitsWithStats([]byte(doc), maxYAMLDecodedBytes, maxYAMLNodes); err != nil {
+			t.Fatalf("legitimate %s was rejected: %v", name, err)
+		}
+	}
+}
+
+// %YAML and %TAG directives are rejected before yaml.v3 parses them (closing both
+// quadratic pairwise %TAG comparison and %TAG prefix memory amplification), while
+// percent signs in regular YAML values and non-directive lines still decode.
+func TestCheckYAMLKeysPrecheckRejectsDirectivesBeforeParsing(t *testing.T) {
+	prefixBomb := "%TAG !e! " + strings.Repeat("a", 500000) + "\n---\n[" + strings.Repeat("!e!x ,", 1000) + "]\n"
+	for name, doc := range map[string]string{
+		"tag prefix amplification": prefixBomb,
+		"bom tag":                  "\xef\xbb\xbf%TAG !e! !\n---\na: 1\n",
+		"cr tag":                   "a: 1\r%TAG !e! !\r---\nb: 2\n",
+		"nel tag":                  "a: 1\xc2\x85%TAG !e! !\n---\nb: 2\n",
+		"ls tag":                   "a: 1\xe2\x80\xa8%TAG !e! !\n---\nb: 2\n",
+		"yaml directive":           "%YAML 1.1\n---\na: 1\n",
+	} {
+		start := time.Now()
+		if _, err := checkYAMLNodeLimitsWithStats([]byte(doc), len(doc)+1, maxYAMLNodes); err == nil ||
+			!strings.Contains(err.Error(), "YAML directives are not supported") {
+			t.Fatalf("%s: expected YAML directive rejection, got %v", name, err)
+		}
+		if elapsed := time.Since(start); elapsed > time.Second {
+			t.Fatalf("%s: directive was not rejected before parsing: took %s", name, elapsed)
+		}
+	}
+	legit := "url: https://x/a%20b\nratio: \"50%\"\nfmt: \"%s %d\"\naccent: \"é%\"\n"
+	if _, err := checkYAMLNodeLimitsWithStats([]byte(legit), 1<<20, maxYAMLNodes); err != nil {
+		t.Fatalf("legitimate document with percent values was rejected: %v", err)
 	}
 }

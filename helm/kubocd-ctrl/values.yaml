@@ -240,6 +240,9 @@ controller:
   # -- Hooks for specific configuration. Leave as is for standard usage
   extraEnv:
   # Additional CLI flags passed directly to the controller command.
+  # When raising --maxPackageArtifactSize or --maxPackageContentSize, staging shares the works
+  # volume: raise controller.volumeSize.works and set controller.maxServerPublishedBytes
+  # explicitly (for example 125829120, its derived default), so the extra space goes to staging.
   # additionalArgs: ["--maxPackageArtifactSize=52428800"]
   additionalArgs: []
   disableProbes: false
