@@ -31,6 +31,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -309,6 +310,156 @@ func TestBuildInputModelBoundsMaterializedContractDefaultsAmplification(t *testi
 	}
 	if !hasContractWatch {
 		t.Fatalf("expected KindClusterContract watch entry in WatchedInputConnections, got %+v", resOK.WatchedInputConnections)
+	}
+}
+
+// blobInputs returns a helper serving READY connections of a contract, by name, and the inputs referencing them.
+func blobInputs(t *testing.T, properties map[string]interface{}, values map[string]string) (
+	BuildInputModelHelper, func(names ...string) []*kubopackage.InputRendered,
+) {
+	t.Helper()
+	scheme := runtime.NewScheme()
+	if err := kv1alpha1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	schemaRaw, err := json.Marshal(map[string]interface{}{
+		"$schema": "http://json-schema.org/draft-07/schema#", "type": "object", "properties": properties,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The contracts cache is keyed by UID: each test needs its own.
+	contract := &kv1alpha1.ClusterContract{
+		ObjectMeta: metav1.ObjectMeta{Name: "blob-v1", Generation: 1, UID: types.UID(t.Name())},
+		Spec:       kv1alpha1.ClusterContractSpec{Schema: &apiextensionsv1.JSON{Raw: schemaRaw}},
+		Status:     kv1alpha1.ClusterContractStatus{Phase: kv1alpha1.ContractPhaseReady, ObservedGeneration: 1},
+	}
+	objs := make([]client.Object, 0, len(values)+1)
+	objs = append(objs, contract)
+	for name, raw := range values {
+		objs = append(objs, &kv1alpha1.Connection{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: name, Generation: 1},
+			Spec:       kv1alpha1.ConnectionSpec{Contract: "blob-v1", Values: &apiextensionsv1.JSON{Raw: []byte(raw)}},
+			Status: kv1alpha1.ConnectionStatus{
+				Phase:              kv1alpha1.ConnectionPhaseReady,
+				ObservedGeneration: 1,
+				ContractKind:       kv1alpha1.KindClusterContract,
+				ContractGeneration: 1,
+				ContractUID:        contract.UID,
+			},
+		})
+	}
+	helper := &fakeBuildInputHelper{Client: fake.NewClientBuilder().WithScheme(scheme).WithObjects(objs...).Build()}
+	return helper, func(names ...string) []*kubopackage.InputRendered {
+		inputs := make([]*kubopackage.InputRendered, len(names))
+		for i, name := range names {
+			inputs[i] = &kubopackage.InputRendered{Contract: "blob-v1", Alias: name}
+			inputs[i].ConnectionRef.Namespace = "apps"
+			inputs[i].ConnectionRef.Name = name
+		}
+		return inputs
+	}
+}
+
+func TestBuildInputModelBudgetIgnoresOverriddenDefaultsInAnyInputOrder(t *testing.T) {
+	helper, inputs := blobInputs(t, map[string]interface{}{
+		"blob": map[string]interface{}{
+			"type":    []string{"object", "string"},
+			"default": map[string]interface{}{"data": strings.Repeat("x", 950<<10)},
+		},
+	}, map[string]string{"e1": `{}`, "e2": `{}`, "e3": `{}`, "e4": `{}`, "e5": `{}`, "tiny": `{"blob":"tiny"}`})
+
+	first, rerr := BuildInputModel(context.Background(), helper, "apps", inputs("tiny", "e1", "e2", "e3", "e4"))
+	if rerr != nil {
+		t.Fatalf("overriding connection at input#1: %v", rerr)
+	}
+	last, rerr := BuildInputModel(context.Background(), helper, "apps", inputs("e1", "e2", "e3", "e4", "tiny"))
+	if rerr != nil {
+		t.Fatalf("overriding connection at input#5: %v", rerr)
+	}
+	if len(first.InputModel) != 5 || !reflect.DeepEqual(first.InputModel, last.InputModel) {
+		t.Fatal("the input model depends on the order of the inputs")
+	}
+	if first.materializedBytes != last.materializedBytes || first.materializedNodes != last.materializedNodes {
+		t.Fatal("the materialized budget depends on the order of the inputs")
+	}
+	if _, rerr := BuildInputModel(context.Background(), helper, "apps", inputs("e1", "e2", "e3", "e4", "e5")); rerr == nil ||
+		!rerr.IsFatal() || rerr.GetEventReason() != "InputTooLarge" {
+		t.Fatalf("expected fatal InputTooLarge on 5 materialized defaults, got %v", rerr)
+	}
+}
+
+func TestBuildInputModelAcceptsAnOverriddenDefaultLargerThanTheBudget(t *testing.T) {
+	// A number takes 2 bytes in the schema and 24 in the budget, so a valid schema can hold a default over the budget.
+	helper, inputs := blobInputs(t, map[string]interface{}{
+		"blob": map[string]interface{}{
+			"type":    []string{"array", "string"},
+			"default": []interface{}{strings.Repeat("x", MaxMaterializedInputBytes-100<<10), make([]int, 9000)},
+		},
+	}, map[string]string{"empty": `{}`, "tiny": `{"blob":"tiny"}`})
+
+	got, rerr := BuildInputModel(context.Background(), helper, "apps", inputs("tiny"))
+	if rerr != nil {
+		t.Fatalf("overridden default: %v", rerr)
+	}
+	if !reflect.DeepEqual(got.InputModel["tiny"], map[string]interface{}{"blob": "tiny"}) {
+		t.Fatal("got other values than those of the connection")
+	}
+	if _, rerr := BuildInputModel(context.Background(), helper, "apps", inputs("empty")); rerr == nil ||
+		rerr.GetEventReason() != "InputTooLarge" {
+		t.Fatalf("expected InputTooLarge on the materialized default, got %v", rerr)
+	}
+}
+
+func TestParseValueMatchesMergeMapsWithoutSharingTheDefaults(t *testing.T) {
+	const defaultsRaw = `{"s":"text","n":1,"z":null,"list":[1,{"a":"b"},[]],"m":{"a":"1","deep":{"x":true,"y":[1,2]}},"e":{}}`
+	decode := func(raw string) map[string]interface{} {
+		out := make(map[string]interface{})
+		if err := json.Unmarshal([]byte(raw), &out); err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+	for _, overrides := range []string{
+		`{}`,
+		`{"m":{}}`,
+		`{"m":{"deep":{"x":false,"new":{"k":"v"}}},"e":{"k":1}}`,
+		`{"m":"scalar","list":["short"],"s":{"now":"map"}}`,
+		`{"m":null,"s":null,"list":null,"extra":{"a":[{}]}}`,
+	} {
+		defaults := decode(defaultsRaw)
+		want := misc.MergeMaps(clonePlainMap(defaults), decode(overrides))
+		wantBytes, wantNodes, _ := measurePlainValueBounds(want, math.MaxInt, math.MaxInt)
+		conn := &kv1alpha1.Connection{Spec: kv1alpha1.ConnectionSpec{Values: &apiextensionsv1.JSON{Raw: []byte(overrides)}}}
+
+		collector := &BuildInputModelResult{}
+		got, rerr := parseValue(0, conn, connectionEligibilityEntry{defaultValues: defaults}, collector)
+		if rerr != nil || !reflect.DeepEqual(got, want) {
+			t.Fatalf("overrides %s: got %v (%v), want %v", overrides, got, rerr, want)
+		}
+		if collector.materializedBytes != wantBytes || collector.materializedNodes != wantNodes {
+			t.Fatalf("overrides %s: charged %d bytes / %d nodes, want %d / %d", overrides,
+				collector.materializedBytes, collector.materializedNodes, wantBytes, wantNodes)
+		}
+		var mutate func(v interface{})
+		mutate = func(v interface{}) {
+			switch x := v.(type) {
+			case map[string]interface{}:
+				for _, item := range x {
+					mutate(item)
+				}
+				x["mutated"] = true
+			case []interface{}:
+				for i, item := range x {
+					mutate(item)
+					x[i] = "mutated"
+				}
+			}
+		}
+		mutate(got)
+		if !reflect.DeepEqual(defaults, decode(defaultsRaw)) {
+			t.Fatalf("overrides %s: the result shares the defaults of the contract", overrides)
+		}
 	}
 }
 

@@ -121,8 +121,12 @@ func renderPackageFunctions() tmpl.Functions {
 var renderCmd = &cobra.Command{
 	Use:   "render <Release manifest> [<package manifest>]",
 	Short: "Render a KuboCD release",
-	Long:  "Render a KuboCD release.\n\n" + cmn.ChartSourceHelp,
-	Args:  cobra.RangeArgs(1, 2),
+	Long: "Render a KuboCD release.\n\n" +
+		"Note: claim preview relaxes contract oneOf schemas by instance type, " +
+		"so contracts with very large or deeply nested oneOf combinators may hit " +
+		"roughly half of the controller schema budgets.\n\n" +
+		cmn.ChartSourceHelp,
+	Args: cobra.RangeArgs(1, 2),
 	Example: `	Preview a Release.
 	$ render releases/podinfo2-ctx.yaml
 

@@ -48,8 +48,6 @@ type connectionEligibilityEntry struct {
 	eligible      bool
 	contract      *kv1alpha1.ClusterContract
 	defaultValues map[string]interface{}
-	defaultBytes  int
-	defaultNodes  int
 }
 
 type BuildInputModelResult struct {
@@ -78,11 +76,10 @@ type BuildInputModelResult struct {
 	evalCount            int
 }
 
-func (r *BuildInputModelResult) chargeMaterialized(idx, addBytes, addNodes int) ReconcileError {
-	if r == nil {
-		return nil
-	}
-	if addBytes > MaxMaterializedInputBytes-r.materializedBytes || addNodes > MaxMaterializedInputNodes-r.materializedNodes {
+func (r *BuildInputModelResult) chargeMaterialized(idx int, values map[string]interface{}) ReconcileError {
+	addBytes, addNodes, ok := measurePlainValueBounds(
+		values, MaxMaterializedInputBytes-r.materializedBytes, MaxMaterializedInputNodes-r.materializedNodes)
+	if !ok {
 		return NewReconcileError(
 			fmt.Errorf("input#%d: materialized connection values exceed maximum budget of %d bytes / %d nodes",
 				idx+1, MaxMaterializedInputBytes, MaxMaterializedInputNodes),
@@ -174,18 +171,10 @@ func (r *BuildInputModelResult) checkEligible(
 		}
 		r.evalValueBytes += evalDefaultBytes
 	}
-	if eligible && (contractEntry.defaultBytes > MaxMaterializedInputBytes || contractEntry.defaultNodes > MaxMaterializedInputNodes) {
-		return connectionEligibilityEntry{}, NewReconcileError(
-			fmt.Errorf("input#%d: contract default values exceed maximum budget of %d bytes / %d nodes",
-				idx+1, MaxMaterializedInputBytes, MaxMaterializedInputNodes),
-			true, "InputTooLarge")
-	}
 	entry := connectionEligibilityEntry{
 		eligible:      eligible,
 		contract:      contract,
 		defaultValues: contractEntry.defaultValues,
-		defaultBytes:  contractEntry.defaultBytes,
-		defaultNodes:  contractEntry.defaultNodes,
 	}
 	r.eligibleCache[key] = entry
 	return entry, nil
@@ -473,7 +462,7 @@ func bimFilterConnection(
 			resultCollector.Messages = append(resultCollector.Messages, fmt.Sprintf("input#%d: multiple matching connections", idx+1))
 			return nil
 		}
-		values, _, _, err := parseValue(idx, electedConnections[0].connection, electedConnections[0].entry, resultCollector)
+		values, err := parseValue(idx, electedConnections[0].connection, electedConnections[0].entry, resultCollector)
 		if err != nil {
 			return err
 		}
@@ -503,11 +492,12 @@ func bimFilterConnection(
 		}
 		return electedConnections[i].connection.Spec.Priority > electedConnections[j].connection.Spec.Priority
 	})
-	values, firstBytes, firstNodes, err := parseValue(idx, electedConnections[0].connection, electedConnections[0].entry, resultCollector)
+	values, err := parseValue(idx, electedConnections[0].connection, electedConnections[0].entry, resultCollector)
 	if err != nil {
 		return err
 	}
-	if rerr := resultCollector.chargeMaterialized(idx, firstBytes, firstNodes); rerr != nil {
+	// The first connection is in InputModel and in InputListModel.
+	if rerr := resultCollector.chargeMaterialized(idx, values); rerr != nil {
 		return rerr
 	}
 	resultCollector.InputModel[input.Alias] = values
@@ -519,7 +509,7 @@ func bimFilterConnection(
 	inputList := make([]map[string]interface{}, len(electedConnections))
 	inputList[0] = values
 	for i := 1; i < len(electedConnections); i++ {
-		itemValues, _, _, err := parseValue(idx, electedConnections[i].connection, electedConnections[i].entry, resultCollector)
+		itemValues, err := parseValue(idx, electedConnections[i].connection, electedConnections[i].entry, resultCollector)
 		if err != nil {
 			return err
 		}
@@ -618,57 +608,30 @@ func parseValue(
 	conn *kv1alpha1.Connection,
 	entry connectionEligibilityEntry,
 	resultCollector *BuildInputModelResult,
-) (map[string]interface{}, int, int, ReconcileError) {
-	if resultCollector != nil && len(entry.defaultValues) > 0 {
-		if entry.defaultBytes > MaxMaterializedInputBytes-resultCollector.materializedBytes ||
-			entry.defaultNodes > MaxMaterializedInputNodes-resultCollector.materializedNodes {
-			return nil, 0, 0, NewReconcileError(
-				fmt.Errorf("input#%d: materialized connection values exceed maximum budget of %d bytes / %d nodes",
-					idx+1, MaxMaterializedInputBytes, MaxMaterializedInputNodes),
-				true, "InputTooLarge")
-		}
-	}
+) (map[string]interface{}, ReconcileError) {
 	values := make(map[string]interface{})
 	raw := conn.GetValuesRaw()
 	if raw != nil {
-		if resultCollector != nil {
-			if len(raw) > MaxConnectionValuesBytes-resultCollector.decodedValueBytes {
-				return nil, 0, 0, NewReconcileError(
-					fmt.Errorf("input#%d: cumulative connection values exceed maximum of %d bytes", idx+1, MaxConnectionValuesBytes),
-					true, "InputTooLarge")
-			}
-			resultCollector.decodedValueBytes += len(raw)
+		if len(raw) > MaxConnectionValuesBytes-resultCollector.decodedValueBytes {
+			return nil, NewReconcileError(
+				fmt.Errorf("input#%d: cumulative connection values exceed maximum of %d bytes", idx+1, MaxConnectionValuesBytes),
+				true, "InputTooLarge")
 		}
+		resultCollector.decodedValueBytes += len(raw)
 		if err := misc.CheckJSONBounds(raw, MaxCRDJSONDepth, MaxCRDJSONNodes); err != nil {
-			return nil, 0, 0, NewReconcileError(
+			return nil, NewReconcileError(
 				fmt.Errorf("input#%d: connection values exceed safe parsing bounds: %w", idx+1, err),
 				true, "InputTooLarge")
 		}
 		err := yaml.UnmarshalStrict(raw, &values)
 		if err != nil {
-			return nil, 0, 0, NewReconcileError(fmt.Errorf("input#%d: the values of the connection are not a map", idx+1), false, "")
+			return nil, NewReconcileError(fmt.Errorf("input#%d: the values of the connection are not a map", idx+1), false, "")
 		}
 	}
-	if len(entry.defaultValues) > 0 {
-		values = misc.MergeMaps(clonePlainMap(entry.defaultValues), values)
+	// The merged map shares its default subtrees with the cached contract until the budget admits their clone.
+	merged := misc.MergeMaps(entry.defaultValues, values)
+	if rerr := resultCollector.chargeMaterialized(idx, merged); rerr != nil {
+		return nil, rerr
 	}
-	var valBytes, valNodes int
-	if resultCollector != nil {
-		var ok bool
-		valBytes, valNodes, ok = measurePlainValueBounds(
-			values,
-			MaxMaterializedInputBytes-resultCollector.materializedBytes,
-			MaxMaterializedInputNodes-resultCollector.materializedNodes,
-		)
-		if !ok {
-			return nil, 0, 0, NewReconcileError(
-				fmt.Errorf("input#%d: materialized connection values exceed maximum budget of %d bytes / %d nodes",
-					idx+1, MaxMaterializedInputBytes, MaxMaterializedInputNodes),
-				true, "InputTooLarge")
-		}
-		if rerr := resultCollector.chargeMaterialized(idx, valBytes, valNodes); rerr != nil {
-			return nil, 0, 0, rerr
-		}
-	}
-	return values, valBytes, valNodes, nil
+	return clonePlainMap(merged), nil
 }

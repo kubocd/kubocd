@@ -27,16 +27,19 @@ import (
 	"maps"
 	"net/url"
 	"slices"
-	"strconv"
-	"strings"
 
+	"github.com/xeipuuv/gojsonpointer"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
 const (
 	schemaKeyProperties  = "properties"
 	schemaKeyDefinitions = "definitions"
-	schemaKeyDefs        = "$defs"
+	schemaKeySchema      = "$schema"
+	schemaKeyRef         = "$ref"
+	schemaKeyType        = "type"
+	schemaKeyAnyOf       = "anyOf"
+	schemaKeyOneOf       = "oneOf"
 )
 
 // ClaimPreview says what a claim parameter received when rendered without a cluster binding it.
@@ -172,364 +175,172 @@ func pruneEmptyDefaultLists(m map[string]interface{}) map[string]interface{} {
 	return out
 }
 
+// schemaView selects the keywords a rewritten schema keeps, from the instances it is meant for.
+type schemaView int
+
 const (
-	strictRefDefPrefix    = "__kubocd_strict_ref_"
-	partialRefDefPrefix   = "__kubocd_partial_ref_"
-	schemaKeyAnyOf        = "anyOf"
-	schemaKeyOneOf        = "oneOf"
-	schemaKeyPatternProps = "patternProperties"
+	// viewExact keeps every assertion. The predicates (if, not, propertyNames) need it.
+	viewExact schemaView = iota
+	// viewPartial drops the completeness keywords: required, minProperties and the property-list dependencies.
+	viewPartial
+	// viewContainer is viewPartial for an instance known to be an object or an array.
+	viewContainer
+	// viewScalar is for an instance known to be neither. Completeness keywords have no effect on it.
+	viewScalar
 )
 
-type strictPredicateRewriter struct {
-	rawRoot       map[string]interface{}
-	strictDefs    map[string]interface{}
-	byRef         map[string]string
-	inProgress    map[string]bool
-	partialDefs   map[string]interface{}
-	byPartialRef  map[string]string
-	partialInProg map[string]bool
-	seq           int
-	partialRefSeq int
+type schemaRefView struct {
+	ref  string
+	view schemaView
 }
 
-func resolveLocalJSONPointer(root map[string]interface{}, ref string) (interface{}, string, bool) {
-	if !strings.HasPrefix(ref, "#/") {
-		return nil, "", false
-	}
-	decodedFrag, err := url.PathUnescape(ref[2:])
-	if err != nil {
-		return nil, "", false
-	}
-	parts := strings.Split(decodedFrag, "/")
-	canonParts := make([]string, 0, len(parts))
-	var cur interface{} = root
-	for _, rawTok := range parts {
-		tok := strings.ReplaceAll(strings.ReplaceAll(rawTok, "~1", "/"), "~0", "~")
-		canonParts = append(canonParts, strings.ReplaceAll(strings.ReplaceAll(tok, "~", "~0"), "/", "~1"))
-		switch node := cur.(type) {
-		case map[string]interface{}:
-			next, exists := node[tok]
-			if !exists {
-				return nil, "", false
-			}
-			cur = next
-		case []interface{}:
-			idx, aerr := strconv.Atoi(tok)
-			if aerr != nil || idx < 0 || idx >= len(node) {
-				return nil, "", false
-			}
-			cur = node[idx]
-		default:
-			return nil, "", false
-		}
-	}
-	_, isMap := cur.(map[string]interface{})
-	_, isBool := cur.(bool)
-	if !isMap && !isBool {
-		return nil, "", false
-	}
-	return cur, "#/" + strings.Join(canonParts, "/"), true
+// announcedSchemaRewriter relaxes the schema of a contract for the partial values a provisioner announces.
+// Each $ref is rewritten to a definition generated from its target, one per view, so that the result holds
+// no pointer into the original schema. The keywords which assert nothing are dropped, with the schemas they hold.
+type announcedSchemaRewriter struct {
+	root        map[string]interface{}
+	names       map[schemaRefView]string
+	definitions map[string]interface{}
 }
 
-func (rw *strictPredicateRewriter) nextDefName(prefix string, seq *int) string {
-	existingDefs, _ := rw.rawRoot[schemaKeyDefinitions].(map[string]interface{})
-	for {
-		candidate := fmt.Sprintf("%s%d", prefix, *seq)
-		*seq++
-		if _, collision := existingDefs[candidate]; !collision {
-			return candidate
-		}
+// stripCompleteness returns the schema for partial values. The schema must have been compiled by kuboschema.
+func stripCompleteness(schema map[string]interface{}) map[string]interface{} {
+	rw := &announcedSchemaRewriter{
+		root:        schema,
+		names:       make(map[schemaRefView]string),
+		definitions: make(map[string]interface{}),
 	}
+	partial := rw.rewriteNode(schema, viewPartial)
+	if draft, ok := schema[schemaKeySchema]; ok {
+		partial[schemaKeySchema] = draft
+	}
+	partial[schemaKeyDefinitions] = rw.definitions
+	return partial
 }
 
-func (rw *strictPredicateRewriter) cloneStrictNode(
-	node interface{}, inNameLevelMap bool, depth int,
-) interface{} {
-	if depth > kuboschema.MaxSchemaDepth {
-		return node
-	}
-	switch v := node.(type) {
+// rewrite handles a schema, which can be a boolean, or a list of schemas.
+func (rw *announcedSchemaRewriter) rewrite(raw interface{}, view schemaView) interface{} {
+	switch v := raw.(type) {
 	case map[string]interface{}:
-		if inNameLevelMap {
-			cloned := make(map[string]interface{}, len(v))
-			for k, child := range v {
-				cloned[k] = rw.cloneStrictNode(child, false, depth+1)
-			}
-			return cloned
-		}
-		var rewrittenRef string
-		if ref, ok := v["$ref"].(string); ok {
-			if target, canonRef, resolved := resolveLocalJSONPointer(rw.rawRoot, ref); resolved && !rw.inProgress[canonRef] {
-				defName, exists := rw.byRef[canonRef]
-				if !exists {
-					defName = rw.nextDefName(strictRefDefPrefix, &rw.seq)
-					rw.byRef[canonRef] = defName
-					rw.inProgress[canonRef] = true
-					rw.strictDefs[defName] = rw.cloneStrictNode(target, false, depth+1)
-					delete(rw.inProgress, canonRef)
-				}
-				rewrittenRef = "#/definitions/" + defName
-			}
-		}
-		cloned := make(map[string]interface{}, len(v))
-		for k, child := range v {
-			if k == "$ref" && rewrittenRef != "" {
-				cloned[k] = rewrittenRef
-				continue
-			}
-			if k == "default" || k == "examples" || k == "const" || k == "enum" {
-				cloned[k] = child
-				continue
-			}
-			isNameMap := k == schemaKeyProperties || k == schemaKeyPatternProps || k == "dependencies" ||
-				k == schemaKeyDefinitions || k == schemaKeyDefs
-			cloned[k] = rw.cloneStrictNode(child, isNameMap, depth+1)
-		}
-		return cloned
+		return rw.rewriteNode(v, view)
 	case []interface{}:
-		cloned := make([]interface{}, len(v))
+		out := make([]interface{}, len(v))
 		for i, item := range v {
-			cloned[i] = rw.cloneStrictNode(item, false, depth+1)
+			out[i] = rw.rewrite(item, view)
 		}
-		return cloned
+		return out
 	default:
-		return node
-	}
-}
-
-func stripCompletenessMapMap(raw interface{}, depth int, rw *strictPredicateRewriter) interface{} {
-	m, ok := raw.(map[string]interface{})
-	if !ok {
 		return raw
 	}
-	cloned := make(map[string]interface{}, len(m))
-	for k, v := range m {
-		if sub, isMap := v.(map[string]interface{}); isMap {
-			cloned[k] = stripCompletenessNode(sub, depth+1, rw)
-		} else {
-			cloned[k] = v
-		}
-	}
-	return cloned
 }
 
-func stripCompletenessSlice(raw interface{}, depth int, rw *strictPredicateRewriter) interface{} {
-	list, ok := raw.([]interface{})
-	if !ok {
-		return raw
+func (rw *announcedSchemaRewriter) rewriteNode(node map[string]interface{}, view schemaView) map[string]interface{} {
+	// The validator ignores the siblings of a $ref.
+	if ref, ok := node[schemaKeyRef].(string); ok {
+		return map[string]interface{}{schemaKeyRef: rw.rewriteRef(ref, view)}
 	}
-	cloned := make([]interface{}, len(list))
-	for i, item := range list {
-		if sub, isMap := item.(map[string]interface{}); isMap {
-			cloned[i] = stripCompletenessNode(sub, depth+1, rw)
-		} else {
-			cloned[i] = item
+	out := make(map[string]interface{}, len(node))
+	for key, value := range node {
+		if rewritten, kept := rw.rewriteKeyword(key, value, view); kept {
+			out[key] = rewritten
 		}
 	}
-	return cloned
+	return out
 }
 
-func stripCompleteness(schema map[string]interface{}, depth int) map[string]interface{} {
-	rw := &strictPredicateRewriter{
-		rawRoot:       schema,
-		strictDefs:    make(map[string]interface{}),
-		byRef:         make(map[string]string),
-		inProgress:    make(map[string]bool),
-		partialDefs:   make(map[string]interface{}),
-		byPartialRef:  make(map[string]string),
-		partialInProg: make(map[string]bool),
+func (rw *announcedSchemaRewriter) rewriteRef(ref string, view schemaView) string {
+	key := schemaRefView{ref: ref, view: view}
+	name, known := rw.names[key]
+	if !known {
+		u, err := url.Parse(ref)
+		if err != nil {
+			return ref
+		}
+		pointer, err := gojsonpointer.NewJsonPointer(u.Fragment)
+		if err != nil {
+			return ref
+		}
+		target, _, err := pointer.Get(rw.root)
+		if err != nil {
+			return ref
+		}
+		name = fmt.Sprintf("ref%d", len(rw.names))
+		rw.names[key] = name
+		rw.definitions[name] = rw.rewrite(target, view)
 	}
-	partial := stripCompletenessNode(schema, depth, rw)
-	if len(rw.strictDefs) > 0 || len(rw.partialDefs) > 0 {
-		defsMap, ok := partial[schemaKeyDefinitions].(map[string]interface{})
+	return "#/" + schemaKeyDefinitions + "/" + name
+}
+
+// rewriteKeyword returns the value of a keyword in the view, and false to drop the keyword.
+func (rw *announcedSchemaRewriter) rewriteKeyword(key string, value interface{}, view schemaView) (interface{}, bool) {
+	switch key {
+	case schemaKeyType, "const", "enum":
+		return value, true
+	case "allOf", schemaKeyAnyOf, "then", "else":
+		return rw.rewrite(value, view), true
+	case schemaKeyOneOf:
+		return rw.rewriteOneOf(value, view), true
+	case "if", "not":
+		if view != viewScalar {
+			view = viewExact
+		}
+		return rw.rewrite(value, view), true
+	case "pattern", "format", "minLength", "maxLength", "multipleOf",
+		"minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum":
+		return value, view != viewContainer
+	}
+	if view == viewScalar {
+		return nil, false
+	}
+	// The keywords below apply to objects and arrays, and their schemas to the values these hold.
+	if view == viewContainer {
+		view = viewPartial
+	}
+	switch key {
+	case "required", "minProperties":
+		return value, view == viewExact
+	case "maxProperties", "minItems", "maxItems", "uniqueItems":
+		return value, true
+	case "propertyNames":
+		return rw.rewrite(value, viewExact), true
+	case "items", "additionalItems", "contains", "additionalProperties":
+		return rw.rewrite(value, view), true
+	case schemaKeyProperties, "patternProperties", "dependencies":
+		schemas, ok := value.(map[string]interface{})
 		if !ok {
-			defsMap = make(map[string]interface{}, len(rw.strictDefs)+len(rw.partialDefs))
-		} else {
-			defsMap = maps.Clone(defsMap)
+			return value, true
 		}
-		for k, v := range rw.partialDefs {
-			defsMap[k] = v
+		out := make(map[string]interface{}, len(schemas))
+		for name, sub := range schemas {
+			if _, isPropertyList := sub.([]interface{}); !isPropertyList {
+				out[name] = rw.rewrite(sub, view)
+			} else if view == viewExact {
+				out[name] = sub
+			}
 		}
-		for k, v := range rw.strictDefs {
-			defsMap[k] = v
-		}
-		partial[schemaKeyDefinitions] = defsMap
+		return out, true
 	}
-	return partial
+	return nil, false
 }
 
-func decodeJSONPointerToken(raw string) string {
-	return strings.ReplaceAll(strings.ReplaceAll(raw, "~1", "/"), "~0", "~")
-}
-
-func refNeedsPartialCopy(rawRoot map[string]interface{}, canonRef string) bool {
-	if canonRef == "#" {
-		return false
+// rewriteOneOf keeps the exclusivity of the branches where it is decidable. Several branches can accept a partial
+// object or array, so one is enough for these, while the branches are as strict as the original ones on a scalar.
+// The two alternatives are split by type because the drafts before 07 ignore the if keyword.
+func (rw *announcedSchemaRewriter) rewriteOneOf(branches interface{}, view schemaView) interface{} {
+	if view != viewPartial && view != viewContainer {
+		return rw.rewrite(branches, view)
 	}
-	segs := strings.Split(strings.TrimPrefix(canonRef, "#/"), "/")
-	var cur interface{} = rawRoot
-	for i := 0; i < len(segs); i++ {
-		obj, ok := cur.(map[string]interface{})
-		if !ok {
-			return true
-		}
-		seg := decodeJSONPointerToken(segs[i])
-		switch seg {
-		case schemaKeyProperties, schemaKeyPatternProps, schemaKeyDefinitions, schemaKeyDefs:
-			if i+1 >= len(segs) {
-				return true
-			}
-			nameMap, ok := obj[seg].(map[string]interface{})
-			if !ok {
-				return true
-			}
-			i++
-			cur = nameMap[decodeJSONPointerToken(segs[i])]
-		case "dependencies":
-			if i+1 >= len(segs) {
-				return true
-			}
-			depMap, ok := obj[seg].(map[string]interface{})
-			if !ok {
-				return true
-			}
-			i++
-			depVal := depMap[decodeJSONPointerToken(segs[i])]
-			if _, isMap := depVal.(map[string]interface{}); !isMap {
-				return true
-			}
-			cur = depVal
-		case "additionalProperties", "additionalItems", "contains", "then", "else":
-			cur = obj[seg]
-		case "items":
-			itemsVal := obj[seg]
-			if itemsSlice, isSlice := itemsVal.([]interface{}); isSlice {
-				if i+1 >= len(segs) {
-					return true
-				}
-				i++
-				idx, err := strconv.Atoi(decodeJSONPointerToken(segs[i]))
-				if err != nil || idx < 0 || idx >= len(itemsSlice) {
-					return true
-				}
-				cur = itemsSlice[idx]
-			} else {
-				cur = itemsVal
-			}
-		case "allOf":
-			if i+1 >= len(segs) {
-				return true
-			}
-			allSlice, ok := obj[seg].([]interface{})
-			if !ok {
-				return true
-			}
-			i++
-			idx, err := strconv.Atoi(decodeJSONPointerToken(segs[i]))
-			if err != nil || idx < 0 || idx >= len(allSlice) {
-				return true
-			}
-			cur = allSlice[idx]
-		default:
-			return true
-		}
+	alternatives := []interface{}{map[string]interface{}{
+		schemaKeyType:  []interface{}{"object", "array"},
+		schemaKeyAnyOf: rw.rewrite(branches, viewContainer),
+	}}
+	if view == viewPartial {
+		alternatives = append(alternatives, map[string]interface{}{
+			schemaKeyType:  []interface{}{"string", "number", "boolean", "null"},
+			schemaKeyOneOf: rw.rewrite(branches, viewScalar),
+		})
 	}
-	return false
-}
-
-func stripCompletenessNode(schema map[string]interface{}, depth int, rw *strictPredicateRewriter) map[string]interface{} {
-	partial := maps.Clone(schema)
-	if ref, ok := partial["$ref"].(string); ok && rw != nil {
-		if target, canonRef, resolved := resolveLocalJSONPointer(rw.rawRoot, ref); resolved &&
-			refNeedsPartialCopy(rw.rawRoot, canonRef) && !rw.partialInProg[canonRef] {
-			defName, exists := rw.byPartialRef[canonRef]
-			if !exists {
-				defName = rw.nextDefName(partialRefDefPrefix, &rw.partialRefSeq)
-				rw.byPartialRef[canonRef] = defName
-				rw.partialInProg[canonRef] = true
-				if targetMap, isMap := target.(map[string]interface{}); isMap {
-					rw.partialDefs[defName] = stripCompletenessNode(targetMap, depth+1, rw)
-				} else {
-					rw.partialDefs[defName] = target
-				}
-				delete(rw.partialInProg, canonRef)
-			}
-			partial["$ref"] = "#/definitions/" + defName
-		}
-	}
-	delete(partial, "required")
-	delete(partial, "minProperties")
-	if deps, ok := partial["dependencies"].(map[string]interface{}); ok {
-		kept := make(map[string]interface{}, len(deps))
-		for k, v := range deps {
-			if _, isPropList := v.([]interface{}); !isPropList {
-				if sub, isMap := v.(map[string]interface{}); isMap && depth < kuboschema.MaxSchemaDepth {
-					kept[k] = stripCompletenessNode(sub, depth+1, rw)
-				} else {
-					kept[k] = v
-				}
-			}
-		}
-		if len(kept) == 0 {
-			delete(partial, "dependencies")
-		} else {
-			partial["dependencies"] = kept
-		}
-	}
-	if depth >= kuboschema.MaxSchemaDepth {
-		return partial
-	}
-	for _, predKey := range []string{"if", "not", "propertyNames"} {
-		if predSub, isMap := partial[predKey].(map[string]interface{}); isMap {
-			partial[predKey] = rw.cloneStrictNode(predSub, false, depth+1)
-		}
-	}
-	for _, mapKey := range []string{schemaKeyProperties, schemaKeyPatternProps, schemaKeyDefinitions, schemaKeyDefs} {
-		if _, exists := partial[mapKey]; exists {
-			partial[mapKey] = stripCompletenessMapMap(partial[mapKey], depth, rw)
-		}
-	}
-	for _, subKey := range []string{"additionalProperties", "additionalItems", "contains", "then", "else"} {
-		if sub, isMap := partial[subKey].(map[string]interface{}); isMap {
-			partial[subKey] = stripCompletenessNode(sub, depth+1, rw)
-		}
-	}
-	if itemsSub, isMap := partial["items"].(map[string]interface{}); isMap {
-		partial["items"] = stripCompletenessNode(itemsSub, depth+1, rw)
-	} else if _, isSlice := partial["items"].([]interface{}); isSlice {
-		partial["items"] = stripCompletenessSlice(partial["items"], depth, rw)
-	}
-	if _, isSlice := partial["allOf"].([]interface{}); isSlice {
-		partial["allOf"] = stripCompletenessSlice(partial["allOf"], depth, rw)
-	}
-	if _, isSlice := partial[schemaKeyAnyOf].([]interface{}); isSlice {
-		partial[schemaKeyAnyOf] = stripCompletenessSlice(partial[schemaKeyAnyOf], depth, rw)
-	}
-	// On partial announcements, oneOf exclusivity across incomplete branches is undecidable
-	// once unannounced required fields are omitted, so relax oneOf to anyOf (preserving branch
-	// type/const/enum validation while avoiding false multi-branch rejections).
-	if oneList, isSlice := partial[schemaKeyOneOf].([]interface{}); isSlice {
-		delete(partial, schemaKeyOneOf)
-		strippedOne := stripCompletenessSlice(oneList, depth, rw)
-		if existingAny, hasAny := partial[schemaKeyAnyOf].([]interface{}); hasAny {
-			partial["allOf"] = append(
-				sliceOrNil(partial["allOf"]),
-				map[string]interface{}{schemaKeyAnyOf: existingAny},
-				map[string]interface{}{schemaKeyAnyOf: strippedOne},
-			)
-			delete(partial, schemaKeyAnyOf)
-		} else {
-			partial[schemaKeyAnyOf] = strippedOne
-		}
-	}
-	return partial
-}
-
-func sliceOrNil(raw interface{}) []interface{} {
-	if s, ok := raw.([]interface{}); ok {
-		return slices.Clone(s)
-	}
-	return nil
+	return alternatives
 }
 
 func validateAnnouncedValues(values, schema map[string]interface{}, provisioner, contract string) error {
@@ -539,10 +350,10 @@ func validateAnnouncedValues(values, schema map[string]interface{}, provisioner,
 	// Validate merged default + announced properties against the contract schema
 	// without whole-object completeness constraints (required, minProperties,
 	// property-list dependencies) that per-claim fields satisfy at bind time.
-	partialSchema := stripCompleteness(schema, 0)
+	partialSchema := stripCompleteness(schema)
 	compiled, err := kuboschema.CompileSchema(partialSchema)
 	if err != nil {
-		return fmt.Errorf("contract '%s' schema validation failed: %w", contract, err)
+		return fmt.Errorf("contract '%s' preview schema validation failed: %w", contract, err)
 	}
 	res, err := compiled.Validate(values)
 	if err != nil {

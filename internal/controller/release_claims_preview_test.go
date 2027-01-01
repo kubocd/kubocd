@@ -19,7 +19,9 @@ package controller
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
 	kv1alpha1 "kubocd/api/v1alpha1"
 	"kubocd/internal/kuboschema"
 	"reflect"
@@ -667,5 +669,192 @@ func TestPreviewClaimsNestedPredicateRefsAndOneOfRefs(t *testing.T) {
 	}`
 	if err := runSchemaPreview(componentsRefSchema, `{"db":{"host":"pg.internal"}}`); err != nil {
 		t.Fatalf("OpenAPI #/components/schemas $ref failed PreviewClaims: %v", err)
+	}
+}
+
+// acceptsAnnounced validates announced values against the schema as provisionerPreview does. It fails the test on
+// any error but a mismatch, and when the schema, shared with the contracts cache, is modified.
+func acceptsAnnounced(t *testing.T, schemaRaw, announcedRaw string) bool {
+	t.Helper()
+	var schema, untouched, announced map[string]interface{}
+	for _, decode := range []struct {
+		raw string
+		out *map[string]interface{}
+	}{{schemaRaw, &schema}, {schemaRaw, &untouched}, {announcedRaw, &announced}} {
+		if err := json.Unmarshal([]byte(decode.raw), decode.out); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := kuboschema.CompileSchema(schema); err != nil {
+		t.Fatalf("the contract itself is not valid: %v", err)
+	}
+	err := validateAnnouncedValues(announced, schema, "storage", "s3-v1")
+	if !reflect.DeepEqual(schema, untouched) {
+		t.Fatal("the schema of the contract was modified")
+	}
+	if err != nil && err.Error() != "announced values of provisioner 'storage' do not match contract 's3-v1'" {
+		t.Fatalf("schema %s, announced %s: %v", schemaRaw, announcedRaw, err)
+	}
+	return err == nil
+}
+
+func TestAnnouncedValuesAgainstOneOf(t *testing.T) {
+	const (
+		draft04  = `"$schema":"http://json-schema.org/draft-04/schema#",`
+		modes    = `"oneOf":[{"properties":{"mode":{"const":"s3"}}},{"properties":{"mode":{"const":"gcs"}}}]`
+		union    = `"type":"object","properties":{"mode":{"type":"string"},"endpoint":{"type":"string"}},` + modes
+		affixes  = `{"type":"string","pattern":"^prod-"},{"type":"string","pattern":"-eu$"}`
+		names    = `"properties":{"name":{"oneOf":[` + affixes + `]}}`
+		namesObj = `"properties":{"name":{"oneOf":[` + affixes + `,{"type":"object","required":["x"]}]}}`
+		namesRef = `"definitions":{"names":{"oneOf":[` + affixes + `,{"$ref":"#/definitions/obj"}]},` +
+			`"obj":{"type":"object","required":["x"]}},"properties":{"name":{"$ref":"#/definitions/names"}}`
+		nested   = `"properties":{"name":{"oneOf":[{"oneOf":[` + affixes + `]},{"type":"object","required":["x"]}]}}`
+		limits   = `"properties":{"n":{"oneOf":[{"type":"integer"},{"type":"number","minimum":10}]}}`
+		nullable = `"properties":{"v":{"oneOf":[{"type":"null"},{"type":["null","boolean"]}]}}`
+		lists    = `"properties":{"l":{"oneOf":[{"items":{"required":["a"]}},{"items":{"required":["b"]}}]}}`
+		direct   = `"oneOf":[{"required":["host","cert"]},{"required":["host","token"]}]`
+		viaRef   = `"definitions":{"a":{"required":["host","cert"]},"b":{"required":["host","token"]}},` +
+			`"oneOf":[{"$ref":"#/definitions/a"},{"$ref":"#/definitions/b"}]`
+		siblings = `"properties":{"name":{"anyOf":[{"maxLength":8},{"type":"object"}],"allOf":[{"minLength":7}],` +
+			`"if":{"pattern":"^dev"},"then":{"pattern":"eu$"},"oneOf":[` + affixes + `]}}`
+	)
+	for _, tc := range []struct {
+		name, schema, announced string
+		valid                   bool
+	}{
+		{"union with a parent required", `{"required":["mode"],` + union + `}`, `{"endpoint":"x"}`, true},
+		{"union without any required", `{` + union + `}`, `{"endpoint":"x"}`, true},
+		{"nested union", `{"properties":{"tls":{` + union + `}}}`, `{"tls":{"endpoint":"x"}}`, true},
+		{"union with an unknown mode", `{` + union + `}`, `{"mode":"ftp"}`, false},
+		{"overlap", `{` + names + `}`, `{"name":"prod-eu"}`, false},
+		{"first branch", `{` + names + `}`, `{"name":"prod-us"}`, true},
+		{"second branch", `{` + names + `}`, `{"name":"dev-eu"}`, true},
+		{"no branch", `{` + names + `}`, `{"name":"dev-us"}`, false},
+		{"draft-04 overlap", `{` + draft04 + names + `}`, `{"name":"prod-eu"}`, false},
+		{"draft-04 single match", `{` + draft04 + names + `}`, `{"name":"prod-us"}`, true},
+		{"overlap beside an object branch", `{` + namesObj + `}`, `{"name":"prod-eu"}`, false},
+		{"single match beside an object branch", `{` + namesObj + `}`, `{"name":"dev-eu"}`, true},
+		{"partial object beside scalar branches", `{` + namesObj + `}`, `{"name":{"y":1}}`, true},
+		{"overlap via $ref", `{` + namesRef + `}`, `{"name":"prod-eu"}`, false},
+		{"partial object via $ref", `{` + namesRef + `}`, `{"name":{"y":1}}`, true},
+		{"overlap in a nested oneOf", `{` + nested + `}`, `{"name":"prod-eu"}`, false},
+		{"single match in a nested oneOf", `{` + nested + `}`, `{"name":"prod-us"}`, true},
+		{"partial object beside a nested oneOf", `{` + nested + `}`, `{"name":{}}`, true},
+		{"overlap below an object branch", `{"oneOf":[{` + names + `}]}`, `{"name":"prod-eu"}`, false},
+		{"no branch below an object branch", `{"oneOf":[{` + names + `}]}`, `{"name":"dev-us"}`, false},
+		{"number overlap", `{` + limits + `}`, `{"n":12}`, false},
+		{"number single match", `{` + limits + `}`, `{"n":12.5}`, true},
+		{"null overlap", `{` + nullable + `}`, `{"v":null}`, false},
+		{"boolean single match", `{` + nullable + `}`, `{"v":true}`, true},
+		{"partial objects in an array", `{` + lists + `}`, `{"l":[{"c":1}]}`, true},
+		{"branch required", `{` + direct + `}`, `{"host":"x"}`, true},
+		{"branch required via $ref", `{` + viaRef + `}`, `{"host":"x"}`, true},
+		{"siblings all satisfied", `{` + siblings + `}`, `{"name":"prod-us"}`, true},
+		{"sibling anyOf", `{` + siblings + `}`, `{"name":"prod-us-1"}`, false},
+		{"sibling allOf", `{` + siblings + `}`, `{"name":"prod-u"}`, false},
+		{"sibling then", `{` + siblings + `}`, `{"name":"dev-u-eu-"}`, false},
+		{"oneOf beside its siblings", `{` + siblings + `}`, `{"name":"prod-eu"}`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := acceptsAnnounced(t, tc.schema, tc.announced); got != tc.valid {
+				t.Fatalf("schema %s, announced %s: got valid=%v, want %v", tc.schema, tc.announced, got, tc.valid)
+			}
+		})
+	}
+}
+
+func TestAnnouncedValuesResolveEveryRefIntoOneOf(t *testing.T) {
+	const tls = `"tls":{"anyOf":[{"type":"object"},{"type":"boolean"}],"oneOf":[` +
+		`{"type":"object","required":["host","cert"],"properties":{"host":{"type":"string"}}},` +
+		`{"oneOf":[{"type":"boolean"},{"type":"object","required":["off"],"properties":{"off":{"type":"integer"}}}]}]}`
+	for name, tc := range map[string]struct{ schema, valid, invalid string }{
+		"unreferenced component": {
+			`{"components":{"schemas":{"c":{"$ref":"#/properties/tls/oneOf/0"}}},"properties":{` + tls + `}}`,
+			`{"tls":{"host":"x"}}`, `{"tls":"x"}`,
+		},
+		"referenced component": {
+			`{"components":{"schemas":{"c":{"properties":{"t":{"$ref":"#/properties/tls/oneOf/0"}}}}},` +
+				`"properties":{` + tls + `,"b":{"$ref":"#/components/schemas/c"}}}`,
+			`{"b":{"t":{"host":"x"}}}`, `{"b":{"t":{"host":1}}}`,
+		},
+		"definitions and $defs": {
+			`{"definitions":{"d":{"$ref":"#/properties/tls/oneOf/0"}},"$defs":{"e":{"$ref":"#/properties/tls/oneOf/1"}},` +
+				`"properties":{` + tls + `,"b":{"$ref":"#/definitions/d"},"c":{"$ref":"#/$defs/e"}}}`,
+			`{"b":{"host":"x"},"c":{"off":1}}`, `{"c":{"off":"x"}}`,
+		},
+		"nested oneOf": {
+			`{"properties":{` + tls + `,"b":{"$ref":"#/properties/tls/oneOf/1/oneOf/1"}}}`,
+			`{"b":{}}`, `{"b":{"off":"x"}}`,
+		},
+		"below a branch": {
+			`{"properties":{` + tls + `,"b":{"$ref":"#/properties/tls/oneOf/0/properties/host"}}}`,
+			`{"b":"x"}`, `{"b":1}`,
+		},
+		"not keeps required": {
+			`{"properties":{` + tls + `,"b":{"not":{"$ref":"#/properties/tls/oneOf/0"}}}}`,
+			`{"b":{"host":"x"}}`, `{"b":{"host":"x","cert":"y"}}`,
+		},
+		"if keeps required": {
+			`{"properties":{` + tls + `,"b":{"if":{"$ref":"#/properties/tls/oneOf/0"},"then":{"maxProperties":2}}}}`,
+			`{"b":{"host":"x","p":1,"q":2}}`, `{"b":{"host":"x","cert":"y","p":1}}`,
+		},
+		"propertyNames": {
+			`{"properties":{"k":{"oneOf":[{"type":"string","pattern":"^[a-z]+$"},{"type":"object"}]},` +
+				`"b":{"propertyNames":{"$ref":"#/properties/k/oneOf/0"}}}}`,
+			`{"b":{"env":1}}`, `{"b":{"ENV":1}}`,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if !acceptsAnnounced(t, tc.schema, tc.valid) {
+				t.Fatalf("announced %s is rejected", tc.valid)
+			}
+			if acceptsAnnounced(t, tc.schema, tc.invalid) {
+				t.Fatalf("announced %s is accepted", tc.invalid)
+			}
+		})
+	}
+}
+
+// The regular expressions of the branches are charged once, and the size grows linearly with the nesting.
+func TestAnnouncedValuesOneOfDoesNotMultiplyTheSchemaBudgets(t *testing.T) {
+	patterns := make([]string, kuboschema.MaxSchemaRegexes)
+	for i := range patterns {
+		patterns[i] = fmt.Sprintf(`{"type":"string","pattern":"^p%d-"}`, i)
+	}
+	keys := make([]string, kuboschema.MaxSchemaPatternProperties)
+	for i := range keys {
+		keys[i] = fmt.Sprintf(`{"patternProperties":{"^k%d$":{"type":"string"}},"required":["r%d"]}`, i, i)
+	}
+	nested := `{"type":"string"}`
+	for i := range 10 {
+		nested = fmt.Sprintf(`{"oneOf":[%s,{"type":"object","required":["r%d"]}]}`, nested, i)
+	}
+	for name, tc := range map[string]struct{ schema, announced string }{
+		"patterns":          {`{"properties":{"v":{"oneOf":[` + strings.Join(patterns, ",") + `]}}}`, `{"v":"p7-x"}`},
+		"patternProperties": {`{"properties":{"v":{"oneOf":[` + strings.Join(keys, ",") + `]}}}`, `{"v":{"k1":"x"}}`},
+		"nested oneOf":      {`{"properties":{"v":` + nested + `}}`, `{"v":"x"}`},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if !acceptsAnnounced(t, tc.schema, tc.announced) {
+				t.Fatalf("announced %s is rejected", tc.announced)
+			}
+		})
+	}
+	// Documented preview limit: deeply nested oneOf schemas that approach kuboschema.MaxSchemaDepth
+	// fail closed with a clear preview-schema error rather than relaxing validation budgets.
+	tooDeep := `{"type":"string"}`
+	for i := range 22 {
+		tooDeep = fmt.Sprintf(`{"oneOf":[%s,{"type":"object","required":["r%d"]}]}`, tooDeep, i)
+	}
+	var rawDeep map[string]interface{}
+	if err := json.Unmarshal([]byte(`{"properties":{"v":`+tooDeep+`}}`), &rawDeep); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := kuboschema.CompileSchema(rawDeep); err != nil {
+		t.Fatalf("expected original 22-nested oneOf schema to compile: %v", err)
+	}
+	err := validateAnnouncedValues(map[string]interface{}{"v": "x"}, rawDeep, "prov", "deep-contract")
+	if err == nil || !strings.Contains(err.Error(), "preview schema validation failed") {
+		t.Fatalf("expected explicit preview schema budget error on 22-nested oneOf, got %v", err)
 	}
 }

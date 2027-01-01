@@ -97,21 +97,19 @@ func resolveContractEntry(contract *kv1alpha1.ClusterContract) compiledContractE
 
 func buildCompiledContractEntry(contract *kv1alpha1.ClusterContract) compiledContractEntry {
 	defaultValues, schema, goSchema, err := compileContract(contract)
-	var defBytes, defNodes int
+	var defBytes int
 	if err == nil && len(defaultValues) > 0 {
 		var defOK bool
-		defBytes, defNodes, defOK = measurePlainValueBounds(
+		defBytes, _, defOK = measurePlainValueBounds(
 			defaultValues, MaxMaterializedInputBytes+1, MaxMaterializedInputNodes+1,
 		)
 		if !defOK {
 			defBytes = MaxMaterializedInputBytes + 1
-			defNodes = MaxMaterializedInputNodes + 1
 		}
 	}
 	return compiledContractEntry{
 		defaultValues: defaultValues,
 		defaultBytes:  defBytes,
-		defaultNodes:  defNodes,
 		schema:        schema,
 		goSchema:      goSchema,
 		err:           err,
