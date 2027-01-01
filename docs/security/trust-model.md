@@ -607,3 +607,15 @@ controller:
     default. While `kubocd-wh` closes non-admission/error connections immediately and enforces a `15s` idle timeout,
     multi-tenant clusters should configure `networkPolicies.webhookIngressFrom` (Section 3.5) to admit only
     control-plane / `kube-apiserver` peers so tenant pods cannot saturate the webhook listener (`failurePolicy: Fail`).
+12. **Single-Worker `Release` Reconciliation and Multi-Tenant Fairness in `v0.6.x`**: The `Release` controller runs a
+    single reconcile worker (`MaxConcurrentReconciles: 1`), serializes `/works` chart publication under a global lock
+    (`publishMu`), and does not memoize fatal template render failures across repeated `Context` updates. On shared
+    multi-tenant clusters, a tenant churning many `Release` objects that each consume up to the `5s` template deadline
+    can delay reconciliation for other namespaces. Operators should pair per-namespace Kubernetes `ResourceQuota`
+    limits on `count/releases.kubocd.kubotal.io` and `count/contexts.kubocd.kubotal.io` with
+    `controller.security.restrictPackageSources: true` until Stage 2 removes `/works` and `:9090`.
+13. **Minimum Flux `source-controller` Version (`>= v1.9.5`) for Implicit Plain-HTTP Parity**: KuboCD's implicit
+    plain-HTTP host check matches `go-containerregistry >= v0.21.6` (bundled in Flux `source-controller >= v1.9.5`),
+    which no longer falls back to plain HTTP for `*.local` hostnames. Clusters running older Flux versions
+    (`go-containerregistry <= v0.20.6`) may still fall back to plain HTTP on `*.local` registries (including
+    `*.svc.cluster.local`), so multi-tenant deployments should run Flux `source-controller >= v1.9.5`.

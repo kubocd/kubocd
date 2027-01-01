@@ -32,6 +32,9 @@ permissions on the controller and webhook.
 - [RBAC Matrix and Zero-Secrets Verification](docs/security/rbac-matrix.md)
 - [ANSSI Kubernetes Security Recommendations Traceability Matrix](docs/security/anssi-compliance.md)
 
+Multi-tenant deployments require Flux `source-controller >= v1.9.5` (`go-containerregistry >= v0.21.6`) for OCI
+plain-HTTP transport-policy parity.
+
 ## Development
 
 If you wish to contribute to KuboCD or set up a local development environment, please refer to the
