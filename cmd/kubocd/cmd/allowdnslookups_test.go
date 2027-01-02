@@ -18,21 +18,15 @@ package cmd
 
 import (
 	"kubocd/internal/tmpl"
-	"slices"
+	"strconv"
 	"strings"
 	"testing"
-
-	"github.com/spf13/cobra"
 )
 
-const chartControllerComponent = "controller"
-
 func TestAllowDNSLookupsIsOffByDefault(t *testing.T) {
-	for _, command := range []*cobra.Command{controllerCmd, renderCmd} {
-		flag := command.PersistentFlags().Lookup("allowDNSLookups")
-		if flag == nil || flag.DefValue != "false" {
-			t.Errorf("%s: got flag %v, want --allowDNSLookups off by default", command.Name(), flag)
-		}
+	flag := renderCmd.PersistentFlags().Lookup("allowDNSLookups")
+	if flag == nil || flag.DefValue != strconv.FormatBool(false) {
+		t.Errorf("%s: got flag %v, want --allowDNSLookups off by default", renderCmd.Name(), flag)
 	}
 }
 
@@ -55,50 +49,5 @@ func TestRenderGivesItsDNSPolicyToPackageTemplates(t *testing.T) {
 		} else if err != nil || got != "127.0.0.1" {
 			t.Errorf("with the flag: got %q (%v), want 127.0.0.1", got, err)
 		}
-	}
-}
-
-// controllerArgs renders the Deployment of the kubocd-ctrl chart, its values
-// changed by setValues, and returns the arguments of the controller.
-func controllerArgs(t *testing.T, setValues func(controller map[string]interface{})) []string {
-	t.Helper()
-	deployment := chartDeployment(t, "kubocd-ctrl", func(values map[string]interface{}) {
-		setValues(values[chartControllerComponent].(map[string]interface{}))
-	})
-	for _, container := range deployment.Spec.Template.Spec.Containers {
-		if container.Name == chartControllerComponent {
-			return container.Args
-		}
-	}
-	t.Fatal("no controller container in the Deployment")
-	return nil
-}
-
-func TestChartGivesItsDNSPolicyToTheController(t *testing.T) {
-	saved := controllerParams
-	t.Cleanup(func() { controllerParams = saved })
-	cases := map[string]struct {
-		setValues func(controller map[string]interface{})
-		want      bool
-	}{
-		"chart default": {func(map[string]interface{}) {}, false},
-		"value absent":  {func(controller map[string]interface{}) { delete(controller, "allowDNSLookups") }, false},
-		"value false":   {func(controller map[string]interface{}) { controller["allowDNSLookups"] = false }, false},
-		"value true":    {func(controller map[string]interface{}) { controller["allowDNSLookups"] = true }, true},
-	}
-	for name, c := range cases {
-		t.Run(name, func(t *testing.T) {
-			args := controllerArgs(t, c.setValues)
-			if got := slices.Contains(args, "--allowDNSLookups=true"); got != c.want {
-				t.Fatalf("got arguments %v, want --allowDNSLookups=true: %v", args, c.want)
-			}
-			controllerParams.allowDNSLookups = false
-			if err := controllerCmd.PersistentFlags().Parse(args[1:]); err != nil {
-				t.Fatal(err)
-			}
-			if controllerParams.allowDNSLookups != c.want {
-				t.Fatalf("the controller reads allowDNSLookups %v, want %v", controllerParams.allowDNSLookups, c.want)
-			}
-		})
 	}
 }

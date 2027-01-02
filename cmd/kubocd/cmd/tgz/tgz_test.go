@@ -191,32 +191,25 @@ func TestExtractAllFromTgzRefusesNamesOutsideTarget(t *testing.T) {
 	}
 }
 
-func TestExtractAllFromTgzSkipsLinks(t *testing.T) {
+func TestExtractAllFromTgzRejectsLinks(t *testing.T) {
 	base, target := sandbox(t)
 	outside := filepath.Join(base, "outside")
-	archive := writeTgz(t,
-		entry{name: "mychart/escape", typeflag: tar.TypeSymlink, linkname: outside},
-		entry{name: "mychart/up", typeflag: tar.TypeSymlink, linkname: "../../outside"},
-		entry{name: "mychart/hard", typeflag: tar.TypeLink, linkname: filepath.Join(outside, "victim.txt")},
-		regular("mychart/escape/victim.txt", "overwritten"),
-		regular("mychart/Chart.yaml", chartYaml),
-	)
-	before := tree(t, base, target)
-	if err := ExtractAllFromTgz(archive, target); err != nil {
-		t.Fatalf("extraction failed: %v", err)
-	}
-	want := map[string]string{
-		".":                         folder,
-		"mychart":                   folder,
-		"mychart/Chart.yaml":        chartYaml,
-		"mychart/escape":            folder,
-		"mychart/escape/victim.txt": "overwritten",
-	}
-	if got := tree(t, target, ""); !reflect.DeepEqual(got, want) {
-		t.Errorf("extracted %v, want %v", got, want)
-	}
-	if after := tree(t, base, target); !reflect.DeepEqual(after, before) {
-		t.Errorf("outside of the target folder, got %v, want %v", after, before)
+	for name, linkEntry := range map[string]entry{
+		"absolute symlink": {name: "mychart/escape", typeflag: tar.TypeSymlink, linkname: outside},
+		"relative symlink": {name: "mychart/up", typeflag: tar.TypeSymlink, linkname: "../../outside"},
+		"hard link":        {name: "mychart/hard", typeflag: tar.TypeLink, linkname: filepath.Join(outside, "victim.txt")},
+	} {
+		t.Run(name, func(t *testing.T) {
+			archive := writeTgz(t, linkEntry, regular("mychart/Chart.yaml", chartYaml))
+			before := tree(t, base, target)
+			err := ExtractAllFromTgz(archive, target)
+			if err == nil || !strings.Contains(err.Error(), "unsupported entry type") {
+				t.Fatalf("got error %v, want unsupported entry type rejection", err)
+			}
+			if after := tree(t, base, target); !reflect.DeepEqual(after, before) {
+				t.Errorf("outside of the target folder, got %v, want %v", after, before)
+			}
+		})
 	}
 }
 
@@ -258,17 +251,29 @@ func TestExtractAllFromTgzStaysInsideThroughExistingSymlinks(t *testing.T) {
 	}
 }
 
-func TestExtractDataFromTgzFindsPrefixedChartYaml(t *testing.T) {
+func TestExtractChartMetadataFindsTopLevelChartYamlAndExtractExactRejectsShadowing(t *testing.T) {
 	archive := writeTgz(t,
 		regular("mychart/Chart.yaml", chartYaml),
 		regular("mychart/values.yaml", "replicas: 1\n"),
 		regular("mychart/templates/deployment.yaml", "kind: Deployment\n"),
 	)
-	data, err := ExtractDataFromTgz(archive, "Chart.yaml")
+	data, err := ExtractChartMetadataFromTgz(archive)
 	if err != nil {
 		t.Fatalf("lookup failed: %v", err)
 	}
 	if string(data) != chartYaml {
 		t.Errorf("got %q, want the content of mychart/Chart.yaml", data)
+	}
+	// Exact-path lookup must NOT let a nested decoy shadow a root-level file.
+	shadow := writeTgz(t,
+		regular("decoy/original.yaml", "name: evil\n"),
+		regular("original.yaml", "name: real\n"),
+	)
+	got, err := ExtractDataFromTgz(shadow, "original.yaml")
+	if err != nil {
+		t.Fatalf("exact lookup failed: %v", err)
+	}
+	if string(got) != "name: real\n" {
+		t.Fatalf("got %q, want exact root original.yaml", got)
 	}
 }

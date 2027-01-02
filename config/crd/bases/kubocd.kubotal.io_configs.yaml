@@ -46,6 +46,24 @@ spec:
           spec:
             description: ConfigSpec defines the desired state of Config.
             properties:
+              allowedPackageSources:
+                description: |-
+                  Allowed OCI package repository sources enforced when the controller runs with --restrictPackageSources=true.
+                  Each entry must be an ASCII host[:port][/path] repository path or prefix without scheme, whitespace, '@', '\', '?', '#', '//', '..', or ':' in the path.
+                  Entries ending with '/' act as repository prefixes, while all other entries require an exact match.
+                  When merging Configs, entries are appended in Config name order.
+                items:
+                  maxLength: 512
+                  minLength: 1
+                  type: string
+                maxItems: 256
+                type: array
+                x-kubernetes-validations:
+                - message: allowedPackageSources entries must be ASCII host[:port][/path]
+                    repository paths without scheme, whitespace, '@', '\', '?', '#',
+                    '//', '..', '/./', trailing '/.', or ':' in the path
+                  rule: self.all(s, !s.contains('://') && !s.contains('..') && !s.contains('//')
+                    && !s.contains('/./') && !s.endsWith('/.') && s.matches('^[]!"$-.0->A-[^-~]+(/[]!"$-9;->A-[^-~]*)?$'))
               clusterRoles:
                 description: |-
                   Allow to define Roles already provided by the k8s cluster, independently of any KuboCD deployment.
@@ -73,11 +91,21 @@ spec:
                   Value to set to helmRelease.spec.interval (interval at which to reconcile the Helm release)
                   Default: 30m
                 type: string
+                x-kubernetes-validations:
+                - message: must be a valid non-negative Go duration
+                  optionalOldSelf: true
+                  rule: (oldSelf.hasValue() && self == oldSelf.value()) || (self.matches(r'^([0-9]+(\.[0-9]+)?(ms|s|m|h))+$')
+                    && duration(self) >= duration('0s'))
               defaultHelmTimeout:
                 description: |-
                   Value to set to helmRelease.spec.timeout
-                  Default: 2mn
+                  Default: 2m
                 type: string
+                x-kubernetes-validations:
+                - message: must be a valid non-negative Go duration
+                  optionalOldSelf: true
+                  rule: (oldSelf.hasValue() && self == oldSelf.value()) || (self.matches(r'^([0-9]+(\.[0-9]+)?(ms|s|m|h))+$')
+                    && duration(self) >= duration('0s'))
               defaultNamespaceContexts:
                 description: |-
                   Define a list of context name which will be added to all releases located in a namespace,
@@ -94,6 +122,11 @@ spec:
                   reads the Release from a file, applies this one.
                   Default: 30m
                 type: string
+                x-kubernetes-validations:
+                - message: must be a valid non-negative Go duration
+                  optionalOldSelf: true
+                  rule: (oldSelf.hasValue() && self == oldSelf.value()) || (self.matches(r'^([0-9]+(\.[0-9]+)?(ms|s|m|h))+$')
+                    && duration(self) >= duration('0s'))
               imageRedirects:
                 description: |-
                   This may apply to image referenced in Helm Chart
@@ -321,9 +354,29 @@ spec:
                   - oldPrefix
                   type: object
                 type: array
+                x-kubernetes-validations:
+                - message: packageRedirects interval and timeout must be valid non-negative
+                    Go durations
+                  optionalOldSelf: true
+                  rule: (oldSelf.hasValue() && self == oldSelf.value()) || self.all(r,
+                    (!has(r.interval) || r.interval == '' || duration(r.interval)
+                    >= duration('0s')) && (!has(r.timeout) || duration(r.timeout)
+                    >= duration('0s')))
               specPatch:
                 description: Allow to patch the HelmRelease.spec for all modules
                 x-kubernetes-preserve-unknown-fields: true
+              trustedRoleNamespaces:
+                description: |-
+                  Namespaces whose READY Releases may fulfill role dependencies for Releases in other namespaces.
+                  Empty by default so Release roles are scoped to their own namespace unless explicitly trusted by platform admins.
+                items:
+                  maxLength: 63
+                  minLength: 1
+                  pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
+                  type: string
+                maxItems: 256
+                type: array
+                x-kubernetes-list-type: set
             type: object
           status:
             description: ConfigStatus defines the observed state of Config.

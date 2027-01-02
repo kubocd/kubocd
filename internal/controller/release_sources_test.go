@@ -57,7 +57,7 @@ func withSourceReady(t *testing.T, kind string, status metav1.ConditionStatus, m
 	}
 }
 
-func TestAFluxSourceThatIsNotReadyGivesItsMessage(t *testing.T) {
+func TestAFluxSourceThatIsNotReadyGivesItsSanitizedReason(t *testing.T) {
 	const (
 		pullFailure  = "failed to pull artifact from 'oci://registry.example/demo': GET https://registry.example/v2/demo: UNAUTHORIZED"
 		indexFailure = "failed to fetch Helm repository index: 404 Not Found"
@@ -70,13 +70,13 @@ func TestAFluxSourceThatIsNotReadyGivesItsMessage(t *testing.T) {
 		want    string
 	}{
 		"OCIRepository failed": {"OCIRepository", metav1.ConditionFalse, pullFailure,
-			kv1alpha1.ReleasePhaseWaitOci, "OCIRepository 'kcd-demo' is not ready: " + pullFailure},
+			kv1alpha1.ReleasePhaseWaitOci, "OCIRepository 'kcd-demo' is not ready: Failed"},
 		"OCIRepository failed without a message": {"OCIRepository", metav1.ConditionFalse, "",
-			kv1alpha1.ReleasePhaseWaitOci, "OCIRepository 'kcd-demo' is not ready"},
+			kv1alpha1.ReleasePhaseWaitOci, "OCIRepository 'kcd-demo' is not ready: Failed"},
 		"OCIRepository in progress": {"OCIRepository", metav1.ConditionUnknown, "reconciliation in progress",
 			kv1alpha1.ReleasePhaseWaitOci, "Wait OCI repository"},
 		"HelmRepository failed": {"HelmRepository", metav1.ConditionFalse, indexFailure,
-			kv1alpha1.ReleasePhaseWaitHelmRepo, "HelmRepository 'kcd-demo' is not ready: " + indexFailure},
+			kv1alpha1.ReleasePhaseWaitHelmRepo, "HelmRepository 'kcd-demo' is not ready: Failed"},
 		"HelmRepository in progress": {"HelmRepository", metav1.ConditionUnknown, "reconciliation in progress",
 			kv1alpha1.ReleasePhaseWaitHelmRepo, "Wait Helm Repository"},
 	}

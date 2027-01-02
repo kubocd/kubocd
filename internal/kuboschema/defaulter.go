@@ -19,6 +19,9 @@ package kuboschema
 import (
 	"fmt"
 	"kubocd/internal/misc"
+	"maps"
+	"slices"
+	"strings"
 )
 
 func Defaulter(schema KuboSchema) (map[string]interface{}, error) {
@@ -37,15 +40,13 @@ func BaseDefaulter(schema KuboSchema) (interface{}, error) {
 	if misc.IsZero(schema) {
 		return map[string]interface{}{}, nil
 	}
-	//schema, ok := sch.(map[string]interface{})
-	//if !ok {
-	//	return nil, fmt.Errorf("schema is not a map")
-	//}
 	_, ok := schema["$schema"]
 	if !ok {
 		return nil, fmt.Errorf("$schema is not defined. Seems it is not an openAPI schema")
 	}
-	result, err := defaulterHandleNode("", schema)
+	nodes := 0
+	var path []string
+	result, err := defaulterHandleNode(path, schema, 0, &nodes)
 	if err != nil {
 		return nil, err
 	}
@@ -55,24 +56,37 @@ func BaseDefaulter(schema KuboSchema) (interface{}, error) {
 	return result, nil
 }
 
-func defaulterHandleNode(path string, node map[string]interface{}) (interface{}, error) {
+func defaulterHandleNode(path []string, node map[string]interface{}, depth int, nodes *int) (interface{}, error) {
+	if depth > MaxSchemaDepth {
+		return nil, fmt.Errorf("schema exceeds maximum nesting depth of %d", MaxSchemaDepth)
+	}
+	*nodes++
+	if *nodes > MaxSchemaNodes {
+		return nil, fmt.Errorf("schema exceeds maximum node limit of %d", MaxSchemaNodes)
+	}
+	// A default declared on the node wins over the one built from its properties or its type.
+	if defaultVal, ok := node["default"]; ok {
+		return cloneDefaultValue(defaultVal, depth, nodes)
+	}
 	properties, ok := node["properties"]
 	if ok {
 		propertiesMap, ok := properties.(map[string]interface{})
 		if !ok {
-			return nil, fmt.Errorf("node '%s': properties is not a map", path)
+			return nil, fmt.Errorf("node '%s': properties is not a map", strings.Join(path, "."))
 		}
 		result := make(map[string]interface{})
-		for k, v := range propertiesMap {
+		for _, k := range slices.Sorted(maps.Keys(propertiesMap)) {
+			v := propertiesMap[k]
+			if _, isBool := v.(bool); isBool {
+				continue
+			}
 			property, ok := v.(map[string]interface{})
 			if !ok {
-				return nil, fmt.Errorf("node '%s': properties is not a map", path)
+				return nil, fmt.Errorf("node '%s': properties is not a map", strings.Join(path, "."))
 			}
-			propertyPath := k
-			if path != "" {
-				propertyPath = path + "." + k
-			}
-			node2, err := defaulterHandleNode(propertyPath, property)
+			path = append(path, k)
+			node2, err := defaulterHandleNode(path, property, depth+1, nodes)
+			path = path[:len(path)-1]
 			if err != nil {
 				return nil, err
 			}
@@ -90,16 +104,47 @@ func defaulterHandleNode(path string, node map[string]interface{}) (interface{},
 		t, ok = t.(string)
 		if ok && t == "array" {
 			// It is an array
-			if defaultVal, ok := node["default"]; ok {
-				return defaultVal, nil
-			}
 			return make([]interface{}, 0), nil
 		}
 	}
-	// It is a simple type
-	defaultVal, ok := node["default"]
-	if ok {
-		return defaultVal, nil
-	}
 	return nil, nil
+}
+
+func cloneDefaultValue(val interface{}, depth int, nodes *int) (interface{}, error) {
+	if depth > MaxSchemaDepth {
+		return nil, fmt.Errorf("schema exceeds maximum nesting depth of %d", MaxSchemaDepth)
+	}
+	switch v := val.(type) {
+	case map[string]interface{}:
+		out := make(map[string]interface{}, len(v))
+		for _, k := range slices.Sorted(maps.Keys(v)) {
+			item := v[k]
+			*nodes++
+			if *nodes > MaxSchemaNodes {
+				return nil, fmt.Errorf("schema exceeds maximum node limit of %d", MaxSchemaNodes)
+			}
+			cloned, err := cloneDefaultValue(item, depth+1, nodes)
+			if err != nil {
+				return nil, err
+			}
+			out[k] = cloned
+		}
+		return out, nil
+	case []interface{}:
+		out := make([]interface{}, len(v))
+		for i, item := range v {
+			*nodes++
+			if *nodes > MaxSchemaNodes {
+				return nil, fmt.Errorf("schema exceeds maximum node limit of %d", MaxSchemaNodes)
+			}
+			cloned, err := cloneDefaultValue(item, depth+1, nodes)
+			if err != nil {
+				return nil, err
+			}
+			out[i] = cloned
+		}
+		return out, nil
+	default:
+		return v, nil
+	}
 }

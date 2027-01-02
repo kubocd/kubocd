@@ -53,7 +53,7 @@ func TestFetchedChartMetadataCannotEscapeAssembly(t *testing.T) {
 			if readErr != nil || string(data) != "sentinel" {
 				t.Fatal("outside sentinel changed")
 			}
-			if err == nil || !strings.Contains(err.Error(), "trusted parent") {
+			if err == nil || !strings.Contains(err.Error(), "invalid chart ") {
 				t.Fatalf("metadata path was not refused: %v", err)
 			}
 		})

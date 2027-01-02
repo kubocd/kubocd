@@ -19,13 +19,22 @@ package oci
 import (
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
+	"sync/atomic"
+	"time"
 
 	"oras.land/oras-go/v2/registry/remote/auth"
 	"oras.land/oras-go/v2/registry/remote/retry"
+)
+
+const (
+	ociHTTPTimeout       = 5 * time.Minute
+	maxOCIResponseBytes  = 256 << 20 // 256 MiB per individual HTTP response
+	maxOCIPullTotalBytes = 512 << 20 // 512 MiB cumulative across an OCI client pull
 )
 
 const CredentialHelp = "Allow OCI authentication over HTTP, including token services and redirects. " +
@@ -56,23 +65,30 @@ func NewRegistryClient(registry string, plainHTTP, anonymous bool, options Crede
 	if plainHTTP && configured && !options.AllowInsecureCredentials {
 		return nil, errors.New(credentialTLSMessage)
 	}
-	policy := credentialTransport{base: retry.NewTransport(http.DefaultTransport), configured: configured,
-		allow: options.AllowInsecureCredentials}
+	cumulativeLeft := new(atomic.Int64)
+	cumulativeLeft.Store(maxOCIPullTotalBytes)
+	policy := credentialTransport{
+		base:           retry.NewTransport(http.DefaultTransport),
+		configured:     configured,
+		allow:          options.AllowInsecureCredentials,
+		cumulativeLeft: cumulativeLeft,
+	}
 	var header http.Header
 	if !configured {
 		header = auth.DefaultClient.Header.Clone()
 	}
 	return &auth.Client{
-		Client: &http.Client{Transport: policy, CheckRedirect: policy.checkRedirect},
+		Client: &http.Client{Transport: policy, CheckRedirect: policy.checkRedirect, Timeout: ociHTTPTimeout},
 		Header: header,
 		Cache:  auth.NewCache(), Credential: auth.StaticCredential(registry, credential),
 	}, nil
 }
 
 type credentialTransport struct {
-	base       http.RoundTripper
-	configured bool
-	allow      bool
+	base           http.RoundTripper
+	configured     bool
+	allow          bool
+	cumulativeLeft *atomic.Int64
 }
 
 func (t credentialTransport) RoundTrip(req *http.Request) (*http.Response, error) {
@@ -80,9 +96,45 @@ func (t credentialTransport) RoundTrip(req *http.Request) (*http.Response, error
 	if !t.allow && (t.configured || req.URL.User != nil) && !strings.EqualFold(req.URL.Scheme, "https") {
 		return nil, errors.New(credentialTLSMessage)
 	}
-	return t.base.RoundTrip(req)
+	resp, err := t.base.RoundTrip(req)
+	if err != nil || resp == nil || resp.Body == nil {
+		return resp, err
+	}
+	resp.Body = &limitedOCIReadCloser{body: resp.Body, left: maxOCIResponseBytes, cumulativeLeft: t.cumulativeLeft}
+	return resp, nil
+}
+
+type limitedOCIReadCloser struct {
+	body           io.ReadCloser
+	left           int64
+	cumulativeLeft *atomic.Int64
+}
+
+func (l *limitedOCIReadCloser) Read(p []byte) (int, error) {
+	if l.left <= 0 {
+		var probe [1]byte
+		n, err := l.body.Read(probe[:])
+		if n > 0 {
+			return 0, fmt.Errorf("OCI response exceeds %d bytes", maxOCIResponseBytes)
+		}
+		return 0, err
+	}
+	if int64(len(p)) > l.left {
+		p = p[:l.left]
+	}
+	n, err := l.body.Read(p)
+	l.left -= int64(n)
+	if n > 0 && l.cumulativeLeft != nil && l.cumulativeLeft.Add(-int64(n)) < 0 {
+		return 0, fmt.Errorf("cumulative OCI pull responses exceed %d bytes", maxOCIPullTotalBytes)
+	}
+	return n, err
+}
+
+func (l *limitedOCIReadCloser) Close() error {
+	return l.body.Close()
 }
 func (t credentialTransport) checkRedirect(req *http.Request, via []*http.Request) error {
+	req.Header.Del("Referer")
 	if len(via) >= 10 {
 		return errors.New("OCI redirect limit exceeded")
 	}
@@ -94,9 +146,12 @@ func (t credentialTransport) checkRedirect(req *http.Request, via []*http.Reques
 		strings.EqualFold(req.URL.Scheme, "http") {
 		return errors.New(credentialDowngradeMessage)
 	}
-	if len(via) > 0 && !sameOCIOrigin(req.URL, via[0].URL) {
-		// net/http may restore original headers on later hops within a foreign origin.
+	if LeftInitialOrigin(req.URL, via) {
+		// Once a redirect chain leaves the initial origin, never restore credentials on later hops
+		// (including A -> B -> A bounces controlled by an untrusted intermediate host).
 		req.Header.Del("Authorization")
+		req.Header.Del("Proxy-Authorization")
+		req.Header.Del("Cookie")
 		if req.URL.User != nil {
 			return errors.New("OCI redirect to a different origin with URL userinfo is not allowed")
 		}
@@ -142,6 +197,29 @@ func redirectOCIOrigin(u *url.URL) (ociOrigin, bool) {
 		}
 	}
 	return ociOrigin{scheme: scheme, host: host, port: port}, true
+}
+
+// SameOrigin reports whether a and b share the same HTTP(S) scheme, host, and effective port.
+func SameOrigin(a, b *url.URL) bool {
+	return sameOCIOrigin(a, b)
+}
+
+// LeftInitialOrigin reports whether next or any intermediate redirect hop in via
+// left via[0]'s HTTP(S) origin.
+func LeftInitialOrigin(next *url.URL, via []*http.Request) bool {
+	if len(via) == 0 {
+		return false
+	}
+	initial := via[0].URL
+	if !sameOCIOrigin(next, initial) {
+		return true
+	}
+	for _, hop := range via[1:] {
+		if !sameOCIOrigin(hop.URL, initial) {
+			return true
+		}
+	}
+	return false
 }
 
 func sameOCIOrigin(a, b *url.URL) bool {

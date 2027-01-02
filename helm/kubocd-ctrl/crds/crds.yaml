@@ -80,7 +80,9 @@ spec:
                 properties:
                   connection:
                     description: An existing Connection, in the namespace of the claim
+                    maxLength: 253
                     minLength: 1
+                    pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
                     type: string
                   provisioner:
                     description: A provisioner, which creates the resource and the
@@ -117,125 +119,6 @@ spec:
                 - BOUND
                 - UNBOUND
                 type: string
-            type: object
-        type: object
-    served: true
-    storage: true
-    subresources:
-      status: {}
----
-apiVersion: apiextensions.k8s.io/v1
-kind: CustomResourceDefinition
-metadata:
-  annotations:
-    controller-gen.kubebuilder.io/version: v0.23.0
-  name: clusterconnections.kubocd.kubotal.io
-spec:
-  group: kubocd.kubotal.io
-  names:
-    kind: ClusterConnection
-    listKind: ClusterConnectionList
-    plural: clusterconnections
-    shortNames:
-    - ccnx
-    singular: clusterconnection
-  scope: Cluster
-  versions:
-  - additionalPrinterColumns:
-    - jsonPath: .spec.contract
-      name: Contract
-      type: string
-    - jsonPath: .spec.description
-      name: Description
-      type: string
-    - jsonPath: .spec.priority
-      name: Pri.
-      type: integer
-    - jsonPath: .status.phase
-      name: Status
-      type: string
-    - jsonPath: .status.parent
-      name: Parent Rel.
-      type: string
-    - jsonPath: .status.message
-      name: Message
-      type: string
-    - jsonPath: .metadata.creationTimestamp
-      name: Age
-      type: date
-    name: v1alpha1
-    schema:
-      openAPIV3Schema:
-        properties:
-          apiVersion:
-            description: |-
-              APIVersion defines the versioned schema of this representation of an object.
-              Servers should convert recognized schemas to the latest internal value, and
-              may reject unrecognized values.
-              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources
-            type: string
-          kind:
-            description: |-
-              Kind is a string value representing the REST resource this object represents.
-              Servers may infer this from the endpoint the client submits requests to.
-              Cannot be updated.
-              In CamelCase.
-              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
-            type: string
-          metadata:
-            type: object
-          spec:
-            properties:
-              contract:
-                description: Define the service type and allow validation of rendered
-                  'values'
-                type: string
-              description:
-                description: A human oriented description
-                type: string
-              outputName:
-                description: For managed connections, the output name (Set by the
-                  release controller, at creation)
-                type: string
-              parentRelease:
-                description: For managed clusterConnection.
-                properties:
-                  name:
-                    type: string
-                  namespace:
-                    type: string
-                required:
-                - name
-                - namespace
-                type: object
-              priority:
-                default: 100
-                type: integer
-              values:
-                description: Must comply to the schema defined by contract
-                x-kubernetes-preserve-unknown-fields: true
-            required:
-            - contract
-            type: object
-          status:
-            properties:
-              contractGeneration:
-                description: |-
-                  ContractGeneration is the .metadata.generation of the contract this
-                  connection was last checked against.
-                format: int64
-                type: integer
-              message:
-                type: string
-              parent:
-                description: Name of the owner release (In case of managed connection).
-                  To be displayed to the user
-                type: string
-              phase:
-                description: ConnectionPhase is used both for Connection and ClusterConnection
-                type: string
-            required:
-            - phase
             type: object
         type: object
     served: true
@@ -325,6 +208,9 @@ spec:
             properties:
               message:
                 type: string
+              observedGeneration:
+                format: int64
+                type: integer
               phase:
                 type: string
             required:
@@ -383,6 +269,24 @@ spec:
           spec:
             description: ConfigSpec defines the desired state of Config.
             properties:
+              allowedPackageSources:
+                description: |-
+                  Allowed OCI package repository sources enforced when the controller runs with --restrictPackageSources=true.
+                  Each entry must be an ASCII host[:port][/path] repository path or prefix without scheme, whitespace, '@', '\', '?', '#', '//', '..', or ':' in the path.
+                  Entries ending with '/' act as repository prefixes, while all other entries require an exact match.
+                  When merging Configs, entries are appended in Config name order.
+                items:
+                  maxLength: 512
+                  minLength: 1
+                  type: string
+                maxItems: 256
+                type: array
+                x-kubernetes-validations:
+                - message: allowedPackageSources entries must be ASCII host[:port][/path]
+                    repository paths without scheme, whitespace, '@', '\', '?', '#',
+                    '//', '..', '/./', trailing '/.', or ':' in the path
+                  rule: self.all(s, !s.contains('://') && !s.contains('..') && !s.contains('//')
+                    && !s.contains('/./') && !s.endsWith('/.') && s.matches('^[]!"$-.0->A-[^-~]+(/[]!"$-9;->A-[^-~]*)?$'))
               clusterRoles:
                 description: |-
                   Allow to define Roles already provided by the k8s cluster, independently of any KuboCD deployment.
@@ -410,11 +314,21 @@ spec:
                   Value to set to helmRelease.spec.interval (interval at which to reconcile the Helm release)
                   Default: 30m
                 type: string
+                x-kubernetes-validations:
+                - message: must be a valid non-negative Go duration
+                  optionalOldSelf: true
+                  rule: (oldSelf.hasValue() && self == oldSelf.value()) || (self.matches(r'^([0-9]+(\.[0-9]+)?(ms|s|m|h))+$')
+                    && duration(self) >= duration('0s'))
               defaultHelmTimeout:
                 description: |-
                   Value to set to helmRelease.spec.timeout
-                  Default: 2mn
+                  Default: 2m
                 type: string
+                x-kubernetes-validations:
+                - message: must be a valid non-negative Go duration
+                  optionalOldSelf: true
+                  rule: (oldSelf.hasValue() && self == oldSelf.value()) || (self.matches(r'^([0-9]+(\.[0-9]+)?(ms|s|m|h))+$')
+                    && duration(self) >= duration('0s'))
               defaultNamespaceContexts:
                 description: |-
                   Define a list of context name which will be added to all releases located in a namespace,
@@ -431,6 +345,11 @@ spec:
                   reads the Release from a file, applies this one.
                   Default: 30m
                 type: string
+                x-kubernetes-validations:
+                - message: must be a valid non-negative Go duration
+                  optionalOldSelf: true
+                  rule: (oldSelf.hasValue() && self == oldSelf.value()) || (self.matches(r'^([0-9]+(\.[0-9]+)?(ms|s|m|h))+$')
+                    && duration(self) >= duration('0s'))
               imageRedirects:
                 description: |-
                   This may apply to image referenced in Helm Chart
@@ -658,9 +577,29 @@ spec:
                   - oldPrefix
                   type: object
                 type: array
+                x-kubernetes-validations:
+                - message: packageRedirects interval and timeout must be valid non-negative
+                    Go durations
+                  optionalOldSelf: true
+                  rule: (oldSelf.hasValue() && self == oldSelf.value()) || self.all(r,
+                    (!has(r.interval) || r.interval == '' || duration(r.interval)
+                    >= duration('0s')) && (!has(r.timeout) || duration(r.timeout)
+                    >= duration('0s')))
               specPatch:
                 description: Allow to patch the HelmRelease.spec for all modules
                 x-kubernetes-preserve-unknown-fields: true
+              trustedRoleNamespaces:
+                description: |-
+                  Namespaces whose READY Releases may fulfill role dependencies for Releases in other namespaces.
+                  Empty by default so Release roles are scoped to their own namespace unless explicitly trusted by platform admins.
+                items:
+                  maxLength: 63
+                  minLength: 1
+                  pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
+                  type: string
+                maxItems: 256
+                type: array
+                x-kubernetes-list-type: set
             type: object
           status:
             description: ConfigStatus defines the observed state of Config.
@@ -733,6 +672,18 @@ spec:
             type: object
           spec:
             properties:
+              allowedNamespaces:
+                description: |-
+                  Namespaces explicitly allowed to consume this Connection across namespaces.
+                  Private to the Connection's own namespace when omitted or empty.
+                items:
+                  maxLength: 63
+                  minLength: 1
+                  pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
+                  type: string
+                maxItems: 256
+                type: array
+                x-kubernetes-list-type: set
               contract:
                 description: Define the service type and allow validation of rendered
                   'values'
@@ -765,16 +716,25 @@ spec:
                 format: int64
                 type: integer
               contractKind:
-                description: Contract or ClusterContract. For user usage
+                description: ClusterContract. For user usage
+                type: string
+              contractUID:
+                description: ContractUID is the .metadata.uid of the contract this
+                  connection was last checked against.
                 type: string
               message:
                 type: string
+              observedGeneration:
+                description: ObservedGeneration is the .metadata.generation of the
+                  Connection this status was written for.
+                format: int64
+                type: integer
               parent:
                 description: Name of the owner release (In case of managed connection).
                   To be displayed to the user
                 type: string
               phase:
-                description: ConnectionPhase is used both for Connection and ClusterConnection
+                description: ConnectionPhase describes the validation state of a Connection.
                 type: string
             required:
             - phase
@@ -848,6 +808,19 @@ spec:
                   This is NOT enforced by the controller, but just for the usage of a potential front end
                   Default: false
                 type: boolean
+              allowedNamespaces:
+                description: |-
+                  Namespaces explicitly allowed to read this Context across namespaces (as a Release context or parent Context).
+                  Private to the Context's own namespace when omitted or empty. Platform-configured Config.spec.defaultContexts
+                  entries are exempted on both automatic injection and explicit Release.spec.contexts references.
+                items:
+                  maxLength: 63
+                  minLength: 1
+                  pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
+                  type: string
+                maxItems: 256
+                type: array
+                x-kubernetes-list-type: set
               context:
                 description: |-
                   Context is a map of variables witches will be injected in the data model when rendering package template.
@@ -872,6 +845,7 @@ spec:
                   required:
                   - name
                   type: object
+                maxItems: 256
                 type: array
               protected:
                 description: |-
@@ -887,103 +861,15 @@ spec:
                   Context is the resulting context, after potential parent merging
                   if there is no parent, it is empty, so use the one from Spec.
                 x-kubernetes-preserve-unknown-fields: true
+              observedGeneration:
+                description: ObservedGeneration is the metadata.generation most recently
+                  reconciled into status.
+                format: int64
+                type: integer
               parents:
                 description: |-
                   Parents is a string to list our parents. Not technically used, but intended to be displayed
                   as printcolumn
-                type: string
-              phase:
-                type: string
-            required:
-            - phase
-            type: object
-        type: object
-    served: true
-    storage: true
-    subresources:
-      status: {}
----
-apiVersion: apiextensions.k8s.io/v1
-kind: CustomResourceDefinition
-metadata:
-  annotations:
-    controller-gen.kubebuilder.io/version: v0.23.0
-  name: contracts.kubocd.kubotal.io
-spec:
-  group: kubocd.kubotal.io
-  names:
-    kind: Contract
-    listKind: ContractList
-    plural: contracts
-    shortNames:
-    - ct
-    singular: contract
-  scope: Namespaced
-  versions:
-  - additionalPrinterColumns:
-    - jsonPath: .spec.description
-      name: Description
-      type: string
-    - jsonPath: .status.phase
-      name: Status
-      type: string
-    - jsonPath: .status.message
-      name: Message
-      type: string
-    - jsonPath: .metadata.creationTimestamp
-      name: Age
-      type: date
-    name: v1alpha1
-    schema:
-      openAPIV3Schema:
-        properties:
-          apiVersion:
-            description: |-
-              APIVersion defines the versioned schema of this representation of an object.
-              Servers should convert recognized schemas to the latest internal value, and
-              may reject unrecognized values.
-              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources
-            type: string
-          kind:
-            description: |-
-              Kind is a string value representing the REST resource this object represents.
-              Servers may infer this from the endpoint the client submits requests to.
-              Cannot be updated.
-              In CamelCase.
-              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
-            type: string
-          metadata:
-            type: object
-          spec:
-            properties:
-              claim:
-                description: What a Claim on this contract can require
-                properties:
-                  checks:
-                    additionalProperties:
-                      type: string
-                    description: |-
-                      One CEL expression by requirement, true when the connection meets it. Variables are 'connection'
-                      (the values of the connection) and 'claim' (the requirements of the claim).
-                    type: object
-                  requirements:
-                    description: |-
-                      The schema of the requirements. Unknown requirements are refused.
-                      May be a JSON/openAPI schema or the kubocd simplified schema format.
-                    x-kubernetes-preserve-unknown-fields: true
-                type: object
-              description:
-                description: A human oriented description
-                type: string
-              schema:
-                description: |-
-                  Allow validation of the 'values' attribute on Release.output[x]
-                  May be a JSON/openAPI schema or the kubocd simplified schema format.
-                x-kubernetes-preserve-unknown-fields: true
-            type: object
-          status:
-            properties:
-              message:
                 type: string
               phase:
                 type: string
@@ -1085,6 +971,7 @@ spec:
                   required:
                   - name
                   type: object
+                maxItems: 256
                 type: array
               createNamespace:
                 description: |-
@@ -1112,7 +999,10 @@ spec:
                   The roles we depend on. (appended to the one of the underlying package)
                   Default: []
                 items:
+                  maxLength: 253
+                  minLength: 1
                   type: string
+                maxItems: 256
                 type: array
               description:
                 description: Short description of this release. Single line only
@@ -1123,6 +1013,7 @@ spec:
                     interval:
                       description: Will be set as spec.interval of the generated HelmRelease,
                         thus providing interval to which reconcile the helmRelease
+                      maxLength: 64
                       type: string
                     module:
                       description: The module this override apply on
@@ -1139,11 +1030,40 @@ spec:
                       description: |-
                         Will be set as spec.timeout of the generated HelmRelease, thus providing timeout on Helm deployment.
                         If provided, override package provided value
+                      maxLength: 64
                       type: string
                   required:
                   - module
                   type: object
+                maxItems: 128
                 type: array
+                x-kubernetes-validations:
+                - message: moduleOverrides interval and timeout must be valid non-negative
+                    Go durations using ms, s, m, or h units
+                  optionalOldSelf: true
+                  rule: (oldSelf.hasValue() && self == oldSelf.value()) || self.all(m,
+                    (!has(m.interval) || (m.interval.matches('^([0-9]+(\\.[0-9]+)?(ms|s|m|h))+$')
+                    && duration(m.interval) >= duration('0s'))) && (!has(m.timeout)
+                    || (m.timeout.matches('^([0-9]+(\\.[0-9]+)?(ms|s|m|h))+$') &&
+                    duration(m.timeout) >= duration('0s'))))
+              outputAllowedNamespaces:
+                additionalProperties:
+                  description: |-
+                    AllowedNamespaces lists the namespaces allowed to consume a resource across namespaces.
+                    When omitted or empty, only consumers in the resource's own namespace may access it.
+                  items:
+                    maxLength: 63
+                    minLength: 1
+                    pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
+                    type: string
+                  maxItems: 256
+                  type: array
+                  x-kubernetes-list-type: set
+                description: |-
+                  Namespaces explicitly allowed to consume each managed output Connection of this Release, keyed by output name.
+                  Outputs not listed remain private to the Release namespace.
+                maxProperties: 64
+                type: object
               package:
                 description: The package to deploy
                 properties:
@@ -1191,6 +1111,11 @@ spec:
                       in kubocd render to an interval that the Release file does not set.
                     pattern: ^([0-9]+(\.[0-9]+)?(ms|s|m|h))+$
                     type: string
+                    x-kubernetes-validations:
+                    - message: must be a valid non-negative Go duration
+                      optionalOldSelf: true
+                      rule: (oldSelf.hasValue() && self == oldSelf.value()) || duration(self)
+                        >= duration('0s')
                   provider:
                     description: |-
                       The source will be handled by a child fluxCD OciRepository resource, which will be created by this operator
@@ -1249,6 +1174,11 @@ spec:
                       like pulling, defaults to 60s.
                     pattern: ^([0-9]+(\.[0-9]+)?(ms|s|m))+$
                     type: string
+                    x-kubernetes-validations:
+                    - message: must be a valid non-negative Go duration
+                      optionalOldSelf: true
+                      rule: (oldSelf.hasValue() && self == oldSelf.value()) || duration(self)
+                        >= duration('0s')
                   verify:
                     description: |-
                       Verify contains the secret name containing the trusted public keys
@@ -1335,7 +1265,10 @@ spec:
                   List of roles fulfilled by this release. (appended to the one of the underlying package)
                   Default: []
                 items:
+                  maxLength: 253
+                  minLength: 1
                   type: string
+                maxItems: 256
                 type: array
               skipDefaultContext:
                 description: |-
@@ -1350,9 +1283,8 @@ spec:
                 type: boolean
               targetNamespace:
                 description: |-
-                  The namespace to deploy in. (May also be a partial name for a multi-namespaces package)
-                  Not required, as it can be setup another way, depending on the package
-                  (i.e. the package has a fixed namespace, or several ones).
+                  The namespace to deploy into. Defaults to Release.metadata.namespace.
+                  Passed through to the underlying deployment driver (Flux HelmRelease or Argo CD).
                   Default: Release.metadata.namespace
                 type: string
             required:
@@ -1479,8 +1411,8 @@ spec:
                 type: integer
               outputConnectionByName:
                 additionalProperties:
-                  description: ReleaseOutputConnection describe the state of a managed
-                    (output) connection or clusterConnection, inside Release status
+                  description: ReleaseOutputConnection describes the state of a managed
+                    output Connection inside Release status.
                   properties:
                     kind:
                       type: string
@@ -1491,8 +1423,8 @@ spec:
                     namespace:
                       type: string
                     phase:
-                      description: ConnectionPhase is used both for Connection and
-                        ClusterConnection
+                      description: ConnectionPhase describes the validation state
+                        of a Connection.
                       type: string
                   required:
                   - kind
@@ -1530,6 +1462,16 @@ spec:
                   Protected result of Release.spec.protected defaulted to package.spec.protected
                   The webhook checks it when Release.spec.protected is not set
                 type: boolean
+              protectedGeneration:
+                description: |-
+                  ProtectedGeneration is the metadata.generation for which Protected and PrintProtected were last computed
+                  from the package manifest.
+                format: int64
+                type: integer
+              protectedRevision:
+                description: ProtectedRevision is the OCI artifact revision for which
+                  Protected and PrintProtected were last computed.
+                type: string
               provisioners:
                 description: The provisioners the Release runs, from its package
                 items:
@@ -1605,128 +1547,6 @@ spec:
             - readyReleases
             - roles
             - watchedInputConnections
-            type: object
-        type: object
-    served: true
-    storage: true
-    subresources:
-      status: {}
----
-apiVersion: apiextensions.k8s.io/v1
-kind: CustomResourceDefinition
-metadata:
-  annotations:
-    controller-gen.kubebuilder.io/version: v0.23.0
-  name: replications.kubocd.kubotal.io
-spec:
-  group: kubocd.kubotal.io
-  names:
-    kind: Replication
-    listKind: ReplicationList
-    plural: replications
-    shortNames:
-    - rep
-    singular: replication
-  scope: Namespaced
-  versions:
-  - additionalPrinterColumns:
-    - jsonPath: .spec.source.kind
-      name: Kind
-      type: string
-    - jsonPath: .spec.source.name
-      name: Src name
-      type: string
-    - jsonPath: .spec.destination.namespace
-      name: Dst namespace
-      type: string
-    - jsonPath: .status.destinationName
-      name: Dst name
-      type: string
-    - jsonPath: .status.phase
-      name: Status
-      type: string
-    - jsonPath: .status.message
-      name: Message
-      type: string
-    - jsonPath: .metadata.creationTimestamp
-      name: Age
-      type: date
-    name: v1alpha1
-    schema:
-      openAPIV3Schema:
-        properties:
-          apiVersion:
-            description: |-
-              APIVersion defines the versioned schema of this representation of an object.
-              Servers should convert recognized schemas to the latest internal value, and
-              may reject unrecognized values.
-              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources
-            type: string
-          kind:
-            description: |-
-              Kind is a string value representing the REST resource this object represents.
-              Servers may infer this from the endpoint the client submits requests to.
-              Cannot be updated.
-              In CamelCase.
-              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
-            type: string
-          metadata:
-            type: object
-          spec:
-            properties:
-              destination:
-                properties:
-                  name:
-                    description: Default to source name
-                    type: string
-                  namespace:
-                    type: string
-                required:
-                - namespace
-                type: object
-              source:
-                properties:
-                  kind:
-                    type: string
-                  name:
-                    type: string
-                required:
-                - kind
-                - name
-                type: object
-            required:
-            - destination
-            - source
-            type: object
-          status:
-            properties:
-              destination:
-                description: |-
-                  The resource currently handled by this Replication. Allow its removal when the spec is modified
-                  to target another resource, or when this Replication is deleted. Unset when nothing is replicated.
-                properties:
-                  kind:
-                    type: string
-                  name:
-                    type: string
-                  namespace:
-                    type: string
-                required:
-                - kind
-                - name
-                - namespace
-                type: object
-              destinationName:
-                description: |-
-                  The effective destination name, defaulted to the source name when not set in the spec.
-                  Always set, as intended for display.
-                type: string
-              message:
-                type: string
-              phase:
-                type: string
-            required:
-            - phase
             type: object
         type: object
     served: true

@@ -19,16 +19,18 @@ if [[ ! $version =~ ^v$number\.$number\.$number(-$identifier(\.$identifier)*)?$ 
   exit 1
 fi
 
+tagged=$(git ls-remote origin "refs/tags/$version" "refs/tags/$version^{}" | tail -n 1 | cut -f 1)
+commit=$(git rev-parse HEAD)
+
 if [[ $version == *-* ]]; then
-  git tag -f "$version" >&2
-  git push -f origin "refs/tags/$version" >&2
+  if [[ $tagged != "$commit" ]]; then
+    git tag -f "$version" >&2
+    git push -f origin "refs/tags/$version" >&2
+  fi
   echo "snapshot=true"
   exit 0
 fi
 
-# The last line gives the commit of an annotated tag, or the only one of a lightweight tag.
-tagged=$(git ls-remote origin "refs/tags/$version" "refs/tags/$version^{}" | tail -n 1 | cut -f 1)
-commit=$(git rev-parse HEAD)
 if [[ -z $tagged ]]; then
   # Without force, the push refuses a tag that another run created meanwhile.
   git tag "$version" >&2

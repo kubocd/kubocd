@@ -18,6 +18,7 @@ package kubopackage
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	kv1alpha1 "kubocd/api/v1alpha1"
 	"kubocd/internal/configstore"
@@ -27,7 +28,38 @@ import (
 	"kubocd/internal/tmpl"
 	"maps"
 	"slices"
+	"strings"
+
+	"k8s.io/apimachinery/pkg/util/validation"
 )
+
+const (
+	// MaxTemplateHeaderBytes caps Package.templateHeader size to prevent AST duplication blowups.
+	MaxTemplateHeaderBytes = 64 << 10
+	// MaxPackageUsageEntries caps the number of entries in Package.usage.
+	MaxPackageUsageEntries = 64
+	// MaxPackageModules caps the number of modules in Package.modules.
+	MaxPackageModules = 128
+	// MaxPackageParsedTemplateBytes caps cumulative parsed template bytes (including header expansion) per package.
+	MaxPackageParsedTemplateBytes = 4 << 20
+	// MaxPackageASTNodes caps cumulative parsed template AST nodes per package to prevent heap amplification.
+	MaxPackageASTNodes = 100000
+	// MaxPackageInputs caps rendered package input declarations per Release.
+	MaxPackageInputs = 64
+	// MaxPackageOutputs caps rendered package output Connection declarations per Release.
+	MaxPackageOutputs = 64
+	// MaxPackageProvisioners caps rendered package provisioner announcements per Release.
+	MaxPackageProvisioners = 64
+	// MaxProvisionerNamespaces caps namespaces listed per provisioner announcement.
+	MaxProvisionerNamespaces = 64
+	// MaxProvisionerNameLen caps provisioner name and contract byte length.
+	MaxProvisionerNameLen = 253
+	// MaxProvisionersTotalBytes caps cumulative serialized size of Release.Status.Provisioners.
+	MaxProvisionersTotalBytes = 64 << 10
+)
+
+// ErrNamespaceBoundary identifies a package or HelmRelease spec violating namespace or chart-source boundaries.
+var ErrNamespaceBoundary = errors.New("namespace boundary violation")
 
 // KcdTemplateMap A template where expected result is a map[string]interface{}.
 // Maybe a string or a map[string]interface{}
@@ -94,14 +126,18 @@ type Package struct {
 	TemplateHeader string `json:"templateHeader,omitempty"`
 	// List of inputs referencing connections.
 	Inputs KcdTemplateObjectList `json:"inputs,omitempty"`
-	// List of conditions
-	Conditions KcdTemplateObjectList `json:"conditions,omitempty"`
 	// List of outputs, to generate connections
 	Outputs KcdTemplateObjectList `json:"outputs,omitempty"`
 	// The provisioners the package runs, published in the status of the Release
 	Provisioners KcdTemplateObjectList `json:"provisioners,omitempty"`
+	// Data owned by other tools, keyed by their domain. Carried in the package, never read by KuboCD.
+	Extensions map[string]interface{} `json:"extensions,omitempty"`
 	// ------------------- Private part
-	templates *packageTemplates
+	templates           *packageTemplates
+	paramSchema         *kuboschema.Schema
+	contextSchema       *kuboschema.Schema
+	parsedTemplateBytes int
+	parsedASTNodes      int
 }
 
 type ChartRef struct {
@@ -117,9 +153,46 @@ var noParamSchema = map[string]interface{}{
 	"additionalProperties": false,
 }
 
+func (pck *Package) groomSchemas() error {
+	var err error
+	if pck.Schema == nil {
+		pck.Schema = &PackageSchema{}
+	}
+	if len(pck.Schema.Parameters) > 0 {
+		pck.paramSchema, err = kuboschema.Kubo2openAPISchema(pck.Schema.Parameters, false)
+		if err != nil {
+			return fmt.Errorf("invalid 'schema.parameters': %w", err)
+		}
+		if pck.paramSchema != nil {
+			pck.Schema.Parameters = pck.paramSchema.Decoded()
+		} else {
+			pck.Schema.Parameters = nil
+		}
+	} else {
+		pck.paramSchema, err = kuboschema.CompileSchema(noParamSchema)
+		if err != nil {
+			return fmt.Errorf("invalid default 'schema.parameters': %w", err)
+		}
+		pck.Schema.Parameters = pck.paramSchema.Decoded()
+	}
+	if pck.Schema.Context != nil {
+		pck.contextSchema, err = kuboschema.Kubo2openAPISchema(pck.Schema.Context, true)
+		if err != nil {
+			return fmt.Errorf("invalid 'schema.context': %w", err)
+		}
+		if pck.contextSchema != nil {
+			pck.Schema.Context = pck.contextSchema.Decoded()
+		} else {
+			pck.Schema.Context = nil
+		}
+	}
+	return nil
+}
+
 // Groom validates the package, sets its defaults and parses its templates,
 // which can call the given functions.
-func (pck *Package) Groom(configSore configstore.ConfigStore, functions tmpl.Functions) error {
+func (pck *Package) Groom(configSore configstore.Configuration, functions tmpl.Functions) error {
+	configSore = configstore.Snapshot(configSore)
 	// ------------------------ Normalize
 	if pck.Roles == nil {
 		pck.Roles = []string{}
@@ -144,85 +217,120 @@ func (pck *Package) Groom(configSore configstore.ConfigStore, functions tmpl.Fun
 	if !misc.ValidateK8sName(pck.Name) {
 		return fmt.Errorf("invalid 'name'. Must contain only alphanumeric characters, dashes and underscores")
 	}
+	if len(pck.TemplateHeader) > MaxTemplateHeaderBytes {
+		return fmt.Errorf("'templateHeader' exceeds maximum size of %d bytes", MaxTemplateHeaderBytes)
+	}
+	if len(pck.Usage) > MaxPackageUsageEntries {
+		return fmt.Errorf("'usage' exceeds maximum of %d entries", MaxPackageUsageEntries)
+	}
+	if len(pck.Modules) > MaxPackageModules {
+		return fmt.Errorf("'modules' exceeds maximum of %d entries", MaxPackageModules)
+	}
 	var err error
-	if pck.Schema == nil {
-		pck.Schema = &PackageSchema{}
+	pck.paramSchema = nil
+	pck.contextSchema = nil
+	pck.parsedTemplateBytes = 0
+	pck.parsedASTNodes = 0
+	if err = pck.groomSchemas(); err != nil {
+		return err
 	}
-	if pck.Schema.Parameters != nil {
-		pck.Schema.Parameters, err = kuboschema.Kubo2openAPI(pck.Schema.Parameters, false)
-		if err != nil {
-			return fmt.Errorf("invalid 'schema.parameters': %w", err)
-		}
-	} else {
-		pck.Schema.Parameters = noParamSchema
-	}
-
-	if pck.Schema.Context != nil {
-		pck.Schema.Context, err = kuboschema.Kubo2openAPI(pck.Schema.Context, true)
-		if err != nil {
-			return fmt.Errorf("invalid 'schema.context': %w", err)
-		}
-	}
-	if pck.Modules == nil || len(pck.Modules) == 0 {
+	if len(pck.Modules) == 0 {
 		return fmt.Errorf("a package must have at least one module")
 	}
 	// ------- Now, check modules
 	moduleByName := make(map[string]*Module)
 	for idx := range pck.Modules {
 		module := pck.Modules[idx]
-		err := pck.Modules[idx].groom(pck, idx, configSore, functions)
+		if module == nil {
+			return fmt.Errorf("module[%d]: module entry cannot be null", idx)
+		}
+		err := module.groom(pck, idx, configSore, functions)
 		if err != nil {
-			return fmt.Errorf("module '%s': %w", pck.Modules[idx].Name, err)
+			return fmt.Errorf("module '%s': %w", module.Name, err)
 		}
 		_, ok := moduleByName[module.Name]
 		if ok {
 			return fmt.Errorf("duplicate module name: %s", module.Name)
 		}
-		moduleByName[module.Name] = pck.Modules[idx]
+		moduleByName[module.Name] = module
+	}
+	for _, field := range []struct {
+		name string
+		raw  interface{}
+	}{
+		{"roles", pck.Roles},
+		{"dependencies", pck.Dependencies},
+		{"inputs", pck.Inputs},
+		{"outputs", pck.Outputs},
+		{"provisioners", pck.Provisioners},
+	} {
+		if err := rejectNilListElements(field.name, field.raw); err != nil {
+			return err
+		}
 	}
 	pck.templates = &packageTemplates{}
-	pck.templates.description, err = tmpl.New("", string(pck.Description), pck.TemplateHeader, functions)
-	if err != nil {
-		return fmt.Errorf("could not parse 'description' template: %w", err)
+	if pck.templates.description, err = pck.parseTextTemplate("description", string(pck.Description), functions); err != nil {
+		return err
 	}
-	pck.templates.roles, err = tmpl.NewFromAny("", pck.Roles, pck.TemplateHeader, functions)
-	if err != nil {
-		return fmt.Errorf("could not parse 'roles' template: %w", err)
+	if pck.templates.roles, err = pck.parseAnyTemplate("roles", pck.Roles, functions); err != nil {
+		return err
 	}
-	pck.templates.dependencies, err = tmpl.NewFromAny("", pck.Dependencies, pck.TemplateHeader, functions)
-	if err != nil {
-		return fmt.Errorf("could not parse 'dependencies' template: %w", err)
+	if pck.templates.dependencies, err = pck.parseAnyTemplate("dependencies", pck.Dependencies, functions); err != nil {
+		return err
 	}
 	pck.templates.usage = make(map[string]tmpl.Tmpl)
 	for _, key := range slices.Sorted(maps.Keys(pck.Usage)) {
-		pck.templates.usage[key], err = tmpl.New("", string(pck.Usage[key]), pck.TemplateHeader, functions)
+		pck.templates.usage[key], err = pck.parseTextTemplate(fmt.Sprintf("usage[%s]", key), string(pck.Usage[key]), functions)
 		if err != nil {
-			return fmt.Errorf("could not parse 'usage[%s]' template: %w", key, err)
+			return err
 		}
 	}
-
-	pck.templates.inputs, err = tmpl.NewFromAny("", pck.Inputs, pck.TemplateHeader, functions)
-	if err != nil {
-		return fmt.Errorf("could not parse 'inputs' template: %w", err)
+	if pck.templates.inputs, err = pck.parseAnyTemplate("inputs", pck.Inputs, functions); err != nil {
+		return err
 	}
-
-	pck.templates.outputs, err = tmpl.NewFromAny("", pck.Outputs, pck.TemplateHeader, functions)
-	if err != nil {
-		return fmt.Errorf("could not parse 'outputs' template: %w", err)
+	if pck.templates.outputs, err = pck.parseAnyTemplate("outputs", pck.Outputs, functions); err != nil {
+		return err
 	}
-
-	pck.templates.conditions, err = tmpl.NewFromAny("", pck.Conditions, pck.TemplateHeader, functions)
-	if err != nil {
-		return fmt.Errorf("could not parse 'conditions' template: %w", err)
-	}
-
-	pck.templates.provisioners, err = tmpl.NewFromAny("", pck.Provisioners, pck.TemplateHeader, functions)
-	if err != nil {
-		return fmt.Errorf("could not parse 'provisioners' template: %w", err)
+	if pck.templates.provisioners, err = pck.parseAnyTemplate("provisioners", pck.Provisioners, functions); err != nil {
+		return err
 	}
 
 	// NB We can't test intra-module dependencies here, as it is a template. Will be checked after rendering
 	return nil
+}
+
+func (pck *Package) chargeParsedTemplate(t tmpl.Tmpl) error {
+	pck.parsedTemplateBytes += tmpl.ParsedSourceBytes(t)
+	if pck.parsedTemplateBytes > MaxPackageParsedTemplateBytes {
+		return fmt.Errorf("package templates exceed maximum cumulative parsed size of %d bytes", MaxPackageParsedTemplateBytes)
+	}
+	pck.parsedASTNodes += tmpl.ParsedASTNodes(t)
+	if pck.parsedASTNodes > MaxPackageASTNodes {
+		return fmt.Errorf("package templates exceed maximum cumulative AST node limit of %d", MaxPackageASTNodes)
+	}
+	return nil
+}
+
+func (pck *Package) parseTextTemplate(field, text string, functions tmpl.Functions) (tmpl.Tmpl, error) {
+	t, err := tmpl.New("", text, pck.TemplateHeader, functions)
+	if err != nil {
+		return nil, fmt.Errorf("could not parse '%s' template: %w", field, err)
+	}
+	if err := pck.chargeParsedTemplate(t); err != nil {
+		return nil, err
+	}
+	return t, nil
+}
+
+func (pck *Package) parseAnyTemplate(field string, value interface{}, functions tmpl.Functions) (tmpl.Tmpl, error) {
+	t, err := tmpl.NewFromAny("", value, pck.TemplateHeader, functions)
+	if err != nil {
+		return nil, fmt.Errorf("could not parse '%s' template: %w", field, err)
+	}
+	if err := pck.chargeParsedTemplate(t); err != nil {
+		return nil, err
+	}
+	return t, nil
 }
 
 type packageTemplates struct {
@@ -232,7 +340,6 @@ type packageTemplates struct {
 	description  tmpl.Tmpl
 	outputs      tmpl.Tmpl
 	inputs       tmpl.Tmpl
-	conditions   tmpl.Tmpl
 	provisioners tmpl.Tmpl
 }
 
@@ -247,7 +354,6 @@ type Rendered struct {
 	ModuleRenderedByName map[string]*ModuleRendered
 	Description          string
 	Inputs               []*InputRendered // Warning: Lifecycle is different. Computed in advance
-	Conditions           []*ConditionRendered
 	Outputs              []*OutputRendered
 	Provisioners         []kv1alpha1.ReleaseProvisioner
 }
@@ -279,6 +385,10 @@ type InputRendered struct {
 	Alias         string `json:"alias"`
 	Optional      bool   `json:"optional"`
 	AllowMultiple bool   `json:"allowMultiple"`
+	// Claim validation metadata populated for deploy-time Claim bindings only.
+	ClaimName              string                 `json:"-"`
+	ClaimRequirements      map[string]interface{} `json:"-"`
+	CheckClaimRequirements bool                   `json:"-"`
 	// Private field
 	contractLookupNamespace string
 }
@@ -287,44 +397,48 @@ func (ir *InputRendered) GetContractLookupNamespace() string {
 	return ir.contractLookupNamespace
 }
 
-type ConditionRendered struct {
-	Group     string         `json:"group"`
-	Kind      kv1alpha1.Kind `json:"kind"`
-	Name      string         `json:"name"`
-	Namespace string         `json:"namespace"`
-	Cel       string         `json:"cel"`
-}
-
 func (pck *Package) Render(model map[string]interface{}, release *kv1alpha1.Release) (*Rendered, error) {
 	r := &Rendered{
 		ModuleRenderedByName: make(map[string]*ModuleRendered),
 	}
-	var err error
+	renderer, err := tmpl.NewPackageRendererWithModel(model)
+	if err != nil {
+		return nil, err
+	}
 	r.Usage = make(map[string]string)
 	for _, key := range slices.Sorted(maps.Keys(pck.templates.usage)) {
-		r.Usage[key], err = pck.templates.usage[key].RenderToText(model)
+		r.Usage[key], err = renderer.RenderToText(pck.templates.usage[key], model)
 		if err != nil {
 			return nil, fmt.Errorf("could not render 'usage[%s]' template: %w", key, err)
 		}
 	}
-	r.Roles, err = pck.templates.roles.RenderToStringList(model)
+	r.Roles, err = renderer.RenderToStringList(pck.templates.roles, model)
 	if err != nil {
 		return nil, fmt.Errorf("could not render 'roles' template: %w", err)
 	}
-	r.Dependencies, err = pck.templates.dependencies.RenderToStringList(model)
+	r.Dependencies, err = renderer.RenderToStringList(pck.templates.dependencies, model)
 	if err != nil {
 		return nil, fmt.Errorf("could not render 'dependencies' template: %w", err)
 	}
-	r.Description, err = pck.templates.description.RenderToText(model)
+	r.Description, err = renderer.RenderToText(pck.templates.description, model)
 	if err != nil {
 		return nil, fmt.Errorf("could not render 'description' template: %w", err)
 	}
+	effectiveTargetNamespace := release.Spec.TargetNamespace
+	if effectiveTargetNamespace == "" {
+		effectiveTargetNamespace = release.Namespace
+	}
 	for _, module := range pck.Modules {
-		//fmt.Printf("*********************** module.name %s\n", module.Name)
-		r.ModuleRenderedByName[module.Name], err = module.Render(model)
+		mr, err := module.renderWith(model, renderer)
 		if err != nil {
 			return nil, fmt.Errorf("module '%s': %w", module.Name, err)
 		}
+		if mr.TargetNamespace == "" {
+			mr.TargetNamespace = effectiveTargetNamespace
+		} else if mr.TargetNamespace != effectiveTargetNamespace {
+			return nil, fmt.Errorf("module '%s': %w: module targetNamespace must match the Release targetNamespace", module.Name, ErrNamespaceBoundary)
+		}
+		r.ModuleRenderedByName[module.Name] = mr
 	}
 	// Render intra module dependencies
 	for _, module := range pck.Modules {
@@ -341,13 +455,22 @@ func (pck *Package) Render(model map[string]interface{}, release *kv1alpha1.Rele
 	}
 	// ---------------------------- Render outputs
 	a := make([]*OutputRendered, 0)
-	err = pck.templates.outputs.RenderInto(model, &a)
+	err = renderer.RenderInto(pck.templates.outputs, model, &a)
 	if err != nil {
 		return nil, fmt.Errorf("could not render 'outputs' template: %w", err)
+	}
+	if a == nil {
+		a = make([]*OutputRendered, 0)
+	}
+	if len(a) > MaxPackageOutputs {
+		return nil, fmt.Errorf("outputs exceed the maximum of %d entries", MaxPackageOutputs)
 	}
 	r.Outputs = a
 	// ------- Adjust each output
 	for idx, ro := range r.Outputs {
+		if ro == nil {
+			return nil, fmt.Errorf("output[%d]: output entry cannot be null", idx)
+		}
 		// WARNING: This works for []*OutputRendered. []OutputRendered will be bogus.
 		if ro.Contract == "" {
 			return nil, fmt.Errorf("output[%d]: 'contract' is a required parameters", idx)
@@ -361,8 +484,8 @@ func (pck *Package) Render(model map[string]interface{}, release *kv1alpha1.Rele
 		if ro.Kind == "" {
 			ro.Kind = kv1alpha1.KindConnection
 		}
-		if ro.Kind != kv1alpha1.KindConnection && ro.Kind != kv1alpha1.KindClusterConnection {
-			return nil, fmt.Errorf("output[%d]: 'kind' Must be one of 'Connection' or 'ClusterConnection'", idx)
+		if ro.Kind != kv1alpha1.KindConnection {
+			return nil, fmt.Errorf("output[%d]: 'kind' must be 'Connection'", idx)
 		}
 		if ro.Priority == 0 {
 			ro.Priority = 100
@@ -379,35 +502,8 @@ func (pck *Package) Render(model map[string]interface{}, release *kv1alpha1.Rele
 	}
 
 	// ------------------------- Render provisioners
-	if r.Provisioners, err = pck.renderProvisioners(model); err != nil {
+	if r.Provisioners, err = pck.renderProvisioners(model, renderer); err != nil {
 		return nil, err
-	}
-
-	// ------------------------- Render conditions
-	conditions := make([]*ConditionRendered, 0)
-	err = pck.templates.conditions.RenderInto(model, &conditions)
-	if err != nil {
-		return nil, fmt.Errorf("could not render 'conditions' template: %w", err)
-	}
-	r.Conditions = conditions
-
-	targetNamespace := release.Spec.TargetNamespace
-	if targetNamespace == "" {
-		targetNamespace = release.Namespace
-	}
-	for idx, condition := range r.Conditions {
-		kind, err := condition.CoreKind()
-		if err != nil {
-			return nil, fmt.Errorf("condition[%d]: %w", idx, err)
-		}
-		if condition.Namespace != "" && condition.Namespace != targetNamespace {
-			return nil, fmt.Errorf("condition[%d]: %w", idx, ErrConditionPolicy)
-		}
-		if condition.Name == "" {
-			return nil, fmt.Errorf("condition[%d]: name is a required parameters", idx)
-		}
-		condition.Kind = kind
-		condition.Namespace = targetNamespace
 	}
 
 	return r, nil
@@ -415,36 +511,50 @@ func (pck *Package) Render(model map[string]interface{}, release *kv1alpha1.Rele
 
 func (pck *Package) RenderInputs(model map[string]interface{}, defaultNamespace string) ([]*InputRendered, error) {
 	result := make([]*InputRendered, 0)
-	err := pck.templates.inputs.RenderInto(model, &result)
+	err := tmpl.NewPackageRenderer().RenderInto(pck.templates.inputs, model, &result)
 	if err != nil {
 		return nil, fmt.Errorf("could not render 'inputs' template: %w", err)
 	}
-
-	//fmt.Printf("***************************************** Rendering %d inputs\n%v\n", len(result), result)
+	if result == nil {
+		result = make([]*InputRendered, 0)
+	}
+	if len(result) > MaxPackageInputs {
+		return nil, fmt.Errorf("inputs exceed the maximum of %d entries", MaxPackageInputs)
+	}
 
 	for idx, ir := range result {
+		if ir == nil {
+			return nil, fmt.Errorf("input[%d]: input entry cannot be null", idx)
+		}
 		if ir.Alias == "" {
 			ir.Alias = ir.Contract
 		}
 		if ir.Contract == "" {
 			return nil, fmt.Errorf("input[%d]: contract is required", idx)
 		}
-		if ir.Kind != "" && ir.Kind != kv1alpha1.KindConnection && ir.Kind != kv1alpha1.KindClusterConnection {
-			return nil, fmt.Errorf("input[%d]: 'kind' must be one of 'Connection' or 'ClusterConnection'", idx)
+		if ir.Kind != "" && ir.Kind != kv1alpha1.KindConnection {
+			return nil, fmt.Errorf("input[%d]: 'kind' must be 'Connection'", idx)
 		}
 		if ir.ConnectionRef.Name != "" {
+			if strings.Contains(ir.ConnectionRef.Name, "/") {
+				return nil, fmt.Errorf("input[%d]: connectionRef.name must not contain '/' (use connectionRef.namespace)", idx)
+			}
+			if len(validation.IsDNS1123Subdomain(ir.ConnectionRef.Name)) > 0 {
+				return nil, fmt.Errorf("input[%d]: connectionRef.name is not a valid connection name", idx)
+			}
 			if ir.ConnectionRef.Namespace == "" {
-				if ir.Kind == "" || ir.Kind == kv1alpha1.KindConnection {
-					ir.ConnectionRef.Namespace = defaultNamespace
-				} // else "" is ok
-			} else {
-				if ir.Kind == kv1alpha1.KindClusterConnection {
-					return nil, fmt.Errorf("input[%d]: connectionRef.namespace must be empty if kind is ClusterConnection", idx)
-				}
+				ir.ConnectionRef.Namespace = defaultNamespace
+			} else if len(validation.IsDNS1123Label(ir.ConnectionRef.Namespace)) > 0 {
+				return nil, fmt.Errorf("input[%d]: connectionRef.namespace is not a valid namespace name", idx)
 			}
 		}
-		if ir.ReleaseRef.Name != "" && ir.ReleaseRef.Namespace == "" {
-			ir.ReleaseRef.Namespace = defaultNamespace
+		if ir.ReleaseRef.Name != "" {
+			if ir.ReleaseRef.Namespace == "" {
+				ir.ReleaseRef.Namespace = defaultNamespace
+			}
+			if ir.ReleaseRef.Namespace != defaultNamespace {
+				return nil, fmt.Errorf("input[%d]: %w: cross-namespace releaseRef is not allowed", idx, ErrNamespaceBoundary)
+			}
 		}
 
 		x := misc.CountNonZero(ir.ConnectionRef.Name, ir.ReleaseRef.Name)
@@ -452,20 +562,20 @@ func (pck *Package) RenderInputs(model map[string]interface{}, defaultNamespace 
 			return nil, fmt.Errorf("input[%d]: 0 or one of 'connectionRef.name' or 'releaseRef.name' sub element may be specified", idx)
 		}
 		if x == 0 {
-			// No name specified. Search will fallback by contract on specified or default namespace
-			x := misc.CountNonZero(ir.ConnectionRef.Namespace, ir.ReleaseRef.Namespace)
-			if x > 1 {
+			// No name specified. Search falls back by contract within the Release namespace only.
+			nsCount := misc.CountNonZero(ir.ConnectionRef.Namespace, ir.ReleaseRef.Namespace)
+			if nsCount > 1 {
 				return nil, fmt.Errorf("input[%d]: only one of 'connectionRef.namespace' or 'releaseRef.namespace' sub element may be specified", idx)
 			}
-			if x == 0 {
+			if nsCount == 0 {
 				ir.contractLookupNamespace = defaultNamespace
+			} else if ir.ConnectionRef.Namespace != "" {
+				ir.contractLookupNamespace = ir.ConnectionRef.Namespace
 			} else {
-				// x == 1
-				if ir.ConnectionRef.Namespace != "" {
-					ir.contractLookupNamespace = ir.ConnectionRef.Namespace
-				} else {
-					ir.contractLookupNamespace = ir.ReleaseRef.Namespace
-				}
+				ir.contractLookupNamespace = ir.ReleaseRef.Namespace
+			}
+			if ir.contractLookupNamespace != defaultNamespace {
+				return nil, fmt.Errorf("input[%d]: %w: cross-namespace contract discovery is not allowed", idx, ErrNamespaceBoundary)
 			}
 		}
 	}
@@ -492,27 +602,72 @@ func (pck *Package) RenderInputs(model map[string]interface{}, defaultNamespace 
 //	return result, nil
 //}
 
+func rejectNilListElements(field string, raw interface{}) error {
+	list, ok := raw.([]interface{})
+	if !ok {
+		return nil
+	}
+	for idx, item := range list {
+		if item == nil {
+			return fmt.Errorf("%s[%d]: entry cannot be null", field, idx)
+		}
+	}
+	return nil
+}
+
 func isJSONObject(raw []byte) bool {
 	return bytes.HasPrefix(bytes.TrimSpace(raw), []byte("{"))
 }
 
-func (pck *Package) renderProvisioners(model map[string]interface{}) ([]kv1alpha1.ReleaseProvisioner, error) {
+func (pck *Package) renderProvisioners(model map[string]interface{}, renderer *tmpl.PackageRenderer) ([]kv1alpha1.ReleaseProvisioner, error) {
 	provisioners := make([]kv1alpha1.ReleaseProvisioner, 0)
-	if err := pck.templates.provisioners.RenderInto(model, &provisioners); err != nil {
+	if err := renderer.RenderInto(pck.templates.provisioners, model, &provisioners); err != nil {
 		return nil, fmt.Errorf("could not render 'provisioners' template: %w", err)
 	}
-	declared := make(map[string]struct{})
+	if provisioners == nil {
+		provisioners = make([]kv1alpha1.ReleaseProvisioner, 0)
+	}
+	if len(provisioners) > MaxPackageProvisioners {
+		return nil, fmt.Errorf("provisioners exceed the maximum of %d entries", MaxPackageProvisioners)
+	}
+	type provisionerKey struct {
+		name     string
+		contract string
+	}
+	declared := make(map[provisionerKey]struct{}, len(provisioners))
+	totalBytes := 0
 	for idx, p := range provisioners {
 		if p.Name == "" || p.Contract == "" || len(p.Namespaces) == 0 {
 			return nil, fmt.Errorf("provisioners[%d]: 'name', 'contract' and 'namespaces' are required", idx)
 		}
-		if p.Values != nil && !isJSONObject(p.Values.Raw) {
-			return nil, fmt.Errorf("provisioners[%d]: 'values' must be an object", idx)
+		if len(p.Name) > MaxProvisionerNameLen || len(p.Contract) > MaxProvisionerNameLen {
+			return nil, fmt.Errorf("provisioners[%d]: 'name' and 'contract' must not exceed %d bytes", idx, MaxProvisionerNameLen)
 		}
-		if _, ok := declared[p.Name+"/"+p.Contract]; ok {
-			return nil, fmt.Errorf("provisioners[%d]: provisioner '%s' of contract '%s' is declared twice", idx, p.Name, p.Contract)
+		if len(p.Namespaces) > MaxProvisionerNamespaces {
+			return nil, fmt.Errorf("provisioners[%d]: 'namespaces' exceeds the maximum of %d entries", idx, MaxProvisionerNamespaces)
 		}
-		declared[p.Name+"/"+p.Contract] = struct{}{}
+		entryBytes := len(p.Name) + len(p.Contract) + 64
+		for _, ns := range p.Namespaces {
+			if len(validation.IsDNS1123Label(ns)) > 0 {
+				return nil, fmt.Errorf("provisioners[%d]: invalid namespace name in 'namespaces'", idx)
+			}
+			entryBytes += len(ns) + 4
+		}
+		if p.Values != nil {
+			if !isJSONObject(p.Values.Raw) {
+				return nil, fmt.Errorf("provisioners[%d]: 'values' must be an object", idx)
+			}
+			entryBytes += len(p.Values.Raw)
+		}
+		if entryBytes > MaxProvisionersTotalBytes-totalBytes {
+			return nil, fmt.Errorf("provisioners exceed the maximum total size of %d bytes", MaxProvisionersTotalBytes)
+		}
+		totalBytes += entryBytes
+		key := provisionerKey{name: p.Name, contract: p.Contract}
+		if _, ok := declared[key]; ok {
+			return nil, fmt.Errorf("provisioners[%d]: duplicate provisioner declaration", idx)
+		}
+		declared[key] = struct{}{}
 	}
 	return provisioners, nil
 }

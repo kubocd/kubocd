@@ -25,6 +25,8 @@ import (
 	"io"
 	"kubocd/internal/testarchive"
 	"math"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -303,4 +305,95 @@ func (r *countedReader) Read(p []byte) (int, error) {
 	n, err := r.Reader.Read(p)
 	r.count += n
 	return n, err
+}
+
+func TestCLIArchiveCumulativeCopyMetadataBudget(t *testing.T) {
+	rawThree := testarchive.Raw(t,
+		testarchive.Entry{Name: "demo/Chart.yaml", Data: strings.Repeat("a", 500)},
+		testarchive.Entry{Name: "demo/Chart.lock", Data: strings.Repeat("b", 500)},
+		testarchive.Entry{Name: "demo/extra.yaml", Data: strings.Repeat("c", 500)},
+	)
+	lim := Defaults()
+	lim.MetadataSize = 600
+	r, err := New(bytes.NewReader(testarchive.Gzip(t, rawThree)), &lim)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = r.Close() }()
+
+	// First two metadata reads (Chart.yaml + Chart.lock = 1000 <= 2*600) succeed.
+	for i := range 2 {
+		if _, err := r.Next(); err != nil {
+			t.Fatalf("entry %d Next failed: %v", i, err)
+		}
+		var out bytes.Buffer
+		if err := r.CopyMetadata(&out); err != nil {
+			t.Fatalf("entry %d CopyMetadata failed within 2x cumulative cap: %v", i, err)
+		}
+	}
+	// Third metadata read (1500 > 2*600) must hit ErrLimit instead of resetting budget per call.
+	if _, err := r.Next(); err != nil {
+		t.Fatal(err)
+	}
+	var third bytes.Buffer
+	if err := r.CopyMetadata(&third); !errors.Is(err, ErrLimit) {
+		t.Fatalf("expected ErrLimit on third CopyMetadata call, got %v", err)
+	}
+}
+
+func TestReadMetadataMultiChunkBoundaryWithoutSpinOrOffByOne(t *testing.T) {
+	for _, metaLimit := range []int64{64 << 10, Defaults().MetadataSize} {
+		lim := Defaults()
+		lim.MetadataSize = metaLimit
+
+		// Exact limit succeeds on both in-memory Reader and *os.File.
+		exactData := bytes.Repeat([]byte("m"), int(metaLimit))
+		got, err := ReadMetadata(bytes.NewReader(exactData), 0, &lim)
+		if err != nil || int64(len(got)) != metaLimit {
+			t.Fatalf("exact limit=%d bytes.Reader failed: len=%d err=%v", metaLimit, len(got), err)
+		}
+
+		// MetadataSize+1 and MetadataSize+2 fail immediately with ErrLimit (no spin loop, no off-by-one).
+		for _, delta := range []int64{1, 2} {
+			over := bytes.Repeat([]byte("x"), int(metaLimit+delta))
+			if _, err := ReadMetadata(bytes.NewReader(over), 0, &lim); !errors.Is(err, ErrLimit) {
+				t.Fatalf("limit=%d+%d bytes.Reader: got %v, want ErrLimit", metaLimit, delta, err)
+			}
+			fp := filepath.Join(t.TempDir(), "meta.yaml")
+			if werr := os.WriteFile(fp, over, 0o600); werr != nil {
+				t.Fatal(werr)
+			}
+			f, oerr := os.Open(fp)
+			if oerr != nil {
+				t.Fatal(oerr)
+			}
+			_, ferr := ReadMetadata(f, 0, &lim)
+			_ = f.Close()
+			if !errors.Is(ferr, ErrLimit) {
+				t.Fatalf("limit=%d+%d *os.File: got %v, want ErrLimit", metaLimit, delta, ferr)
+			}
+		}
+	}
+
+	// ExtractExactFile must not flush unvalidated bytes to dst if a trailing entry fails validation.
+	corruptRaw := testarchive.Raw(t,
+		testarchive.Entry{Name: "original.yaml", Data: "apiVersion: v1alpha1\n"},
+		testarchive.Entry{Name: "original.yaml", Data: "duplicate\n"},
+	)
+	var sink bytes.Buffer
+	if err := ExtractExactFile(t.Context(), bytes.NewReader(testarchive.Gzip(t, corruptRaw)), "original.yaml", &sink); err == nil {
+		t.Fatal("expected duplicate entry in ExtractExactFile to fail")
+	}
+	if sink.Len() != 0 {
+		t.Fatalf("ExtractExactFile wrote %d unvalidated bytes to dst before archive EOF validation", sink.Len())
+	}
+
+	// Overlong PAX entry path (> MaxPathBytes = 4096) fails fast under default limits,
+	// while valid multi-level paths within MaxPathBytes succeed.
+	defLim := Defaults()
+	overPathRaw := testarchive.Raw(t, testarchive.Entry{
+		Name:   strings.Repeat("a", MaxPathBytes-1) + "/b/c",
+		Format: tar.FormatPAX,
+	})
+	requireLimit(t, scan(t, overPathRaw, &defLim), "archive entry path exceeds 4096 bytes")
 }

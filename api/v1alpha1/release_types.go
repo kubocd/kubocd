@@ -39,6 +39,7 @@ type PackageSourceSpec struct {
 	// in kubocd render to an interval that the Release file does not set.
 	// +kubebuilder:validation:Type=string
 	// +kubebuilder:validation:Pattern="^([0-9]+(\\.[0-9]+)?(ms|s|m|h))+$"
+	// +kubebuilder:validation:XValidation:rule="(oldSelf.hasValue() && self == oldSelf.value()) || duration(self) >= duration('0s')",message="must be a valid non-negative Go duration",optionalOldSelf=true
 	// +kubebuilder:default="5m"
 	// +optional
 	Interval Duration `json:"interval"`
@@ -47,6 +48,7 @@ type PackageSourceSpec struct {
 	// +kubebuilder:default="60s"
 	// +kubebuilder:validation:Type=string
 	// +kubebuilder:validation:Pattern="^([0-9]+(\\.[0-9]+)?(ms|s|m))+$"
+	// +kubebuilder:validation:XValidation:rule="(oldSelf.hasValue() && self == oldSelf.value()) || duration(self) >= duration('0s')",message="must be a valid non-negative Go duration",optionalOldSelf=true
 	// +optional
 	Timeout *Duration `json:"timeout,omitempty"`
 }
@@ -63,8 +65,13 @@ type ModuleOverrideSpec struct {
 	OnFailureStrategy string `json:"onFailureStrategy,omitempty"`
 	// Will be set as spec.timeout of the generated HelmRelease, thus providing timeout on Helm deployment.
 	// If provided, override package provided value
+	// +kubebuilder:validation:Type=string
+	// +kubebuilder:validation:MaxLength=64
+	// +kubebuilder:validation:Optional
 	Timeout *Duration `json:"timeout,omitempty"`
 	// Will be set as spec.interval of the generated HelmRelease, thus providing interval to which reconcile the helmRelease
+	// +kubebuilder:validation:Type=string
+	// +kubebuilder:validation:MaxLength=64
 	// +kubebuilder:validation:Optional
 	Interval *Duration `json:"interval,omitempty"`
 }
@@ -100,6 +107,7 @@ type ReleaseSpec struct {
 	// - The namespace context (A context with a specific name, defined in config, present in the release namespace)
 	// - This ordered list
 	// +kubebuilder:validation:Optional
+	// +kubebuilder:validation:MaxItems=256
 	// Default: []
 	Contexts []NamespacedName `json:"contexts,omitempty"`
 
@@ -120,6 +128,8 @@ type ReleaseSpec struct {
 	Parameters *apiextensionsv1.JSON `json:"parameters,omitempty"`
 
 	// +kubebuilder:validation:Optional
+	// +kubebuilder:validation:MaxItems=128
+	// +kubebuilder:validation:XValidation:rule="(oldSelf.hasValue() && self == oldSelf.value()) || self.all(m, (!has(m.interval) || (m.interval.matches('^([0-9]+(\\\\.[0-9]+)?(ms|s|m|h))+$') && duration(m.interval) >= duration('0s'))) && (!has(m.timeout) || (m.timeout.matches('^([0-9]+(\\\\.[0-9]+)?(ms|s|m|h))+$') && duration(m.timeout) >= duration('0s'))))",message="moduleOverrides interval and timeout must be valid non-negative Go durations using ms, s, m, or h units",optionalOldSelf=true
 	ModuleOverrides []ModuleOverrideSpec `json:"moduleOverrides,omitempty"`
 
 	// If true, add  { install: { createNamespace: true } } to config map.
@@ -128,20 +138,31 @@ type ReleaseSpec struct {
 	// Default: false
 	CreateNamespace bool `json:"createNamespace"`
 
-	// The namespace to deploy in. (May also be a partial name for a multi-namespaces package)
-	// Not required, as it can be setup another way, depending on the package
-	// (i.e. the package has a fixed namespace, or several ones).
+	// The namespace to deploy into. Defaults to Release.metadata.namespace.
+	// Passed through to the underlying deployment driver (Flux HelmRelease or Argo CD).
 	// +kubebuilder:validation:Optional
 	// Default: Release.metadata.namespace
 	TargetNamespace string `json:"targetNamespace,omitempty"`
 
+	// Namespaces explicitly allowed to consume each managed output Connection of this Release, keyed by output name.
+	// Outputs not listed remain private to the Release namespace.
+	// +kubebuilder:validation:Optional
+	// +kubebuilder:validation:MaxProperties=64
+	OutputAllowedNamespaces map[string]AllowedNamespaces `json:"outputAllowedNamespaces,omitempty"`
+
 	// List of roles fulfilled by this release. (appended to the one of the underlying package)
 	// +kubebuilder:validation:Optional
+	// +kubebuilder:validation:MaxItems=256
+	// +kubebuilder:validation:items:MinLength=1
+	// +kubebuilder:validation:items:MaxLength=253
 	// Default: []
 	Roles []string `json:"roles,omitempty"`
 
 	// The roles we depend on. (appended to the one of the underlying package)
 	// +kubebuilder:validation:Optional
+	// +kubebuilder:validation:MaxItems=256
+	// +kubebuilder:validation:items:MinLength=1
+	// +kubebuilder:validation:items:MaxLength=253
 	// Default: []
 	Dependencies []string `json:"dependencies,omitempty"`
 
@@ -167,7 +188,6 @@ const ReleasePhaseWaitDependencies = ReleasePhase("WAIT_DEPS")
 const ReleasePhaseWaitInputConnections = ReleasePhase("WAIT_ICNX")
 const ReleasePhaseWaitClaims = ReleasePhase("WAIT_CLAIM")
 const ReleasePhaseSuspended = ReleasePhase("SUSPENDED")
-const ReleasePhaseWaitConditions = ReleasePhase("WAIT_COND")
 const ReleasePhaseDeleting = ReleasePhase("DELETING")
 
 // HelmReleaseState describe the observed state of a child HelmRelease
@@ -177,7 +197,7 @@ type HelmReleaseState struct {
 }
 
 type InputConnectionReference struct {
-	Kind      Kind   `json:"kind"` // Connection or ClusterConnection
+	Kind      Kind   `json:"kind"`
 	Name      string `json:"name"`
 	Namespace string `json:"namespace"`
 }
@@ -195,7 +215,7 @@ type ReleaseProvisioner struct {
 	Values *apiextensionsv1.JSON `json:"values,omitempty"`
 }
 
-// ReleaseOutputConnection describe the state of a managed (output) connection or clusterConnection, inside Release status
+// ReleaseOutputConnection describes the state of a managed output Connection inside Release status.
 type ReleaseOutputConnection struct {
 	Kind      Kind            `json:"kind"`
 	Name      string          `json:"name"`
@@ -241,6 +261,15 @@ type ReleaseStatus struct {
 	// the controller computed the protection holds it, and the webhook refuses the deletion of a Release without
 	// spec.protected while it is empty
 	PrintProtected string `json:"printProtected"`
+
+	// ProtectedGeneration is the metadata.generation for which Protected and PrintProtected were last computed
+	// from the package manifest.
+	// +kubebuilder:validation:Optional
+	ProtectedGeneration int64 `json:"protectedGeneration,omitempty"`
+
+	// ProtectedRevision is the OCI artifact revision for which Protected and PrintProtected were last computed.
+	// +kubebuilder:validation:Optional
+	ProtectedRevision string `json:"protectedRevision,omitempty"`
 
 	// HelmReleaseStates describe the observed state of child HelmReleases by name
 	// +kubebuilder:validation:Optional

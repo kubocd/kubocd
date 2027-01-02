@@ -38,6 +38,8 @@ import (
 func init() {
 	dumpOciCmd.PersistentFlags().BoolVar(&ociParams.allowInsecureCredentials,
 		"allowInsecureCredentials", false, oci.CredentialHelp)
+	dumpHrCmd.PersistentFlags().BoolVar(&dumpHrParams.allowInsecureCredentials,
+		"allowInsecureCredentials", false, oci.CredentialHelp)
 	dumpPackageCmd.PersistentFlags().BoolVar(&dumpPackageParams.sourceOptions.AllowInsecureCredentials,
 		"allowInsecureCredentials", false, oci.CredentialHelp)
 	ociParams.archiveLimits = registerArchiveFlags(dumpOciCmd)
@@ -56,7 +58,8 @@ var dumpParams struct {
 }
 
 func init() {
-	dumpCmd.PersistentFlags().StringVarP(&dumpParams.workDir, "workDir", "w", "", "working directory. Default to $HOME/.kubocd")
+	dumpCmd.PersistentFlags().StringVarP(&dumpParams.workDir, "workDir", "w", "",
+		"Working directory (default: temporary directory removed on exit)")
 
 }
 
@@ -64,17 +67,6 @@ var dumpCmd = &cobra.Command{
 	Use:   "dump",
 	Args:  cobra.NoArgs,
 	Short: "Dump resources",
-	PersistentPreRun: func(cmd *cobra.Command, args []string) {
-		// ------------------------------------------- Setup working folder
-		if dumpParams.workDir == "" {
-			dir, err := os.UserHomeDir()
-			if err != nil {
-				_, _ = fmt.Fprintf(os.Stderr, "Unable to determine home directory: %v\n", err)
-				os.Exit(1)
-			}
-			dumpParams.workDir = fmt.Sprintf("%s/.kubocd", dir)
-		}
-	},
 }
 
 // ---------------------------------------------------------------------------- dumpOci
@@ -107,14 +99,22 @@ var dumpOciCmd = &cobra.Command{
 	Run: func(command *cobra.Command, args []string) {
 
 		err := func() error {
+			if ociParams.chart && ociParams.output == "" {
+				return fmt.Errorf("--output is required when --chart is specified")
+			}
 			imageRepo, imageTag, err := misc.DecodeImageUrl(args[0])
 			if err != nil {
 				return err
 			}
+			workDir, cleanupWorkDir, err := cmn.ResolveWorkDir(dumpParams.workDir)
+			if err != nil {
+				return err
+			}
+			defer cleanupWorkDir()
 			op := &oci.Operation{
 				AllowInsecureCredentials: ociParams.allowInsecureCredentials,
 				ArchiveLimits:            ociParams.archiveLimits,
-				WorkDir:                  dumpParams.workDir,
+				WorkDir:                  workDir,
 				ImageRepo:                imageRepo,
 				ImageTag:                 imageTag,
 				Insecure:                 ociParams.insecure,
@@ -125,7 +125,7 @@ var dumpOciCmd = &cobra.Command{
 			return oci.DumpOci(op)
 		}()
 		if err != nil {
-			_, _ = fmt.Fprintf(os.Stderr, "ERROR: %s\n", err)
+			cmn.PrintCLIError(err)
 			os.Exit(1)
 		}
 	},
@@ -134,9 +134,10 @@ var dumpOciCmd = &cobra.Command{
 // --------------------------------------------------------------------------- dump helmRepo
 
 var dumpHrParams struct {
-	archiveLimits *archiveio.Limits
-	output        string
-	chart         bool
+	allowInsecureCredentials bool
+	archiveLimits            *archiveio.Limits
+	output                   string
+	chart                    bool
 }
 
 func init() {
@@ -164,14 +165,20 @@ var dumpHrCmd = &cobra.Command{
 	Run: func(command *cobra.Command, args []string) {
 		err := func() error {
 			if dumpHrParams.chart && dumpHrParams.output == "" {
-				return fmt.Errorf("--output is required when --charts is specified")
+				return fmt.Errorf("--output is required when --chart is specified")
 			}
+			workDir, cleanupWorkDir, err := cmn.ResolveWorkDir(dumpParams.workDir)
+			if err != nil {
+				return err
+			}
+			defer cleanupWorkDir()
 			op := &helmrepo.Operation{
-				ArchiveLimits: dumpHrParams.archiveLimits,
-				WorkDir:       dumpParams.workDir,
-				RepoUrl:       args[0],
-				Output:        dumpHrParams.output,
-				Chart:         dumpHrParams.chart,
+				AllowInsecureCredentials: dumpHrParams.allowInsecureCredentials,
+				ArchiveLimits:            dumpHrParams.archiveLimits,
+				WorkDir:                  workDir,
+				RepoUrl:                  args[0],
+				Output:                   dumpHrParams.output,
+				Chart:                    dumpHrParams.chart,
 			}
 			if len(args) > 1 {
 				op.ChartName = args[1]
@@ -182,7 +189,7 @@ var dumpHrCmd = &cobra.Command{
 			return helmrepo.DumpHelmRepo(op)
 		}()
 		if err != nil {
-			_, _ = fmt.Fprintf(os.Stderr, "ERROR: %s\n", err)
+			cmn.PrintCLIError(err)
 			os.Exit(1)
 		}
 	},
@@ -236,7 +243,7 @@ var dumpPackageCmd = &cobra.Command{
 				dumpPackageParams.charts, output, dumpPackageParams.sourceOptions)
 		}()
 		if err != nil {
-			_, _ = fmt.Fprintf(os.Stderr, "ERROR: %s\n", err)
+			cmn.PrintCLIError(err)
 			os.Exit(1)
 		}
 
@@ -315,7 +322,7 @@ var dumpContextCmd = &cobra.Command{
 			return nil
 		}()
 		if err != nil {
-			_, _ = fmt.Fprintf(os.Stderr, "ERROR: %s\n", err.Error())
+			cmn.PrintCLIError(err)
 			os.Exit(1)
 		}
 	},
@@ -356,7 +363,7 @@ var dumpConfigCmd = &cobra.Command{
 			return nil
 		}()
 		if err != nil {
-			_, _ = fmt.Fprintf(os.Stderr, "ERROR: %s\n", err.Error())
+			cmn.PrintCLIError(err)
 			os.Exit(1)
 		}
 	},

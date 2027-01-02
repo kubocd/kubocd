@@ -41,137 +41,6 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 )
 
-// answeringDeletes answers the deletion of the ClusterConnection named with
-// err, without deleting it.
-func answeringDeletes(name string, err error) func(*ReleaseReconciler) {
-	return func(r *ReleaseReconciler) {
-		r.Client = interceptor.NewClient(r.Client.(client.WithWatch), interceptor.Funcs{
-			Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
-				if _, ok := obj.(*kv1alpha1.ClusterConnection); ok && obj.GetName() == name {
-					return err
-				}
-				return c.Delete(ctx, obj, opts...)
-			},
-		})
-	}
-}
-
-// refusingClusterConnectionLists refuses the lists of ClusterConnections, quoting the canary.
-func refusingClusterConnectionLists(r *ReleaseReconciler) {
-	r.Client = interceptor.NewClient(r.Client.(client.WithWatch), interceptor.Funcs{
-		List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
-			if _, ok := list.(*kv1alpha1.ClusterConnectionList); ok {
-				return apierrors.NewForbidden(schema.GroupResource{Group: kv1alpha1.GroupVersion.Group, Resource: "clusterconnections"}, "",
-					fmt.Errorf("denied by the policy %q", canaryPassword))
-			}
-			return c.List(ctx, list, opts...)
-		},
-	})
-}
-
-// deletingThenAnswering deletes the ClusterConnection named, then answers its deletion with err, as when another
-// client deleted it meanwhile.
-func deletingThenAnswering(name string, err error) func(*ReleaseReconciler) {
-	return func(r *ReleaseReconciler) {
-		r.Client = interceptor.NewClient(r.Client.(client.WithWatch), interceptor.Funcs{
-			Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
-				if _, ok := obj.(*kv1alpha1.ClusterConnection); ok && obj.GetName() == name {
-					if deleteErr := c.Delete(ctx, obj, opts...); deleteErr != nil {
-						return deleteErr
-					}
-					return err
-				}
-				return c.Delete(ctx, obj, opts...)
-			},
-		})
-	}
-}
-
-// clusterConnectionOf is an output ClusterConnection of the Release demo.
-func clusterConnectionOf(name string) *kv1alpha1.ClusterConnection {
-	return &kv1alpha1.ClusterConnection{
-		ObjectMeta: metav1.ObjectMeta{Name: name},
-		Spec: kv1alpha1.ClusterConnectionSpec{Contract: postgresContract,
-			ParentRelease: &kv1alpha1.ParentReleaseRef{Namespace: "apps", Name: "demo"}},
-	}
-}
-
-func TestTheFinalizerOfAReleaseStaysUntilItsClusterConnectionsAreDeleted(t *testing.T) {
-	forbidden := apierrors.NewForbidden(schema.GroupResource{Group: kv1alpha1.GroupVersion.Group, Resource: "clusterconnections"},
-		"kcd-apps-demo-a", fmt.Errorf("denied by the policy %q", canaryPassword))
-	notFound := apierrors.NewNotFound(schema.GroupResource{Group: kv1alpha1.GroupVersion.Group, Resource: "clusterconnections"},
-		"kcd-apps-demo-a")
-	cases := map[string]struct {
-		options   func(t *testing.T) []func(*ReleaseReconciler)
-		wantErr   string
-		finalizer bool
-		deleted   []string
-		left      []string
-	}{
-		"list refused": {func(t *testing.T) []func(*ReleaseReconciler) {
-			return []func(*ReleaseReconciler){withObjects(t, clusterConnectionOf("kcd-apps-demo-a")), refusingClusterConnectionLists}
-		}, "could not list the ClusterConnections of the Release: the API server answered Forbidden, " + objectWithheld, true, nil,
-			[]string{"kcd-apps-demo-a"}},
-		"first deletion refused": {func(t *testing.T) []func(*ReleaseReconciler) {
-			return []func(*ReleaseReconciler){withObjects(t, clusterConnectionOf("kcd-apps-demo-a"), clusterConnectionOf("kcd-apps-demo-b")),
-				answeringDeletes("kcd-apps-demo-a", forbidden)}
-		}, "could not delete the ClusterConnections of the Release: the API server answered Forbidden, " + objectWithheld, true,
-			[]string{"kcd-apps-demo-b"}, []string{"kcd-apps-demo-a"}},
-		"second deletion refused": {func(t *testing.T) []func(*ReleaseReconciler) {
-			return []func(*ReleaseReconciler){withObjects(t, clusterConnectionOf("kcd-apps-demo-a"), clusterConnectionOf("kcd-apps-demo-b")),
-				answeringDeletes("kcd-apps-demo-b", forbidden)}
-		}, "could not delete the ClusterConnections of the Release: the API server answered Forbidden, " + objectWithheld, true,
-			[]string{"kcd-apps-demo-a"}, []string{"kcd-apps-demo-b"}},
-		// A control: a ClusterConnection deleted meanwhile is not a failure.
-		"ClusterConnection already gone": {func(t *testing.T) []func(*ReleaseReconciler) {
-			return []func(*ReleaseReconciler){withObjects(t, clusterConnectionOf("kcd-apps-demo-a")),
-				deletingThenAnswering("kcd-apps-demo-a", notFound)}
-		}, "", false, nil, nil},
-	}
-	for name, c := range cases {
-		t.Run(name, func(t *testing.T) {
-			testbed := newReleaseTestbed(t, fmt.Sprintf(afterRenderPackage, "", ""), "", afterRenderContext,
-				append(c.options(t), deletingTheRelease(t))...)
-			got := testbed.reconcile(t)
-			for sink, text := range got.sinks() {
-				if strings.Contains(text, canaryPassword[:7]) {
-					t.Errorf("the %s quotes the answer:\n%s", sink, text)
-				}
-			}
-			if c.wantErr == "" && got.err != nil || c.wantErr != "" && (got.err == nil || got.err.Error() != c.wantErr) {
-				t.Fatalf("got the error %v, want %q", got.err, c.wantErr)
-			}
-			release := &kv1alpha1.Release{}
-			if err := testbed.client.Get(context.Background(), types.NamespacedName{Namespace: "apps", Name: "demo"}, release); err != nil {
-				t.Fatal(err)
-			}
-			if controllerutil.ContainsFinalizer(release, global.FinalizerName) != c.finalizer {
-				t.Fatalf("got the finalizers %q, want the one of KuboCD: %t", release.Finalizers, c.finalizer)
-			}
-			if c.wantErr != "" {
-				if release.Status.Phase != kv1alpha1.ReleasePhaseDeleting || release.Status.Message != c.wantErr {
-					t.Errorf("got status %s %q, want DELETING %q", release.Status.Phase, release.Status.Message, c.wantErr)
-				}
-				if !slices.ContainsFunc(got.events, func(e string) bool { return strings.Contains(e, "Warning DeletionError") }) {
-					t.Errorf("got events %q, want Warning DeletionError", got.events)
-				}
-			}
-			for _, clusterConnectionName := range c.deleted {
-				err := testbed.client.Get(context.Background(), types.NamespacedName{Name: clusterConnectionName}, &kv1alpha1.ClusterConnection{})
-				if !apierrors.IsNotFound(err) {
-					t.Errorf("%s: got %v, want it deleted", clusterConnectionName, err)
-				}
-			}
-			for _, clusterConnectionName := range c.left {
-				if err := testbed.client.Get(context.Background(), types.NamespacedName{Name: clusterConnectionName},
-					&kv1alpha1.ClusterConnection{}); err != nil {
-					t.Errorf("%s: got %v, want it still there", clusterConnectionName, err)
-				}
-			}
-		})
-	}
-}
-
 // A control: a folder that cannot be removed does not keep the finalizer.
 func TestTheFinalizerOfAReleaseGoesWhenOnlyItsFolderStays(t *testing.T) {
 	testbed := newReleaseTestbed(t, fmt.Sprintf(afterRenderPackage, "", ""), "", afterRenderContext, deletingTheRelease(t))
@@ -462,7 +331,7 @@ func TestReconcileDeleteWritesStatusOncePerPassAndReportsErrors(t *testing.T) {
 		},
 		"step 2 error writes status once and emits DeletionError event": {
 			options: func(t *testing.T) []func(*ReleaseReconciler) {
-				return []func(*ReleaseReconciler){refuseClaimList}
+				return []func(*ReleaseReconciler){withConnectionsGate, refuseClaimList}
 			},
 			wantUpdates:   1,
 			wantErr:       "could not list the Claims of the Release: the API server answered Forbidden, " + objectWithheld,
@@ -524,11 +393,9 @@ func TestPresentChildrenUsesFreshObjectWhenChildIsReplacedWithoutOwner(t *testin
 		ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "demo-api", UID: "conn-old"},
 		Spec:       kv1alpha1.ConnectionSpec{Contract: postgresContract},
 	})
-	cc := clusterConnectionOf("kcd-apps-demo-api")
-	cc.UID = "cc-old"
 
 	// Simulate real Kubernetes JSON decoding into the Get target: when a deleted child is replaced by an unowned
-	// object of the same name, OwnerReferences / ParentRelease are omitted from JSON and Go json.Unmarshal does not
+	// object of the same name, OwnerReferences are omitted from JSON and Go json.Unmarshal does not
 	// clear existing fields on a reused struct.
 	replaced := map[string]bool{}
 	replaceOnDeleteWithJSONGet := func(r *ReleaseReconciler) {
@@ -550,11 +417,6 @@ func TestPresentChildrenUsesFreshObjectWhenChildIsReplacedWithoutOwner(t *testin
 					replacement = &kv1alpha1.Connection{
 						ObjectMeta: metav1.ObjectMeta{Namespace: obj.GetNamespace(), Name: obj.GetName(), UID: "conn-foreign"},
 						Spec:       kv1alpha1.ConnectionSpec{Contract: postgresContract},
-					}
-				case *kv1alpha1.ClusterConnection:
-					replacement = &kv1alpha1.ClusterConnection{
-						ObjectMeta: metav1.ObjectMeta{Name: obj.GetName(), UID: "cc-foreign"},
-						Spec:       kv1alpha1.ClusterConnectionSpec{Contract: postgresContract},
 					}
 				case *sourcev1.HelmRepository:
 					replacement = &sourcev1.HelmRepository{
@@ -579,9 +441,6 @@ func TestPresentChildrenUsesFreshObjectWhenChildIsReplacedWithoutOwner(t *testin
 					t.Errorf("presentChildren passed a dirty %T to Get (name=%q uid=%q owners=%d)",
 						obj, obj.GetName(), obj.GetUID(), len(obj.GetOwnerReferences()))
 				}
-				if ccObj, ok := obj.(*kv1alpha1.ClusterConnection); ok && ccObj.Spec.ParentRelease != nil {
-					t.Errorf("presentChildren passed a dirty ClusterConnection to Get (parentRelease=%+v)", ccObj.Spec.ParentRelease)
-				}
 				tmp := newEmptyObject(obj)
 				if err := c.Get(ctx, key, tmp, opts...); err != nil {
 					return err
@@ -596,7 +455,7 @@ func TestPresentChildrenUsesFreshObjectWhenChildIsReplacedWithoutOwner(t *testin
 	}
 
 	testbed := newReleaseTestbed(t, fmt.Sprintf(afterRenderPackage, "", ""), "", afterRenderContext,
-		withObjects(t, claim, conn, cc), deletingTheRelease(t), replaceOnDeleteWithJSONGet)
+		withObjects(t, claim, conn), deletingTheRelease(t), replaceOnDeleteWithJSONGet)
 	got := testbed.reconcile(t)
 	if got.err != nil || got.result.RequeueAfter != 0 {
 		t.Fatalf("got result %v and error %v, want immediate completion once owned children are replaced by foreign ones",
@@ -604,42 +463,6 @@ func TestPresentChildrenUsesFreshObjectWhenChildIsReplacedWithoutOwner(t *testin
 	}
 	if controllerutil.ContainsFinalizer(testbed.release(t), global.FinalizerName) {
 		t.Fatal("finalizer stayed because presentChildren mistook unowned replacements for controlled children")
-	}
-}
-
-func TestDeleteOtherChildrenListsClusterConnectionsOncePerPass(t *testing.T) {
-	for name, finalizers := range map[string][]string{
-		"deleted immediately": nil,
-		"held by finalizer":   {uninstallFinalizer},
-	} {
-		t.Run(name, func(t *testing.T) {
-			cc := clusterConnectionOf("kcd-apps-demo-a")
-			cc.Finalizers = finalizers
-			ccLists := 0
-			countCCLists := func(r *ReleaseReconciler) {
-				r.Client = interceptor.NewClient(r.Client.(client.WithWatch), interceptor.Funcs{
-					List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
-						if _, ok := list.(*kv1alpha1.ClusterConnectionList); ok {
-							ccLists++
-						}
-						return c.List(ctx, list, opts...)
-					},
-				})
-			}
-			testbed := newReleaseTestbed(t, fmt.Sprintf(afterRenderPackage, "", ""), "", afterRenderContext,
-				withObjects(t, cc), deletingTheRelease(t), countCCLists)
-			got := testbed.reconcile(t)
-			if got.err != nil {
-				t.Fatalf("got error %v, want none", got.err)
-			}
-			if ccLists != 1 {
-				t.Fatalf("got %d ClusterConnection List calls in one pass, want 1", ccLists)
-			}
-			wantRequeue := len(finalizers) > 0
-			if (got.result.RequeueAfter != 0) != wantRequeue {
-				t.Fatalf("got RequeueAfter=%s, want requeue=%t", got.result.RequeueAfter, wantRequeue)
-			}
-		})
 	}
 }
 
@@ -659,4 +482,57 @@ func TestRemovingTheFinalizerOfAnAlreadyGoneReleaseSucceeds(t *testing.T) {
 	if got := testbed.reconcile(t); got.err != nil {
 		t.Fatalf("got %v, want NotFound on finalizer removal treated as done", got.err)
 	}
+}
+
+func TestTheHelmReleasesOfRemovedModulesAreDeletedInOrder(t *testing.T) {
+	foreign := childHelmRelease("demo-foreign")
+	foreign.OwnerReferences = nil
+	testbed := newReleaseTestbed(t, fmt.Sprintf(afterRenderPackage, "", ""), "", afterRenderContext,
+		withObjects(t, readyHelmRelease(), childHelmRelease("demo-ui", "demo-old", "demo-main"), childHelmRelease("demo-old"), foreign))
+	expectWaiting := func(step string, message string) {
+		t.Helper()
+		got := testbed.reconcile(t)
+		if got.err != nil || got.result.RequeueAfter != DeletionRequeueDelay {
+			t.Fatalf("%s: got %v and the error %v, want a requeue after %s", step, got.result, got.err, DeletionRequeueDelay)
+		}
+		status := testbed.release(t).Status
+		if status.Phase != kv1alpha1.ReleasePhaseWaitHelmReleases || status.Message != message {
+			t.Errorf("%s: got the status %s %q, want WAIT_HREL %q", step, status.Phase, status.Message, message)
+		}
+	}
+
+	expectWaiting("first pass", "Waiting for the deletion of the HelmReleases demo-old, demo-ui")
+	testbed.expectHelmReleases(t, "first pass", map[string]string{"demo-ui": "deleting", "demo-old": "present", "demo-main": "present"})
+
+	testbed.endUninstall(t, "demo-ui")
+	expectWaiting("demo-ui gone", "Waiting for the deletion of the HelmReleases demo-old")
+	testbed.expectHelmReleases(t, "demo-ui gone", map[string]string{"demo-old": "deleting", "demo-main": "present"})
+
+	testbed.endUninstall(t, "demo-old")
+	if got := testbed.reconcile(t); got.err != nil {
+		t.Fatalf("last pass: got the error %v", got.err)
+	}
+	if phase := testbed.release(t).Status.Phase; phase != kv1alpha1.ReleasePhaseReady {
+		t.Errorf("last pass: got the phase %s, want READY", phase)
+	}
+	testbed.expectHelmReleases(t, "last pass", map[string]string{"demo-old": "gone", "demo-main": "present", "demo-foreign": "present"})
+}
+
+func TestASuspendedReleaseKeepsTheHelmReleasesOfRemovedModules(t *testing.T) {
+	suspended := func(r *ReleaseReconciler) {
+		release := &kv1alpha1.Release{}
+		if err := r.Get(context.Background(), types.NamespacedName{Namespace: "apps", Name: "demo"}, release); err != nil {
+			t.Fatal(err)
+		}
+		release.Spec.Suspended = true
+		if err := r.Update(context.Background(), release); err != nil {
+			t.Fatal(err)
+		}
+	}
+	testbed := newReleaseTestbed(t, fmt.Sprintf(afterRenderPackage, "", ""), "", afterRenderContext,
+		withObjects(t, readyHelmRelease(), childHelmRelease("demo-old")), suspended)
+	if got := testbed.reconcile(t); got.err != nil {
+		t.Fatal(got.err)
+	}
+	testbed.expectHelmReleases(t, "suspended", map[string]string{"demo-old": "present"})
 }

@@ -40,7 +40,7 @@ func OpenRootedDir(name string) (RootedDir, error) {
 	if err != nil {
 		return RootedDir{}, err
 	}
-	if err := os.MkdirAll(abs, 0755); err != nil {
+	if err := os.MkdirAll(abs, 0o700); err != nil {
 		return RootedDir{}, err
 	}
 	root, err := os.OpenRoot(abs)
@@ -174,7 +174,7 @@ func (d RootedDir) OpenRegular(name string) (*os.File, error) {
 }
 
 func (d RootedDir) Create(name string) (*os.File, error) {
-	return d.openFile(name, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0666)
+	return d.openFile(name, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0o600)
 }
 
 func (d RootedDir) openFile(name string, flags int, mode fs.FileMode) (*os.File, error) {
@@ -202,9 +202,9 @@ func (d RootedDir) WriteFile(name string, data []byte, mode fs.FileMode) (err er
 	return err
 }
 
-// AppendFile appends data to a regular file within the directory, creating it with mode 0644 if needed.
+// AppendFile appends data to a regular file within the directory, creating it with mode 0600 if needed.
 func (d RootedDir) AppendFile(name string, data []byte) (err error) {
-	f, err := d.openFile(name, os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0644)
+	f, err := d.openFile(name, os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0o600)
 	if err != nil {
 		return err
 	}
@@ -266,6 +266,10 @@ func PrepareOutput(output, name string) (RootedDir, string, error) {
 	}
 	if output == "" {
 		return parent, "", nil
+	}
+	if err := ValidateSafeOutputDirName(name); err != nil {
+		_ = parent.Root.Close()
+		return RootedDir{}, "", fmt.Errorf("invalid output name: must stay a single segment within its trusted parent: %w", err)
 	}
 	child, err := PrepareDir(parent, name)
 	if err != nil {

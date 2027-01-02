@@ -55,6 +55,12 @@ const (
 	verifyMirrorTag           = "4.5.6"
 	verifyOperation           = "extract"
 	verifyRollbackFailure     = "rollback did not restore redirect verification behavior"
+	verifyTenantCA            = "tenant-ca"
+	verifyTenantProxy         = "tenant-proxy"
+	verifyDemoRepo            = "quay.io/kubocd/demo"
+	verifyTag010              = "0.1.0"
+	verifyApprovedGHCR        = "ghcr.io/approved/"
+	verifyHoldFinalizer       = "test.kubocd.io/hold"
 )
 
 // verificationOf gives each source distinct verification keys and identities.
@@ -124,8 +130,8 @@ func TestPopulateOciRepositoryVerifyPrecedence(t *testing.T) {
 						if variant == "configured addons" {
 							redirect.OciAddOn = verificationAddons("redirect")
 							redirect.Provider = "gcp"
-							redirect.Interval = metav1.Duration{Duration: 11 * time.Minute}
-							redirect.Timeout = &metav1.Duration{Duration: 2 * time.Minute}
+							redirect.Interval = kv1alpha1.NewDuration(11 * time.Minute)
+							redirect.Timeout = new(kv1alpha1.NewDuration(2 * time.Minute))
 						}
 						redirect.Verify = nil
 						if redirectVerify {
@@ -151,7 +157,11 @@ func TestPopulateOciRepositoryVerifyPrecedence(t *testing.T) {
 						original := expectedVerificationSpec(pkg.Repository, pkg.Tag, pkg.OciAddOn, pkg.Interval.MetaV1(), pkg.Timeout.MetaV1Ptr())
 						want := original
 						if matched {
-							want = expectedVerificationSpec(repository, tag, redirect.OciAddOn, redirect.Interval, redirect.Timeout)
+							wantInterval := redirect.Interval.MetaV1()
+							if wantInterval.Duration <= 0 {
+								wantInterval = pkg.Interval.MetaV1()
+							}
+							want = expectedVerificationSpec(repository, tag, redirect.OciAddOn, wantInterval, redirect.Timeout.MetaV1Ptr())
 							if want.Verify == nil && !rollback {
 								want.Verify = pkg.Verify
 							}
@@ -717,7 +727,11 @@ func TestReleaseInsecureSourceRollback(t *testing.T) {
 						want := expectedVerificationSpec(pkg.Repository, pkg.Tag, pkg.OciAddOn, pkg.Interval.MetaV1(), pkg.Timeout.MetaV1Ptr())
 						if route != verifyNoRedirect {
 							redirect := spec.PackageRedirects[0]
-							want = expectedVerificationSpec(verifyMirrorRepository, verifyMirrorTag, redirect.OciAddOn, redirect.Interval, redirect.Timeout)
+							wantInterval := redirect.Interval.MetaV1()
+							if wantInterval.Duration <= 0 {
+								wantInterval = pkg.Interval.MetaV1()
+							}
+							want = expectedVerificationSpec(verifyMirrorRepository, verifyMirrorTag, redirect.OciAddOn, wantInterval, redirect.Timeout.MetaV1Ptr())
 							if !verifyDrop {
 								want.Verify = pkg.Verify
 							}
@@ -766,4 +780,621 @@ func TestOCIRepositoryAPIFailuresRemainRetryable(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestExecutionIdentityPopulateOciRepositoryProviderPolicy(t *testing.T) {
+	const (
+		execID            = "kubocd-deployer"
+		tenantPullSA      = "tenant-pull-sa"
+		tenantRegCred     = "tenant-regcred"
+		providerPolicyMsg = "Release.spec.package.provider must be empty or 'generic' without a matching packageRedirect when executionIdentity is set"
+	)
+
+	t.Run("rejects invalid ExecutionIdentity before touching destination", func(t *testing.T) {
+		rel := verificationRelease()
+		rel.Spec.Package.Insecure = false
+		rel.Spec.Package.Provider = sourcev1.GenericOCIProvider
+		dest := &sourcev1.OCIRepository{}
+		before := dest.DeepCopy()
+		err := PopulateOciRepository(dest, rel, global.PackageContentMediaType, verifyOperation, configstore.New(),
+			OCIRepositoryOptions{ExecutionIdentity: "INVALID_SA"})
+		if err == nil {
+			t.Fatal("expected invalid ExecutionIdentity to fail")
+		}
+		if !reflect.DeepEqual(dest, before) {
+			t.Fatal("failed PopulateOciRepository mutated destination")
+		}
+	})
+
+	t.Run("allows empty and generic provider with serviceAccountName and secretRefs open", func(t *testing.T) {
+		for _, provider := range []string{"", sourcev1.GenericOCIProvider} {
+			rel := verificationRelease()
+			rel.Spec.Package.Insecure = false
+			rel.Spec.Package.Provider = provider
+			rel.Spec.Package.ServiceAccountName = tenantPullSA
+			rel.Spec.Package.SecretRef = &fluxmeta.LocalObjectReference{Name: tenantRegCred}
+			rel.Spec.Package.CertSecretRef = &fluxmeta.LocalObjectReference{Name: verifyTenantCA}
+			rel.Spec.Package.ProxySecretRef = &fluxmeta.LocalObjectReference{Name: verifyTenantProxy}
+
+			dest := &sourcev1.OCIRepository{}
+			err := PopulateOciRepository(dest, rel, global.PackageContentMediaType, verifyOperation, configstore.New(),
+				OCIRepositoryOptions{ExecutionIdentity: execID})
+			if err != nil {
+				t.Fatalf("provider %q rejected unexpectedly: %v", provider, err)
+			}
+			if dest.Spec.Provider != provider {
+				t.Fatalf("provider = %q, want %q", dest.Spec.Provider, provider)
+			}
+			if dest.Spec.ServiceAccountName != tenantPullSA {
+				t.Fatalf("serviceAccountName = %q, want %s", dest.Spec.ServiceAccountName, tenantPullSA)
+			}
+			if dest.Spec.SecretRef == nil || dest.Spec.SecretRef.Name != tenantRegCred ||
+				dest.Spec.CertSecretRef == nil || dest.Spec.CertSecretRef.Name != verifyTenantCA ||
+				dest.Spec.ProxySecretRef == nil || dest.Spec.ProxySecretRef.Name != verifyTenantProxy {
+				t.Fatalf("expected secret references to remain open under generic/empty provider, got %+v", dest.Spec)
+			}
+		}
+	})
+
+	t.Run("rejects unredirected cloud providers and allows cloud providers only via segment-bounded packageRedirect", func(t *testing.T) {
+		for _, cloudProvider := range []string{sourcev1.AmazonOCIProvider, sourcev1.GoogleOCIProvider, sourcev1.AzureOCIProvider} {
+			t.Run(cloudProvider, func(t *testing.T) {
+				relDirect := verificationRelease()
+				relDirect.Spec.Package.Insecure = false
+				relDirect.Spec.Package.Repository = "ghcr.io/okdp/pkg"
+				relDirect.Spec.Package.Tag = verifySourceTag
+				relDirect.Spec.Package.Provider = cloudProvider
+				dest := &sourcev1.OCIRepository{Spec: sourcev1.OCIRepositorySpec{URL: "oci://untouched.example/pkg"}}
+				before := dest.DeepCopy()
+				err := PopulateOciRepository(dest, relDirect, global.PackageContentMediaType, verifyOperation, configstore.New(),
+					OCIRepositoryOptions{ExecutionIdentity: execID})
+				if !errors.Is(err, errReleaseProviderNotAllowed) || err.Error() != providerPolicyMsg {
+					t.Fatalf("direct provider %q: got err=%v, want errReleaseProviderNotAllowed", cloudProvider, err)
+				}
+				if !reflect.DeepEqual(dest, before) {
+					t.Fatal("refused direct cloud provider mutated destination")
+				}
+
+				store := storeOf(t, kv1alpha1.ConfigSpec{
+					PackageRedirects: []*kv1alpha1.PackageRedirectSpec{{
+						OldPrefix: "ghcr.io/okdp",
+						NewPrefix: "mirror.cloud.internal/okdp",
+						OciAddOn: kv1alpha1.OciAddOn{
+							Provider: cloudProvider,
+						},
+						Interval: kv1alpha1.NewDuration(5 * time.Minute),
+					}},
+				})
+				for _, allowedRepo := range []string{"ghcr.io/okdp/pkg", "ghcr.io/okdp"} {
+					relAllowed := relDirect.DeepCopy()
+					relAllowed.Spec.Package.Repository = allowedRepo
+					redirected := &sourcev1.OCIRepository{}
+					if err := PopulateOciRepository(redirected, relAllowed, global.PackageContentMediaType, verifyOperation, store,
+						OCIRepositoryOptions{ExecutionIdentity: execID}); err != nil {
+						t.Fatalf("redirected repo %q with provider %q rejected: %v", allowedRepo, cloudProvider, err)
+					}
+					if redirected.Spec.Provider != cloudProvider {
+						t.Fatalf("redirected provider = %q, want %q", redirected.Spec.Provider, cloudProvider)
+					}
+				}
+
+				relLookAlike := relDirect.DeepCopy()
+				relLookAlike.Spec.Package.Repository = "ghcr.io/okdp-evil/pkg"
+				err = PopulateOciRepository(&sourcev1.OCIRepository{}, relLookAlike, global.PackageContentMediaType, verifyOperation, store,
+					OCIRepositoryOptions{ExecutionIdentity: execID})
+				if !errors.Is(err, errReleaseProviderNotAllowed) {
+					t.Fatalf("look-alike repo ghcr.io/okdp-evil/pkg bypassed segment-bounded redirect: err=%v", err)
+				}
+			})
+		}
+	})
+}
+
+func TestExecutionIdentityHandleOciRepositorySuspendAndRecovery(t *testing.T) {
+	const (
+		execID               = "kubocd-deployer"
+		providerPolicyReason = "ReleaseProviderNotAllowed"
+	)
+	rel := verificationRelease()
+	rel.Spec.Package.Insecure = false
+	rel.Spec.Package.Suspend = false
+	rel.Spec.Package.Provider = sourcev1.AmazonOCIProvider
+	rel.Spec.Package.ServiceAccountName = "pull-sa"
+	rel.Spec.Package.SecretRef = &fluxmeta.LocalObjectReference{Name: "pull-regcred"}
+
+	r, op := verificationTestbed(t, rel, configstore.New(), OCIRepositoryOptions{ExecutionIdentity: execID})
+
+	// 1. Create path refuses cloud provider fatally without creating OCIRepository.
+	src, wait, rerr := r.handleOciRepository(op)
+	if rerr == nil || !rerr.IsFatal() || rerr.GetEventReason() != providerPolicyReason || !errors.Is(rerr.GetBaseError(), errReleaseProviderNotAllowed) {
+		t.Fatalf("create refusal: got (%v, %q, %v), want fatal %s", src, wait, rerr, providerPolicyReason)
+	}
+	list := &sourcev1.OCIRepositoryList{}
+	if err := r.List(op.ctx, list); err != nil {
+		t.Fatal(err)
+	}
+	if len(list.Items) != 0 {
+		t.Fatalf("refused create wrote %d OCIRepository objects", len(list.Items))
+	}
+
+	// 2. Switching Release to generic allows creation with Suspend=false.
+	op.release.Spec.Package.Provider = sourcev1.GenericOCIProvider
+	_, wait, rerr = r.handleOciRepository(op)
+	if rerr != nil || wait != waitOciRepository {
+		t.Fatalf("generic create failed: wait=%q err=%v", wait, rerr)
+	}
+	created := fetchedVerificationSource(t, r, op)
+	if created.Spec.Suspend || created.Spec.Provider != sourcev1.GenericOCIProvider {
+		t.Fatalf("created OCIRepository unexpected spec: suspend=%t provider=%q", created.Spec.Suspend, created.Spec.Provider)
+	}
+
+	// 3. Mutating Release to provider=gcp suspends existing owned OCIRepository and returns fatal ReleaseProviderNotAllowed.
+	op.release.Spec.Package.Provider = sourcev1.GoogleOCIProvider
+	_, _, rerr = r.handleOciRepository(op)
+	if rerr == nil || !rerr.IsFatal() || rerr.GetEventReason() != providerPolicyReason || !errors.Is(rerr.GetBaseError(), errReleaseProviderNotAllowed) {
+		t.Fatalf("patch refusal: got %v, want fatal %s", rerr, providerPolicyReason)
+	}
+	suspended := fetchedVerificationSource(t, r, op)
+	if !suspended.Spec.Suspend {
+		t.Fatal("expected existing owned OCIRepository to be suspended when provider changed to gcp")
+	}
+	if suspended.Spec.Provider != sourcev1.GenericOCIProvider {
+		t.Fatalf("expected disallowed provider not to be applied on suspended OCIRepository, got %q", suspended.Spec.Provider)
+	}
+
+	// 4. Fixing Release back to generic cleanly unsuspends the existing OCIRepository.
+	op.release.Spec.Package.Provider = sourcev1.GenericOCIProvider
+	_, wait, rerr = r.handleOciRepository(op)
+	if rerr != nil || wait != waitOciRepository {
+		t.Fatalf("recovery patch to generic failed: wait=%q err=%v", wait, rerr)
+	}
+	recovered := fetchedVerificationSource(t, r, op)
+	if recovered.Spec.Suspend {
+		t.Fatal("expected OCIRepository to unsuspend cleanly once fixed back to generic")
+	}
+	if recovered.Spec.Provider != sourcev1.GenericOCIProvider {
+		t.Fatalf("recovered provider = %q, want generic", recovered.Spec.Provider)
+	}
+
+	// 5. Revoking a cloud packageRedirect on a Release that also carries insecure=true still suspends
+	// the pre-existing cloud OCIRepository (errReleaseInsecureSource must not short-circuit Suspend).
+	redirectStore := storeOf(t, kv1alpha1.ConfigSpec{
+		PackageRedirects: []*kv1alpha1.PackageRedirectSpec{{
+			OldPrefix: verifySourceRepository,
+			NewPrefix: verifyMirrorRepository,
+			OciAddOn:  kv1alpha1.OciAddOn{Provider: sourcev1.AmazonOCIProvider},
+			Interval:  kv1alpha1.NewDuration(5 * time.Minute),
+		}},
+	})
+	r.ConfigStore = redirectStore
+	op.release.Spec.Package.Insecure = true
+	op.release.Spec.Package.Provider = sourcev1.GenericOCIProvider
+	if _, wait, rerr = r.handleOciRepository(op); rerr != nil || wait != waitOciRepository {
+		t.Fatalf("redirected cloud create/patch failed: wait=%q err=%v", wait, rerr)
+	}
+	cloudSrc := fetchedVerificationSource(t, r, op)
+	if cloudSrc.Spec.Provider != sourcev1.AmazonOCIProvider || cloudSrc.Spec.Suspend || cloudSrc.Spec.Insecure {
+		t.Fatalf("unexpected redirected cloud OCIRepository spec: %+v", cloudSrc.Spec)
+	}
+	// Revoke the redirect while Release still has insecure=true:
+	r.ConfigStore = configstore.New()
+	_, _, rerr = r.handleOciRepository(op)
+	if rerr == nil || !rerr.IsFatal() || rerr.GetEventReason() != "ReleaseInsecureSource" {
+		t.Fatalf("expected fatal ReleaseInsecureSource on redirect revocation, got %v", rerr)
+	}
+	revokedSrc := fetchedVerificationSource(t, r, op)
+	if !revokedSrc.Spec.Suspend {
+		t.Fatal("expected existing cloud-provider OCIRepository to be suspended upon redirect revocation even when Release has insecure=true")
+	}
+}
+
+func TestPopulateOciRepositoryNormalizationAndRedirect(t *testing.T) {
+	t.Run("unconditional source and tag validation rejects malformed inputs before redirect", func(t *testing.T) {
+		store := storeOf(t, kv1alpha1.ConfigSpec{
+			PackageRedirects: []*kv1alpha1.PackageRedirectSpec{{
+				OldPrefix: "",
+				NewPrefix: "mirror.internal/",
+			}},
+		})
+		for _, tc := range []struct {
+			name, repo, tag string
+		}{
+			{"scheme in repo", "oci://" + verifyDemoRepo, verifyTag010},
+			{"traversal in repo", "quay.io/kubocd/../evil", verifyTag010},
+			{"empty repo", "", verifyTag010},
+			{"empty tag", verifyDemoRepo, ""},
+			{"newline in tag", verifyDemoRepo, "0.1.0\nbad"},
+			{"colon in tag", verifyDemoRepo, "0.1.0:evil"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				rel := verificationRelease()
+				rel.Spec.Package.Insecure = false
+				rel.Spec.Package.Repository = tc.repo
+				rel.Spec.Package.Tag = tc.tag
+				dest := &sourcev1.OCIRepository{Spec: sourcev1.OCIRepositorySpec{URL: "oci://untouched.example/pkg"}}
+				before := dest.DeepCopy()
+				if err := PopulateOciRepository(dest, rel, global.PackageContentMediaType, verifyOperation, store, OCIRepositoryOptions{}); err == nil {
+					t.Fatalf("expected error for repo=%q tag=%q, got nil", tc.repo, tc.tag)
+				}
+				if !reflect.DeepEqual(dest, before) {
+					t.Fatal("failed PopulateOciRepository mutated destination")
+				}
+			})
+		}
+	})
+
+	t.Run("uppercase host normalizes before redirect and redirect digest pin is preserved", func(t *testing.T) {
+		const digest = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+		store := storeOf(t, kv1alpha1.ConfigSpec{
+			AllowedPackageSources: []string{"mirror.internal/kubocd/", "ghcr.io/kubocd/"},
+			PackageRedirects: []*kv1alpha1.PackageRedirectSpec{
+				{
+					OldPrefix: "quay.io/kubocd/demo:1.0.0",
+					NewPrefix: "MIRROR.INTERNAL/kubocd/demo@" + digest,
+				},
+				{
+					OldPrefix: "ghcr.io/kubocd/",
+					NewPrefix: "",
+					OciAddOn:  kv1alpha1.OciAddOn{Verify: verificationOf("platform-cosign")},
+				},
+			},
+		})
+		opts := OCIRepositoryOptions{RestrictPackageSources: true}
+
+		relDigest := verificationRelease()
+		relDigest.Spec.Package.Insecure = false
+		relDigest.Spec.Package.Repository = "QUAY.IO/kubocd/demo"
+		relDigest.Spec.Package.Tag = testPkgTag
+		relDigest.Spec.Package.Interval = kv1alpha1.NewDuration(5 * time.Minute)
+		dest := &sourcev1.OCIRepository{}
+		if err := PopulateOciRepository(dest, relDigest, global.PackageContentMediaType, verifyOperation, store, opts); err != nil {
+			t.Fatalf("digest redirect failed: %v", err)
+		}
+		if dest.Spec.URL != "oci://mirror.internal/kubocd/demo" || dest.Spec.Reference == nil || dest.Spec.Reference.Digest != digest || dest.Spec.Reference.Tag != "" {
+			t.Fatalf("unexpected digest redirect spec: url=%q ref=%+v", dest.Spec.URL, dest.Spec.Reference)
+		}
+		if dest.Spec.Interval.Duration != 5*time.Minute {
+			t.Fatalf("redirect with zero interval should fall back to Release interval 5m, got %v", dest.Spec.Interval.Duration)
+		}
+
+		relAddOn := verificationRelease()
+		relAddOn.Spec.Package.Insecure = false
+		relAddOn.Spec.Package.Repository = "GHCR.IO/kubocd/MyPkg"
+		relAddOn.Spec.Package.Tag = "v1.0-RC1"
+		relAddOn.Spec.Package.Interval = kv1alpha1.NewDuration(0)
+		dest2 := &sourcev1.OCIRepository{}
+		if err := PopulateOciRepository(dest2, relAddOn, global.PackageContentMediaType, verifyOperation, store, opts); err != nil {
+			t.Fatalf("addons-only redirect with uppercase host failed: %v", err)
+		}
+		if dest2.Spec.URL != "oci://ghcr.io/kubocd/MyPkg" || dest2.Spec.Reference.Tag != "v1.0-RC1" {
+			t.Fatalf("unexpected addons-only spec: url=%q ref=%+v", dest2.Spec.URL, dest2.Spec.Reference)
+		}
+		if dest2.Spec.Interval.Duration != MinReconcileInterval {
+			t.Fatalf("zero redirect + zero Release interval should clamp to %v, got %v", MinReconcileInterval, dest2.Spec.Interval.Duration)
+		}
+	})
+
+	t.Run("redirect interval clamps short positive values and honors valid positive values", func(t *testing.T) {
+		for _, tc := range []struct {
+			redirectInterval time.Duration
+			releaseInterval  time.Duration
+			want             time.Duration
+		}{
+			{0, 8 * time.Minute, 8 * time.Minute},
+			{0, 1 * time.Millisecond, MinReconcileInterval},
+			{1 * time.Millisecond, 8 * time.Minute, MinReconcileInterval},
+			{12 * time.Minute, 8 * time.Minute, 12 * time.Minute},
+		} {
+			store := storeOf(t, kv1alpha1.ConfigSpec{
+				PackageRedirects: []*kv1alpha1.PackageRedirectSpec{{
+					OldPrefix: verifySourceRepository,
+					NewPrefix: verifyMirrorRepository,
+					Interval:  kv1alpha1.NewDuration(tc.redirectInterval),
+				}},
+			})
+			rel := verificationRelease()
+			rel.Spec.Package.Interval = kv1alpha1.NewDuration(tc.releaseInterval)
+			dest := &sourcev1.OCIRepository{}
+			if err := PopulateOciRepository(dest, rel, global.PackageContentMediaType, verifyOperation, store, OCIRepositoryOptions{}); err != nil {
+				t.Fatalf("PopulateOciRepository failed: %v", err)
+			}
+			if dest.Spec.Interval.Duration != tc.want {
+				t.Fatalf("redirect=%v release=%v: got interval=%v, want %v", tc.redirectInterval, tc.releaseInterval, dest.Spec.Interval.Duration, tc.want)
+			}
+		}
+	})
+}
+
+func TestPopulateOciRepositoryMITMAndTerminatingGuards(t *testing.T) {
+	t.Run("MITM guard blocks unredirected certSecretRef and proxySecretRef under RestrictPackageSources and sanitizes existing OCIRepository", func(t *testing.T) {
+		store := storeOf(t, kv1alpha1.ConfigSpec{
+			AllowedPackageSources: []string{verifyApprovedGHCR},
+			PackageRedirects: []*kv1alpha1.PackageRedirectSpec{{
+				OldPrefix: "public.example/apps/",
+				NewPrefix: verifyApprovedGHCR,
+				OciAddOn: kv1alpha1.OciAddOn{
+					CertSecretRef:  &fluxmeta.LocalObjectReference{Name: "platform-ca"},
+					ProxySecretRef: &fluxmeta.LocalObjectReference{Name: "platform-proxy"},
+				},
+			}},
+		})
+		opts := OCIRepositoryOptions{RestrictPackageSources: true}
+
+		// Redirected Release uses platform cert/proxy secrets cleanly.
+		relRedir := verificationRelease()
+		relRedir.Spec.Package.Insecure = false
+		relRedir.Spec.Package.Repository = "public.example/apps/demo"
+		relRedir.Spec.Package.CertSecretRef = &fluxmeta.LocalObjectReference{Name: "tenant-mitm-ca"}
+		relRedir.Spec.Package.ProxySecretRef = &fluxmeta.LocalObjectReference{Name: "tenant-mitm-proxy"}
+		destRedir := &sourcev1.OCIRepository{}
+		if err := PopulateOciRepository(destRedir, relRedir, global.PackageContentMediaType, verifyOperation, store, opts); err != nil {
+			t.Fatalf("redirected cert/proxy should succeed: %v", err)
+		}
+		if destRedir.Spec.CertSecretRef.Name != "platform-ca" || destRedir.Spec.ProxySecretRef.Name != "platform-proxy" {
+			t.Fatalf("redirect did not replace tenant transport refs: %+v", destRedir.Spec)
+		}
+
+		// Unredirected Release with certSecretRef or proxySecretRef fails closed and sanitizes existing owned OCIRepository.
+		for _, field := range []string{"cert", "proxy"} {
+			relDirect := verificationRelease()
+			relDirect.Spec.Package.Insecure = false
+			relDirect.Spec.Package.Repository = "ghcr.io/approved/demo"
+			relDirect.Spec.Package.CertSecretRef = nil
+			relDirect.Spec.Package.ProxySecretRef = nil
+			if field == "cert" {
+				relDirect.Spec.Package.CertSecretRef = &fluxmeta.LocalObjectReference{Name: verifyTenantCA}
+			} else {
+				relDirect.Spec.Package.ProxySecretRef = &fluxmeta.LocalObjectReference{Name: verifyTenantProxy}
+			}
+			r, op := verificationTestbed(t, relDirect, store, opts)
+			existing := &sourcev1.OCIRepository{
+				ObjectMeta: metav1.ObjectMeta{Name: op.ociRepositoryName, Namespace: relDirect.Namespace, UID: "existing-oci-uid"},
+				Spec: sourcev1.OCIRepositorySpec{
+					URL:            "oci://" + verifyApprovedGHCR + "demo",
+					CertSecretRef:  &fluxmeta.LocalObjectReference{Name: verifyTenantCA},
+					ProxySecretRef: &fluxmeta.LocalObjectReference{Name: verifyTenantProxy},
+					Suspend:        false,
+				},
+			}
+			if err := ctrl.SetControllerReference(relDirect, existing, r.Scheme()); err != nil {
+				t.Fatal(err)
+			}
+			if err := r.Create(op.ctx, existing); err != nil {
+				t.Fatal(err)
+			}
+
+			_, _, rerr := r.handleOciRepository(op)
+			if rerr == nil || !rerr.IsFatal() || rerr.GetEventReason() != "ReleaseCustomTransportNotAllowed" ||
+				!errors.Is(rerr.GetBaseError(), errReleaseCustomTransportNotAllowed) {
+				t.Fatalf("%s: expected fatal ReleaseCustomTransportNotAllowed, got %v", field, rerr)
+			}
+			after := fetchedVerificationSource(t, r, op)
+			if !after.Spec.Suspend || after.Spec.CertSecretRef != nil || after.Spec.ProxySecretRef != nil {
+				t.Fatalf("%s: expected existing OCIRepository suspended with cert/proxy cleared, got %+v", field, after.Spec)
+			}
+		}
+
+		// Invalid Release source while existing OCIRepository has disallowed URL and transport still suspends/clears existing.
+		relInvalid := verificationRelease()
+		relInvalid.Spec.Package.Insecure = false
+		relInvalid.Spec.Package.Repository = "oci://invalid/repo"
+		r, op := verificationTestbed(t, relInvalid, store, opts)
+		existing := &sourcev1.OCIRepository{
+			ObjectMeta: metav1.ObjectMeta{Name: op.ociRepositoryName, Namespace: relInvalid.Namespace, UID: "existing-invalid-uid"},
+			Spec: sourcev1.OCIRepositorySpec{
+				URL:           "oci://evil.example/pkg",
+				CertSecretRef: &fluxmeta.LocalObjectReference{Name: verifyTenantCA},
+				Insecure:      true,
+				Suspend:       false,
+			},
+		}
+		if err := ctrl.SetControllerReference(relInvalid, existing, r.Scheme()); err != nil {
+			t.Fatal(err)
+		}
+		if err := r.Create(op.ctx, existing); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, rerr := r.handleOciRepository(op); rerr == nil {
+			t.Fatal("expected invalid Release source to fail")
+		}
+		after := fetchedVerificationSource(t, r, op)
+		if !after.Spec.Suspend || after.Spec.CertSecretRef != nil || after.Spec.Insecure {
+			t.Fatalf("expected existing disallowed OCIRepository suspended and sanitized on invalid source, got %+v", after.Spec)
+		}
+	})
+
+	t.Run("terminating OCIRepository with stale Ready=True is treated as not ready", func(t *testing.T) {
+		rel := verificationRelease()
+		rel.Spec.Package.Insecure = false
+		r, op := verificationTestbed(t, rel, configstore.New(), OCIRepositoryOptions{})
+		terminating := &sourcev1.OCIRepository{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:       op.ociRepositoryName,
+				Namespace:  rel.Namespace,
+				UID:        "term-oci-uid",
+				Finalizers: []string{verifyHoldFinalizer},
+				Generation: 1,
+			},
+			Spec: sourcev1.OCIRepositorySpec{URL: "oci://" + verifySourceRepository},
+			Status: sourcev1.OCIRepositoryStatus{
+				ObservedGeneration: 1,
+				Conditions: []metav1.Condition{{
+					Type:               fluxmeta.ReadyCondition,
+					Status:             metav1.ConditionTrue,
+					ObservedGeneration: 1,
+					Reason:             fluxmeta.SucceededReason,
+					LastTransitionTime: metav1.Now(),
+				}},
+				Artifact: &fluxmeta.Artifact{URL: "http://source/demo.tgz", Revision: reconcileRevision},
+			},
+		}
+		if err := ctrl.SetControllerReference(rel, terminating, r.Scheme()); err != nil {
+			t.Fatal(err)
+		}
+		if err := r.Create(op.ctx, terminating); err != nil {
+			t.Fatal(err)
+		}
+		if err := r.Delete(op.ctx, terminating); err != nil {
+			t.Fatal(err)
+		}
+		got, wait, rerr := r.handleOciRepository(op)
+		if rerr != nil || got != nil || wait != waitOciRepository {
+			t.Fatalf("terminating OCIRepository: got (%v, %q, %v), want (nil, %q, nil)", got, wait, rerr, waitOciRepository)
+		}
+	})
+}
+
+func TestTagPinnedPackageRedirectDoesNotExemptOtherTagsOrSemver(t *testing.T) {
+	const (
+		pinnedTag = "stable"
+		caSecret  = "corp-ca"
+		pxSecret  = "corp-proxy"
+	)
+	store := storeOf(t, kv1alpha1.ConfigSpec{
+		AllowedPackageSources: []string{"mirror.example/org/pkg"},
+		PackageRedirects: []*kv1alpha1.PackageRedirectSpec{{
+			OldPrefix: "ghcr.io/org/pkg:" + pinnedTag,
+			NewPrefix: "mirror.example/org/pkg:" + pinnedTag,
+			OciAddOn: kv1alpha1.OciAddOn{
+				Insecure:       true,
+				Provider:       sourcev1.AmazonOCIProvider,
+				CertSecretRef:  &fluxmeta.LocalObjectReference{Name: caSecret},
+				ProxySecretRef: &fluxmeta.LocalObjectReference{Name: pxSecret},
+			},
+			Interval: kv1alpha1.NewDuration(5 * time.Minute),
+		}},
+	})
+	opts := OCIRepositoryOptions{
+		ExecutionIdentity:      "kubocd-deployer",
+		RestrictPackageSources: true,
+	}
+
+	makeRel := func() *kv1alpha1.Release {
+		rel := verificationRelease()
+		rel.Spec.Package.Repository = "ghcr.io/org/pkg"
+		rel.Spec.Package.Tag = pinnedTag
+		rel.Spec.Package.Insecure = false
+		return rel
+	}
+
+	t.Run("existing OCIRepository with different tag or SemVer is not exempted by tag-pinned redirect", func(t *testing.T) {
+		for name, ref := range map[string]*sourcev1.OCIRepositoryRef{
+			"other tag":        {Tag: "beta"},
+			"competing semver": {Tag: pinnedTag, SemVer: ">=1.0.0"},
+			"semver filter":    {Tag: pinnedTag, SemverFilter: ".*"},
+			"missing ref":      nil,
+		} {
+			t.Run(name, func(t *testing.T) {
+				rel := makeRel()
+				r, op := verificationTestbed(t, rel, store, opts)
+				existing := &sourcev1.OCIRepository{
+					ObjectMeta: metav1.ObjectMeta{Name: op.ociRepositoryName, Namespace: rel.Namespace, UID: "oci-tag-uid"},
+					Spec: sourcev1.OCIRepositorySpec{
+						URL:            "oci://mirror.example/org/pkg",
+						Reference:      ref,
+						Insecure:       true,
+						Provider:       sourcev1.AmazonOCIProvider,
+						CertSecretRef:  &fluxmeta.LocalObjectReference{Name: caSecret},
+						ProxySecretRef: &fluxmeta.LocalObjectReference{Name: pxSecret},
+					},
+				}
+				if err := ctrl.SetControllerReference(rel, existing, r.Scheme()); err != nil {
+					t.Fatal(err)
+				}
+				if err := r.Create(op.ctx, existing); err != nil {
+					t.Fatal(err)
+				}
+				if rerr := r.syncOwnedOciRepositoryPolicy(op); rerr != nil {
+					t.Fatalf("unexpected error: %v", rerr)
+				}
+				after := fetchedVerificationSource(t, r, op)
+				if !after.Spec.Suspend || after.Spec.Insecure || after.Spec.CertSecretRef != nil || after.Spec.ProxySecretRef != nil {
+					t.Fatalf("%s: expected early sanitization to suspend and strip exemptions, got %+v", name, after.Spec)
+				}
+			})
+		}
+	})
+
+	t.Run("existing OCIRepository matching exact tag-pinned redirect keeps redirect exemptions", func(t *testing.T) {
+		rel := makeRel()
+		r, op := verificationTestbed(t, rel, store, opts)
+		existing := &sourcev1.OCIRepository{
+			ObjectMeta: metav1.ObjectMeta{Name: op.ociRepositoryName, Namespace: rel.Namespace, UID: "oci-match-uid"},
+			Spec: sourcev1.OCIRepositorySpec{
+				URL:            "oci://mirror.example/org/pkg",
+				Reference:      &sourcev1.OCIRepositoryRef{Tag: pinnedTag},
+				Insecure:       true,
+				Provider:       sourcev1.AmazonOCIProvider,
+				CertSecretRef:  &fluxmeta.LocalObjectReference{Name: caSecret},
+				ProxySecretRef: &fluxmeta.LocalObjectReference{Name: pxSecret},
+			},
+		}
+		if err := ctrl.SetControllerReference(rel, existing, r.Scheme()); err != nil {
+			t.Fatal(err)
+		}
+		if err := r.Create(op.ctx, existing); err != nil {
+			t.Fatal(err)
+		}
+		if rerr := r.syncOwnedOciRepositoryPolicy(op); rerr != nil {
+			t.Fatalf("unexpected error: %v", rerr)
+		}
+		after := fetchedVerificationSource(t, r, op)
+		if after.Spec.Suspend || !after.Spec.Insecure || after.Spec.CertSecretRef == nil || after.Spec.ProxySecretRef == nil {
+			t.Fatalf("matching tag-pinned OCIRepository was wrongly stripped: %+v", after.Spec)
+		}
+	})
+
+	t.Run("host-only repository plus numeric tag is rejected before redirect resolution", func(t *testing.T) {
+		rel := makeRel()
+		rel.Spec.Package.Repository = "registry.internal"
+		rel.Spec.Package.Tag = "5000"
+		err := PopulateOciRepository(&sourcev1.OCIRepository{}, rel, global.PackageContentMediaType, verifyOperation, store, opts)
+		if err == nil {
+			t.Fatal("expected host-only repository + numeric tag to be rejected")
+		}
+	})
+
+	t.Run("insecure redirect preserves explicit :443 port in emitted URL and does not exempt port-80 existing source", func(t *testing.T) {
+		insecureStore := storeOf(t, kv1alpha1.ConfigSpec{
+			AllowedPackageSources: []string{"reg.local:443/org/"},
+			PackageRedirects: []*kv1alpha1.PackageRedirectSpec{{
+				OldPrefix: "ghcr.io/org/",
+				NewPrefix: "REG.LOCAL:443/org/",
+				OciAddOn:  kv1alpha1.OciAddOn{Insecure: true},
+				Interval:  kv1alpha1.NewDuration(5 * time.Minute),
+			}},
+		})
+		rel := makeRel()
+		dest := &sourcev1.OCIRepository{}
+		if err := PopulateOciRepository(dest, rel, global.PackageContentMediaType, verifyOperation, insecureStore, opts); err != nil {
+			t.Fatalf("PopulateOciRepository failed: %v", err)
+		}
+		if dest.Spec.URL != "oci://reg.local:443/org/pkg" || !dest.Spec.Insecure {
+			t.Fatalf("expected emitted URL oci://reg.local:443/org/pkg with insecure=true, got url=%q insecure=%v", dest.Spec.URL, dest.Spec.Insecure)
+		}
+
+		// Pre-existing insecure OCIRepository without :443 (HTTP port 80) must NOT inherit the :443 redirect exemption.
+		r, op := verificationTestbed(t, rel, insecureStore, opts)
+		existing := &sourcev1.OCIRepository{
+			ObjectMeta: metav1.ObjectMeta{Name: op.ociRepositoryName, Namespace: rel.Namespace, UID: "oci-port80-uid"},
+			Spec: sourcev1.OCIRepositorySpec{
+				URL:       "oci://reg.local/org/pkg",
+				Reference: &sourcev1.OCIRepositoryRef{Tag: pinnedTag},
+				Insecure:  true,
+			},
+		}
+		if err := ctrl.SetControllerReference(rel, existing, r.Scheme()); err != nil {
+			t.Fatal(err)
+		}
+		if err := r.Create(op.ctx, existing); err != nil {
+			t.Fatal(err)
+		}
+		if rerr := r.syncOwnedOciRepositoryPolicy(op); rerr != nil {
+			t.Fatalf("unexpected error: %v", rerr)
+		}
+		after := fetchedVerificationSource(t, r, op)
+		if after.Spec.Insecure {
+			t.Fatalf("port-80 insecure OCIRepository wrongly kept insecure exemption meant for reg.local:443: %+v", after.Spec)
+		}
+	})
 }

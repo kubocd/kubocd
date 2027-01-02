@@ -19,6 +19,9 @@ package tmpl
 
 import (
 	"bytes"
+	"encoding/json"
+	"errors"
+	"kubocd/internal/misc"
 	"reflect"
 	"strings"
 	"testing"
@@ -82,11 +85,11 @@ func isolationModel() map[string]interface{} {
 func TestEachExecutionWorksOnItsOwnCopy(t *testing.T) {
 	writer, err := New("", `{{ $_ := set .Parameters.labels "team" "changed" }}{{ $_ := set . "added" 1 }}`+
 		`{{ $_ := set (index .Entries 0) "k" "changed" }}{{ sortAlpha .Secrets | toJson }} `+
-		`{{ .Parameters.labels.team }} {{ .added }} {{ (index .Entries 0).k }}`, "", ReleaseFunctions())
+		`{{ .Parameters.labels.team }} {{ .added }} {{ (index .Entries 0).k }}`, "", PackageFunctions(false))
 	if err != nil {
 		t.Fatal(err)
 	}
-	reader, err := New("", `{{ toJson .Secrets }} {{ .Parameters.labels.team }} {{ .added }} {{ (index .Entries 0).k }}`, "", ReleaseFunctions())
+	reader, err := New("", `{{ toJson .Secrets }} {{ .Parameters.labels.team }} {{ .added }} {{ (index .Entries 0).k }}`, "", PackageFunctions(false))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -118,5 +121,37 @@ func TestCopyKeepsNilAndEmptyContainers(t *testing.T) {
 	})
 	if want := `null null null null {} [] [] []`; err != nil || got != want {
 		t.Fatalf("got %q (%v), want %q", got, err, want)
+	}
+}
+
+func TestPrepareModelAcceptsDepth64ContextAndInputs(t *testing.T) {
+	buildNested := func(depth int) map[string]interface{} {
+		cur := map[string]interface{}{"leaf": "ok"}
+		for i := 1; i < depth; i++ {
+			cur = map[string]interface{}{"n": cur}
+		}
+		return cur
+	}
+	deep64 := buildNested(64)
+	raw, err := json.Marshal(deep64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := misc.CountJSONBounds(raw, 64, 50000); err != nil {
+		t.Fatalf("CountJSONBounds unexpectedly rejected depth-64 JSON: %v", err)
+	}
+	model := map[string]interface{}{
+		"Context":   deep64,
+		"Inputs":    map[string]interface{}{"db": deep64},
+		"InputList": map[string]interface{}{"db": []interface{}{deep64}},
+	}
+	if _, err := PrepareModel(model); err != nil {
+		t.Fatalf("PrepareModel rejected valid depth-64 Context/Inputs/InputList: %v", err)
+	}
+	tooDeep := map[string]interface{}{
+		"Context": buildNested(68),
+	}
+	if _, err := PrepareModel(tooDeep); !errors.Is(err, ErrLimit) {
+		t.Fatalf("PrepareModel(depth 68) = %v, want ErrLimit", err)
 	}
 }

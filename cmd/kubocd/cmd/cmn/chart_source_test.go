@@ -18,13 +18,17 @@ limitations under the License.
 package cmn
 
 import (
+	"errors"
 	"fmt"
+	"io/fs"
+	"kubocd/internal/archiveio"
 	"kubocd/internal/kubopackage"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	chart "helm.sh/helm/v4/pkg/chart/v2"
 	chartloader "helm.sh/helm/v4/pkg/chart/v2/loader"
@@ -227,7 +231,7 @@ func TestDependencyDeclarationsMatchHelm(t *testing.T) {
 					hostile = hostile || strings.HasPrefix(dep.Repository, "file://")
 				}
 				stage := t.TempDir()
-				_, err := stageChart(base, ".", stage, false)
+				_, err := stageChart(base, ".", stage, false, nil)
 				if hostile {
 					if err == nil || !strings.Contains(err.Error(), "absolute local chart dependency") {
 						t.Fatalf("Helm-visible external dependency was not refused: %v", err)
@@ -279,7 +283,7 @@ version: 0.1.0
 Dependencies:
 - name: dep
   repository: file://`+outside+"\n")
-	if _, err := stageChart(base, ".", t.TempDir(), false); err == nil {
+	if _, err := stageChart(base, ".", t.TempDir(), false, nil); err == nil {
 		t.Fatal("unpacked subchart dependency was not refused")
 	}
 }
@@ -301,7 +305,7 @@ version: 0.1.0
 Dependencies:
 - name: dep
   repository: file://`+outside+"\n")
-	if _, err := stageChart(base, ".", t.TempDir(), false); err == nil {
+	if _, err := stageChart(base, ".", t.TempDir(), false, nil); err == nil {
 		t.Fatal("local dependency root was not checked")
 	}
 }
@@ -394,5 +398,222 @@ func TestIgnoredSubchartManifestsStayUnparsed(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestStageChartEnforcesArchiveLimitsOnSymlinkDAG(t *testing.T) {
+	base := t.TempDir()
+	sourceChart(t, base)
+	const depth = 12
+	leafDir := filepath.Join(base, "templates", fmt.Sprintf("d%d", depth))
+	sourceWrite(t, filepath.Join(leafDir, "leaf.txt"), strings.Repeat("x", 4096))
+	for i := depth - 1; i >= 0; i-- {
+		dir := filepath.Join(base, "templates", fmt.Sprintf("d%d", i))
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		target := filepath.Join("..", fmt.Sprintf("d%d", i+1))
+		for _, link := range []string{"a", "b"} {
+			if err := os.Symlink(target, filepath.Join(dir, link)); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+
+	tightLimits := &archiveio.Limits{Entries: 50, ContentSize: 65536}
+	stage := t.TempDir()
+	start := time.Now()
+	_, err := stageChart(base, ".", stage, false, tightLimits)
+	if !errors.Is(err, archiveio.ErrLimit) {
+		t.Fatalf("expected archiveio.ErrLimit on symlink DAG, got %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("symlink DAG abort took too long: %s", elapsed)
+	}
+	var materialized int
+	_ = filepath.WalkDir(stage, func(_ string, _ fs.DirEntry, walkErr error) error {
+		if walkErr == nil {
+			materialized++
+		}
+		return nil
+	})
+	if materialized > 60 {
+		t.Fatalf("expected staging to abort near 50 entries, found %d paths on disk", materialized)
+	}
+
+	// Legacy external-links checker enforces the same limit.
+	legacyTracker := newCopyTreeTracker(tightLimits)
+	if err := checkLegacyChart(base, t.TempDir(), map[string]bool{}, legacyTracker); !errors.Is(err, archiveio.ErrLimit) {
+		t.Fatalf("expected archiveio.ErrLimit in checkLegacyChart on symlink DAG, got %v", err)
+	}
+
+	// Positive case: legitimate small internal symlink succeeds under tight limits.
+	good := t.TempDir()
+	sourceChart(t, good)
+	sourceWrite(t, filepath.Join(good, "templates", "shared.yaml"), "kind: ConfigMap\n")
+	if err := os.Symlink("shared.yaml", filepath.Join(good, "templates", "alias.yaml")); err != nil {
+		t.Fatal(err)
+	}
+	goodStage := t.TempDir()
+	if _, err := stageChart(good, ".", goodStage, false, tightLimits); err != nil {
+		t.Fatalf("legitimate internal symlink failed stageChart: %v", err)
+	}
+	aliasPath := filepath.Join(goodStage, "templates", "alias.yaml")
+	if data, err := os.ReadFile(aliasPath); err != nil || string(data) != "kind: ConfigMap\n" {
+		t.Fatalf("materialized internal symlink mismatch: %q (%v)", data, err)
+	}
+}
+
+func TestSkipGitBlocksSymlinkPathAndDependencyBypass(t *testing.T) {
+	const secretToken = "https://x-access-token:ghp_TEST_SECRET_TOKEN@git.example.com/org/repo.git"
+	makeGitRepoLayout := func(t *testing.T) (repo, chartDir string) {
+		t.Helper()
+		repo = t.TempDir()
+		sourceWrite(t, filepath.Join(repo, ".git", "config"),
+			"[remote \"origin\"]\n\turl = "+secretToken+"\n")
+		chartDir = filepath.Join(repo, "charts", "app")
+		sourceChart(t, chartDir)
+		return repo, chartDir
+	}
+
+	t.Run("symlink_to_git_config_rejected_in_staging_and_legacy_modes", func(t *testing.T) {
+		repo, chartDir := makeGitRepoLayout(t)
+		if err := os.MkdirAll(filepath.Join(chartDir, "templates"), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(filepath.Join("..", "..", "..", ".git", "config"),
+			filepath.Join(chartDir, "templates", "leak.yaml")); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := stageChart(repo, filepath.Join("charts", "app"), t.TempDir(), true, nil); err == nil ||
+			!strings.Contains(err.Error(), ".git") {
+			t.Fatalf("expected symlink to .git/config to fail stageChart, got %v", err)
+		}
+		if err := checkLegacyChart(chartDir, t.TempDir(), map[string]bool{}, nil); err == nil ||
+			!strings.Contains(err.Error(), ".git") {
+			t.Fatalf("expected symlink to .git/config to fail checkLegacyChart, got %v", err)
+		}
+	})
+
+	t.Run("local_chart_symlink_to_git_config_and_dir_rejected", func(t *testing.T) {
+		chart := t.TempDir()
+		sourceChart(t, chart)
+		sourceWrite(t, filepath.Join(chart, ".git", "config"), secretToken)
+		if err := os.MkdirAll(filepath.Join(chart, "templates"), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(filepath.Join("..", ".git", "config"),
+			filepath.Join(chart, "templates", "leak.yaml")); err != nil {
+			t.Fatal(err)
+		}
+		for _, allowExt := range []bool{false, true} {
+			_, err := getHelmCharArchiveFromLocal("", chart, "main", t.TempDir(),
+				SourceOptions{AllowExternalLinks: allowExt})
+			if err == nil || !strings.Contains(err.Error(), ".git") {
+				t.Fatalf("allowExternal=%v: expected .git symlink rejection, got %v", allowExt, err)
+			}
+		}
+	})
+
+	t.Run("direct_git_path_and_file_dependency_rejected", func(t *testing.T) {
+		repo, chartDir := makeGitRepoLayout(t)
+		if _, err := stageChart(repo, ".git", t.TempDir(), true, nil); err == nil ||
+			!strings.Contains(err.Error(), ".git") {
+			t.Fatalf("expected direct .git chartPath rejection, got %v", err)
+		}
+		sourceWrite(t, filepath.Join(chartDir, "Chart.yaml"),
+			"apiVersion: v2\nname: app\nversion: 0.1.0\n"+
+				"dependencies:\n- name: leak\n  repository: file://../../.git\n")
+		if _, err := stageChart(repo, filepath.Join("charts", "app"), t.TempDir(), true, nil); err == nil ||
+			!strings.Contains(err.Error(), ".git") {
+			t.Fatalf("expected file://../../.git dependency rejection, got %v", err)
+		}
+	})
+
+	t.Run("legitimate_local_chart_with_git_dir_still_packages_without_git", func(t *testing.T) {
+		chart := t.TempDir()
+		sourceChart(t, chart)
+		sourceWrite(t, filepath.Join(chart, ".git", "config"), secretToken)
+		sourceWrite(t, filepath.Join(chart, "templates", "cm.yaml"), "kind: ConfigMap\n")
+		sourceHelm(t, ":")
+		archive, err := getHelmCharArchiveFromLocal("", chart, "main", t.TempDir())
+		if err != nil {
+			t.Fatalf("valid local chart with .git failed: %v", err)
+		}
+		contents := sourceContents(t, archive)
+		for name, body := range contents {
+			if strings.Contains(strings.ToLower(name), ".git") || strings.Contains(body, secretToken) {
+				t.Fatalf("archive leaked .git entry or credential: %s", name)
+			}
+		}
+	})
+}
+
+func TestLocalChartOptOutSupportsRelativeExternalAndDirectorySymlinks(t *testing.T) {
+	base := t.TempDir()
+	chartDir := filepath.Join(base, "charts", "app")
+	sourceChart(t, chartDir)
+	sourceWrite(t, filepath.Join(base, "shared", "rel.yaml"), "kind: Service\n")
+	sourceWrite(t, filepath.Join(base, "shared-dir", "cm.yaml"), "kind: ConfigMap\n")
+
+	relTarget, err := filepath.Rel(filepath.Join(chartDir, "templates"), filepath.Join(base, "shared", "rel.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	sourceLink(t, relTarget, filepath.Join(chartDir, "templates", "rel.yaml"))
+	sourceLink(t, filepath.Join(base, "shared-dir"), filepath.Join(chartDir, "templates", "common"))
+	sourceHelm(t, ":")
+
+	archive, err := getHelmCharArchiveFromLocal("", chartDir, "main", t.TempDir(), SourceOptions{AllowExternalLinks: true})
+	if err != nil {
+		t.Fatalf("getHelmCharArchiveFromLocal with relative/directory external symlinks failed: %v", err)
+	}
+	contents := sourceContents(t, archive)
+	if contents["main/templates/rel.yaml"] != "kind: Service\n" {
+		t.Fatalf("relative external symlink missing or wrong: %q", contents["main/templates/rel.yaml"])
+	}
+	if contents["main/templates/common/cm.yaml"] != "kind: ConfigMap\n" {
+		t.Fatalf("directory external symlink missing or wrong: %q", contents["main/templates/common/cm.yaml"])
+	}
+
+	// Git twin with AllowExternalLinks materializes both nested and top-level directory symlinks,
+	// and chartSourceDedupeKey normalizes "./charts/app/" to match "charts/app".
+	gitRepo, gitWork := filepath.Join(base, "git-repo"), t.TempDir()
+	gitChart := filepath.Join(gitRepo, "charts", "app")
+	sourceChart(t, gitChart)
+	sourceWrite(t, filepath.Join(base, "shared-crds", "crd.yaml"), "kind: CustomResourceDefinition\n")
+	clonedChartDir := filepath.Join(gitWork, "git-workdir", "repo", "charts", "app")
+	relCommon, err := filepath.Rel(filepath.Join(clonedChartDir, "templates"), filepath.Join(base, "shared-dir"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	relCrds, err := filepath.Rel(clonedChartDir, filepath.Join(base, "shared-crds"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	sourceLink(t, relCommon, filepath.Join(gitChart, "templates", "common"))
+	sourceLink(t, relCrds, filepath.Join(gitChart, "crds"))
+	sourceRepo(t, gitRepo)
+
+	gitArchive, err := getHelmChartArchiveFromGit("", gitRepo, "main", "", "charts/app", "main",
+		gitWork, nil, SourceOptions{AllowExternalLinks: true})
+	if err != nil {
+		t.Fatalf("getHelmChartArchiveFromGit with external directory symlinks failed: %v", err)
+	}
+	gitContents := sourceContents(t, gitArchive)
+	if gitContents["main/templates/common/cm.yaml"] != "kind: ConfigMap\n" ||
+		gitContents["main/crds/crd.yaml"] != "kind: CustomResourceDefinition\n" {
+		t.Fatalf("git external directory symlinks missing: %+v", gitContents)
+	}
+
+	mA, mB := &kubopackage.Module{}, &kubopackage.Module{}
+	specA := "type: HelmChart\nsource:\n  git:\n    url: " + gitRepo + "\n    branch: main\n    path: charts/app\n"
+	specB := "type: HelmChart\nsource:\n  git:\n    url: " + gitRepo + "\n    branch: main\n    path: ./charts/app/\n"
+	_ = yaml.Unmarshal([]byte(specA), mA)
+	_ = yaml.Unmarshal([]byte(specB), mB)
+	kA, errA := chartSourceDedupeKey(mA, base)
+	kB, errB := chartSourceDedupeKey(mB, base)
+	if errA != nil || errB != nil || kA == "" || kA != kB {
+		t.Fatalf("chartSourceDedupeKey git path normalization mismatch: (%q,%v) vs (%q,%v)", kA, errA, kB, errB)
 	}
 }

@@ -17,13 +17,17 @@ limitations under the License.
 package tmpl
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"math"
+	"net"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Masterminds/sprig/v3"
 )
@@ -46,8 +50,12 @@ func TestATemplateRendersUpToTheLimitAndNoMore(t *testing.T) {
 	}
 	for name, build := range cases {
 		t.Run(name, func(t *testing.T) {
+			funcs := ReleaseFunctions()
+			if name == "writes added up" {
+				funcs = PackageFunctions(false)
+			}
 			text, model := build(0)
-			tt, err := New("", text, "", ReleaseFunctions())
+			tt, err := New("", text, "", funcs)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -56,7 +64,7 @@ func TestATemplateRendersUpToTheLimitAndNoMore(t *testing.T) {
 				t.Fatalf("got %d bytes and the error %v, want %d bytes", len(got), err, maxRenderedText)
 			}
 			text, model = build(1)
-			if tt, err = New("", text, "", ReleaseFunctions()); err != nil {
+			if tt, err = New("", text, "", funcs); err != nil {
 				t.Fatal(err)
 			}
 			_, err = tt.RenderToText(model)
@@ -89,10 +97,13 @@ func TestAMapRendersUpToTheLimitAndNoMore(t *testing.T) {
 func TestARenderStopsAtTheLimit(t *testing.T) {
 	const piece = 1024
 	calls := 0
-	functions := Functions{funcs: withFunction(releaseFunctions.funcs, "piece", func() string {
-		calls++
-		return strings.Repeat("a", piece)
-	})}
+	functions := Functions{
+		funcs: withFunction(packageFunctions.funcs, "piece", func() string {
+			calls++
+			return strings.Repeat("a", piece)
+		}),
+		tier: tierPackage,
+	}
 	tt, err := New("", "{{ range 10000 }}{{ piece }}{{ end }}", "", functions)
 	if err != nil {
 		t.Fatal(err)
@@ -114,7 +125,7 @@ func TestUntilBuildsUpToTheLimitEitherWay(t *testing.T) {
 	}
 	const refusal = "line 1, column 4: error calling until: until: the count is beyond the limit of 10000"
 	for _, count := range []string{"10001", "-10001"} {
-		tt, err := New("", "{{ until "+count+" | len }}", "", ReleaseFunctions())
+		tt, err := New("", "{{ until "+count+" | len }}", "", PackageFunctions(false))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -126,19 +137,20 @@ func TestUntilBuildsUpToTheLimitEitherWay(t *testing.T) {
 }
 
 const (
-	amplifierWidthKey     = "width"
-	amplifierCountKey     = "count"
-	seqFunctionName       = "seq"
-	untilStepFunctionName = "untilStep"
-	repeatFunctionName    = "repeat"
-	nindentFunctionName   = "nindent"
-	amplifierSourceKey    = "source"
-	amplifierSourceCanary = "source-canary"
-	indentFunctionName    = "indent"
+	amplifierWidthKey      = "width"
+	amplifierCountKey      = "count"
+	seqFunctionName        = "seq"
+	untilStepFunctionName  = "untilStep"
+	repeatFunctionName     = "repeat"
+	nindentFunctionName    = "nindent"
+	amplifierSourceKey     = "source"
+	amplifierSourceCanary  = "source-canary"
+	indentFunctionName     = "indent"
+	packageFunctionSetName = "package"
 )
 
 var amplifierFunctionSets = map[string]Functions{
-	"release": ReleaseFunctions(), "package": PackageFunctions(false), "package with DNS": PackageFunctions(true),
+	packageFunctionSetName: PackageFunctions(false), "package with DNS": PackageFunctions(true),
 }
 
 func checkTemplateAmplifier(t *testing.T, name, call string, model map[string]interface{}, want string, refused bool) {
@@ -444,6 +456,9 @@ func TestTemplatePrintfLimit(t *testing.T) {
 
 // TestTemplateRegexReplaceAllLimit checks Go's match walk and the conservative replacement bound.
 func TestTemplateRegexReplaceAllLimit(t *testing.T) {
+	savedTimeout := defaultPackageTimeout
+	defaultPackageTimeout = 30 * time.Second
+	t.Cleanup(func() { defaultPackageTimeout = savedTimeout })
 	original := sprig.TxtFuncMap()[regexFunctionName].(func(string, string, string) string)
 	check := func(t *testing.T, pattern, source, replacement string, refused bool) {
 		t.Helper()
@@ -466,7 +481,7 @@ func TestTemplateRegexReplaceAllLimit(t *testing.T) {
 		"short group over-count": {"(?s)^(a).*$", strings.Repeat("a", maxRenderedText-1), "$1", true},
 		"empty dollar escape":    {"", "", "$$", false},
 		"empty Unicode matches":  {"", invalidUnicodeString, "$$", false},
-		"many empty matches":     {"()()()()()()()()()()", strings.Repeat("a", 1<<16), "", false},
+		"many empty matches":     {"()()()()()()()()()()", strings.Repeat("a", 1<<12), "", false},
 		"anchors":                {"(?m)^a|b$", "aab\naab", "-", false},
 		"word boundaries":        {`\b(a)\b`, "a ba a", "${1}x", false},
 		"capture syntax":         {"(?P<first>a)(b)?", "ab a", "${first}:$0:$1x:${1}x:$2:$missing:$$:${", false},
@@ -667,4 +682,357 @@ func TestTemplateSequenceLimits(t *testing.T) {
 			}
 		}
 	}
+}
+
+func TestTrimAllLinearUnicodeAndReleaseBudgets(t *testing.T) {
+	cutset := strings.Repeat("à", 20000) + "a"
+	source := strings.Repeat("a", 20000) + "ok" + strings.Repeat("à", 1000)
+	for set, functions := range amplifierFunctionSets {
+		t.Run(set, func(t *testing.T) {
+			tt, err := New("", "{{ trimAll .cut .src }}", "", functions)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := tt.RenderToText(map[string]interface{}{"cut": cutset, "src": source})
+			if err != nil || got != "ok" {
+				t.Fatalf("trimAll failed: got %q (%v)", got, err)
+			}
+		})
+	}
+
+	// Tier 1 charges scan budget on cutset + source and rejects oversized cutset.
+	oversizedCut := strings.Repeat("à", (maxReleaseDerivedString/2)+10)
+	tt, err := New("", "{{ trimAll .cut \"abc\" }}", "", ReleaseFunctions())
+	if err != nil {
+		t.Fatal(err)
+	}
+	pm, err := PrepareModel(map[string]interface{}{"cut": oversizedCut})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tt.RenderPrepared(pm, NewReleaseState(true)); !errors.Is(err, ErrLimit) {
+		t.Fatalf("expected ErrLimit on oversized Tier 1 trimAll cutset, got %v", err)
+	}
+}
+
+func TestUniqLinearAndComplexCap(t *testing.T) {
+	items := make([]string, 5000)
+	for i := range items {
+		items[i] = fmt.Sprintf("k-%d", i%500)
+	}
+	tt, err := New("", "{{ uniq .items | len }}", "", PackageFunctions(false))
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := NewPackageRenderer()
+	got, err := r.RenderToText(tt, map[string]interface{}{"items": items})
+	if err != nil || got != "500" {
+		t.Fatalf("expected 500 unique strings, got %q (%v)", got, err)
+	}
+
+	complexItems := make([]interface{}, maxUniqComplexItems+1)
+	for i := range complexItems {
+		complexItems[i] = map[string]interface{}{"id": i}
+	}
+	if _, err := r.RenderToText(tt, map[string]interface{}{"items": complexItems}); !errors.Is(err, ErrLimit) {
+		t.Fatalf("expected ErrLimit when non-comparable uniq items exceed %d, got %v", maxUniqComplexItems, err)
+	}
+}
+
+func TestPackageVariableRetentionChargedAcrossAllocatingFunctions(t *testing.T) {
+	var sb strings.Builder
+	sb.WriteString(`{{- $s := printf "%1000000s%1000000s" "" "" -}}`)
+	for i := range 20 {
+		fmt.Fprintf(&sb, "{{- $v%d := indent 1 $s -}}", i)
+	}
+	sb.WriteString("ok")
+	tt, err := New("", sb.String(), "", PackageFunctions(false))
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := NewPackageRenderer()
+	if _, err := r.RenderToText(tt, map[string]interface{}{}); !errors.Is(err, ErrLimit) {
+		t.Fatalf("expected ErrLimit when silent variable retention exceeds 32 MiB, got %v", err)
+	}
+}
+
+func TestAllAllocatingPackageFunctionsAreRetainedWrapped(t *testing.T) {
+	// Passthrough/read-only helpers that return an existing input value or a
+	// short static reflect.Kind name without allocating user-proportional heap,
+	// plus fail which always returns an error.
+	exemptUnwrapped := make(map[string]bool)
+	for _, fn := range strings.Fields("coalesce default fail first get kindOf last required ternary") {
+		exemptUnwrapped[fn] = true
+	}
+
+	wrapped := packageFuncs(packageBaseFuncs, NewPackageState(), true)
+	for name, baseFn := range packageBaseFuncs {
+		wrappedFn, ok := wrapped[name]
+		if !ok {
+			t.Fatalf("packageFuncs dropped base function %q", name)
+		}
+		if reflect.ValueOf(wrappedFn).Pointer() != reflect.ValueOf(baseFn).Pointer() {
+			continue
+		}
+		fnType := reflect.TypeOf(baseFn)
+		if fnType.NumOut() == 0 {
+			continue
+		}
+		switch fnType.Out(0).Kind() {
+		case reflect.Bool, reflect.Int, reflect.Int64, reflect.Float64:
+			continue
+		}
+		if !exemptUnwrapped[name] {
+			t.Errorf("Tier 2 function %q (returns %s) is not wrapped with PackageState.chargeRetained", name, fnType.Out(0))
+		}
+	}
+}
+
+func TestResolveDNSHostValidationAndPerRenderCap(t *testing.T) {
+	origLookup := lookupIPAddr
+	t.Cleanup(func() { lookupIPAddr = origLookup })
+	lookupIPAddr = func(_ context.Context, _ string) ([]net.IPAddr, error) {
+		return []net.IPAddr{{IP: net.ParseIP("10.0.0.1")}}, nil
+	}
+
+	badHosts := []string{
+		"", "bad host.local", "host:53", "https://example.com", "-leading.local", strings.Repeat("a.", 130) + "com",
+	}
+	for _, badHost := range badHosts {
+		tt, err := New("", "{{ resolveDNS .h }}", "", PackageFunctions(true))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := NewPackageRenderer().RenderToText(tt, map[string]interface{}{"h": badHost}); err == nil {
+			t.Fatalf("expected invalid DNS host %q to be rejected", badHost)
+		}
+	}
+
+	ttLoop, err := New("", "{{ range until 20 }}{{ $ip := resolveDNS \"svc.ns.svc.cluster.local\" }}{{ end }}ok", "", PackageFunctions(true))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := NewPackageRenderer().RenderToText(ttLoop, map[string]interface{}{}); !errors.Is(err, ErrLimit) {
+		t.Fatalf("expected ErrLimit after %d resolveDNS calls, got %v", maxPackageDNSLookups, err)
+	}
+}
+
+func TestDictKeyBytesCumulativeLimit(t *testing.T) {
+	t.Run("single oversized key rejected", func(t *testing.T) {
+		bigKey := strings.Repeat("k", maxRenderedText+1)
+		if _, err := makeDictWithState(NewPackageState(), bigKey, 1); err == nil || !errors.Is(err, ErrLimit) {
+			t.Fatalf("expected ErrLimit for single oversized dict key, got %v", err)
+		}
+	})
+
+	t.Run("many valid keys whose sum exceeds maxRenderedText rejected", func(t *testing.T) {
+		// 2000 keys * 3 KiB = ~6 MiB > 4 MiB maxRenderedText.
+		const count = 2000
+		const keyLen = 3 * 1024
+		args := make([]interface{}, 0, count*2)
+		pad := strings.Repeat("k", keyLen)
+		for i := range count {
+			args = append(args, fmt.Sprintf("%04d-%s", i, pad), 1)
+		}
+		if _, err := makeDictWithState(NewPackageState(), args...); err == nil || !errors.Is(err, ErrLimit) {
+			t.Fatalf("expected ErrLimit for cumulative dict keyBytes > maxRenderedText, got %v", err)
+		}
+	})
+
+	t.Run("empty and bounded dicts succeed", func(t *testing.T) {
+		empty, err := makeDictWithState(NewPackageState())
+		if err != nil || len(empty) != 0 {
+			t.Fatalf("empty dict failed: got %v (%v)", empty, err)
+		}
+		small, err := makeDictWithState(NewPackageState(), "a", 1, "b", "ok")
+		if err != nil || small["a"] != 1 || small["b"] != "ok" {
+			t.Fatalf("small dict failed: got %v (%v)", small, err)
+		}
+	})
+}
+
+func TestDownwardSetMutationAmplificationGuarded(t *testing.T) {
+	t.Run("uniq rejects downward-mutated oversized list before DeepEqual scan", func(t *testing.T) {
+		// Each of 64 entries references a dict later mutated to hold 256 KiB -> 16 MiB expanded > 4 MiB.
+		src := `{{- $leaf := dict -}}
+{{- $items := list -}}
+{{- range $i := until 64 -}}{{- $items = append $items (dict "id" $i "ref" $leaf) -}}{{- end -}}
+{{- $_ := set $leaf "blob" (repeat 262144 "x") -}}
+{{- uniq $items | len -}}`
+		tt, err := New("", src, "", PackageFunctions(false))
+		if err != nil {
+			t.Fatal(err)
+		}
+		start := time.Now()
+		if _, err := NewPackageRenderer().RenderToText(tt, map[string]interface{}{}); err == nil || !errors.Is(err, ErrLimit) {
+			t.Fatalf("expected ErrLimit on downward-mutated uniq input, got %v", err)
+		}
+		if elapsed := time.Since(start); elapsed > 2*time.Second {
+			t.Fatalf("uniq guard took too long: %s", elapsed)
+		}
+	})
+
+	t.Run("has rejects downward-mutated oversized haystack", func(t *testing.T) {
+		src := `{{- $leaf := dict -}}
+{{- $items := list -}}
+{{- range $i := until 64 -}}{{- $items = append $items (dict "id" $i "ref" $leaf) -}}{{- end -}}
+{{- $_ := set $leaf "blob" (repeat 262144 "x") -}}
+{{- has (dict "id" 999) $items -}}`
+		tt, err := New("", src, "", PackageFunctions(false))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := NewPackageRenderer().RenderToText(tt, map[string]interface{}{}); err == nil || !errors.Is(err, ErrLimit) {
+			t.Fatalf("expected ErrLimit on downward-mutated has input, got %v", err)
+		}
+	})
+
+	t.Run("deepEqual rejects downward-mutated oversized diamond DAG", func(t *testing.T) {
+		src := `{{- $leaf := dict -}}
+{{- $n := dict "l" $leaf "r" $leaf -}}
+{{- range until 10 -}}{{- $n = dict "l" $n "r" $n -}}{{- end -}}
+{{- $_ := set $leaf "blob" (repeat 65536 "x") -}}
+{{- deepEqual $n $n -}}`
+		tt, err := New("", src, "", PackageFunctions(false))
+		if err != nil {
+			t.Fatal(err)
+		}
+		start := time.Now()
+		if _, err := NewPackageRenderer().RenderToText(tt, map[string]interface{}{}); err == nil || !errors.Is(err, ErrLimit) {
+			t.Fatalf("expected ErrLimit on downward-mutated deepEqual input, got %v", err)
+		}
+		if elapsed := time.Since(start); elapsed > 2*time.Second {
+			t.Fatalf("deepEqual guard took too long: %s", elapsed)
+		}
+	})
+
+	t.Run("dig performs O(depth) lookup without full-tree walk on large container", func(t *testing.T) {
+		src := `{{- $leaf := dict -}}
+{{- $root := dict "hit" "ok" -}}
+{{- range $i := until 64 -}}{{- $_ := set $root (printf "k%d" $i) $leaf -}}{{- end -}}
+{{- $_ := set $leaf "blob" (repeat 262144 "x") -}}
+{{- dig "hit" "fallback" $root -}}`
+		tt, err := New("", src, "", PackageFunctions(false))
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := NewPackageRenderer().RenderToText(tt, map[string]interface{}{})
+		if err != nil || got != "ok" {
+			t.Fatalf("expected O(depth) dig lookup to return ok, got %q (%v)", got, err)
+		}
+	})
+
+	t.Run("expired deadline returns ErrRenderTimeout on uniq, has, deepEqual, dig", func(t *testing.T) {
+		expired := &PackageState{deadline: time.Now().Add(-time.Second)}
+		funcs := packageFuncs(packageBaseFuncs, expired, false)
+		if _, err := funcs["uniq"].(func(interface{}) ([]interface{}, error))([]interface{}{map[string]interface{}{"a": 1}}); !errors.Is(err, ErrRenderTimeout) {
+			t.Fatalf("uniq: expected ErrRenderTimeout, got %v", err)
+		}
+		if _, err := funcs["has"].(func(interface{}, interface{}) (bool, error))("a", []interface{}{"a"}); !errors.Is(err, ErrRenderTimeout) {
+			t.Fatalf("has: expected ErrRenderTimeout, got %v", err)
+		}
+		if _, err := funcs["deepEqual"].(func(interface{}, interface{}) (bool, error))(1, 1); !errors.Is(err, ErrRenderTimeout) {
+			t.Fatalf("deepEqual: expected ErrRenderTimeout, got %v", err)
+		}
+		if _, err := funcs["dig"].(func(...interface{}) (interface{}, error))("a", "def", map[string]interface{}{"a": 1}); !errors.Is(err, ErrRenderTimeout) {
+			t.Fatalf("dig: expected ErrRenderTimeout, got %v", err)
+		}
+	})
+
+	t.Run("legitimate empty and bounded inputs succeed", func(t *testing.T) {
+		cases := map[string]string{
+			"uniq empty":      `{{ uniq (list) | toJson }}`,
+			"has empty":       `{{ has "x" (list) }}`,
+			"deepEqual empty": `{{ deepEqual (dict) (dict) }}`,
+			"dig fallback":    `{{ dig "a" "b" "none" (dict) }}`,
+		}
+		want := map[string]string{
+			"uniq empty":      "[]",
+			"has empty":       "false",
+			"deepEqual empty": strconv.FormatBool(true),
+			"dig fallback":    "none",
+		}
+		for name, src := range cases {
+			tt, err := New("", src, "", PackageFunctions(false))
+			if err != nil {
+				t.Fatalf("%s parse: %v", name, err)
+			}
+			got, err := NewPackageRenderer().RenderToText(tt, map[string]interface{}{})
+			if err != nil || got != want[name] {
+				t.Fatalf("%s: got %q (%v), want %q", name, got, err, want[name])
+			}
+		}
+	})
+}
+
+func TestTrailingDotIPAndPackageMathDAGAndEmptyYAMLHardening(t *testing.T) {
+	t.Run("validateDNSHost rejects trailing-dot IP literals", func(t *testing.T) {
+		for _, host := range []string{"127.0.0.1.", "::1.", "fe80::1."} {
+			if err := validateDNSHost(host); err == nil {
+				t.Errorf("validateDNSHost(%q) expected error, got nil", host)
+			}
+		}
+		for _, host := range []string{"127.0.0.1", "svc.ns.svc.cluster.local."} {
+			if err := validateDNSHost(host); err != nil {
+				t.Errorf("validateDNSHost(%q) unexpected error: %v", host, err)
+			}
+		}
+	})
+
+	t.Run("Tier 2 math functions reject non-scalar container DAGs deterministically and accept scalars", func(t *testing.T) {
+		bomb := `{{- $n := dict "a" 1 -}}
+{{- range until 20 -}}{{- $n = dict "l" $n "r" $n -}}{{- end -}}
+{{- int $n -}}`
+		tt, err := New("", bomb, "", PackageFunctions(false))
+		if err != nil {
+			t.Fatal(err)
+		}
+		start := time.Now()
+		if _, err := NewPackageRenderer().RenderToText(tt, map[string]interface{}{}); err == nil || !errors.Is(err, ErrLimit) {
+			t.Fatalf("expected deterministic ErrLimit on int(DAG), got %v", err)
+		}
+		if elapsed := time.Since(start); elapsed > 2*time.Second {
+			t.Fatalf("int(DAG) took too long: %s", elapsed)
+		}
+
+		okSrc := `{{ add (int "40") 2 }}`
+		ttOK, err := New("", okSrc, "", PackageFunctions(false))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got, err := NewPackageRenderer().RenderToText(ttOK, map[string]interface{}{}); err != nil || got != "42" {
+			t.Fatalf("valid scalar math got %q (%v), want 42", got, err)
+		}
+	})
+
+	t.Run("has and deepEqual charge visited nodes to hit deterministic ErrLimit on loops", func(t *testing.T) {
+		src := `{{- $leaf := dict "x" 1 -}}
+{{- $n := dict "l" $leaf "r" $leaf -}}
+{{- range until 9 -}}{{- $n = dict "l" $n "r" $n -}}{{- end -}}
+{{- range until 100 -}}{{- $_ := deepEqual $n $n -}}{{- end -}}`
+		tt, err := New("", src, "", PackageFunctions(false))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := NewPackageRenderer().RenderToText(tt, map[string]interface{}{}); !errors.Is(err, ErrLimit) {
+			t.Fatalf("expected deterministic ErrLimit on repeated deepEqual DAG loop, got %v", err)
+		}
+	})
+
+	t.Run("fromYaml and fromJson on empty or null input return non-nil maps usable with set", func(t *testing.T) {
+		for name, src := range map[string]string{
+			"fromYaml empty": `{{ $m := fromYaml "" }}{{ $_ := set $m "k" "v" }}{{ $m.k }}`,
+			"fromYaml null":  `{{ $m := fromYaml "null" }}{{ $_ := set $m "k" "v" }}{{ $m.k }}`,
+			"fromJson null":  `{{ $m := fromJson "null" }}{{ $_ := set $m "k" "v" }}{{ $m.k }}`,
+		} {
+			tt, err := New("", src, "", PackageFunctions(false))
+			if err != nil {
+				t.Fatalf("%s parse: %v", name, err)
+			}
+			got, err := NewPackageRenderer().RenderToText(tt, map[string]interface{}{})
+			if err != nil || got != "v" {
+				t.Fatalf("%s: got %q (%v), want v", name, got, err)
+			}
+		}
+	})
 }

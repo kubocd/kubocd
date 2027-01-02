@@ -19,6 +19,7 @@ package kuboschema
 
 import (
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 )
@@ -60,20 +61,54 @@ func shapeClaim(node map[string]interface{}) {
 
 // shapeClaims shapes the claim parameters of an openAPI schema, which carry the marker only.
 func shapeClaims(node map[string]interface{}) {
+	nodes := 0
+	shapeClaimsBounded(node, 0, &nodes)
+}
+
+func shapeClaimsBounded(node map[string]interface{}, depth int, nodes *int) {
+	if node == nil || depth > MaxSchemaDepth || *nodes > MaxSchemaNodes {
+		return
+	}
+	*nodes++
 	if _, ok := node[MarkerClaim].(map[string]interface{}); ok {
 		shapeClaim(node)
 		return
 	}
+	if _, hasConnRef := node[MarkerConnectionRef]; hasConnRef {
+		return
+	}
 	if properties, ok := node["properties"].(map[string]interface{}); ok {
-		for _, v := range properties {
-			if child, ok := v.(map[string]interface{}); ok {
-				shapeClaims(child)
+		for _, k := range slices.Sorted(maps.Keys(properties)) {
+			if child, ok := properties[k].(map[string]interface{}); ok {
+				shapeClaimsBounded(child, depth+1, nodes)
 			}
 		}
 	}
 	if items, ok := node["items"].(map[string]interface{}); ok {
-		shapeClaims(items)
+		shapeClaimsBounded(items, depth+1, nodes)
 	}
+}
+
+func validateClaimNode(path string, node map[string]interface{}, rawMarker interface{}) (contract string, requirements map[string]interface{}, err error) {
+	marker, isMap := rawMarker.(map[string]interface{})
+	if !isMap {
+		return "", nil, fmt.Errorf("node '%s': the %s marker must be an object", path, MarkerClaim)
+	}
+	if _, hasDef := node["default"]; hasDef {
+		return "", nil, fmt.Errorf("node '%s': a %s cannot have a default", path, TypeClaim)
+	}
+	contract, _ = marker["contract"].(string)
+	if contract == "" {
+		return "", nil, fmt.Errorf("node '%s': the %s marker names no contract", path, MarkerClaim)
+	}
+	if rawReq, hasReq := marker["requirements"]; hasReq {
+		reqMap, isReqMap := rawReq.(map[string]interface{})
+		if !isReqMap {
+			return "", nil, fmt.Errorf("node '%s': 'requirements' must be a map", path)
+		}
+		requirements = reqMap
+	}
+	return contract, requirements, nil
 }
 
 // desugarClaim turns a claim node into the claim object, carrying the marker.
@@ -116,8 +151,14 @@ type ClaimDecl struct {
 // declarations, sorted by path. A claim is refused in schema.context, as each
 // Release makes its own claims, and inside array items.
 func CollectClaimDecls(schema map[string]interface{}, isContext bool) ([]ClaimDecl, error) {
+	if len(schema) > 0 {
+		if err := validateMarkerAncestorDefaults(schema); err != nil {
+			return nil, err
+		}
+	}
 	decls := make([]ClaimDecl, 0)
-	if err := collectClaimDecls(schema, nil, false, false, isContext, &decls); err != nil {
+	nodes := 0
+	if err := collectClaimDecls(schema, nil, false, false, isContext, &decls, 0, &nodes); err != nil {
 		return nil, err
 	}
 	slices.SortFunc(decls, func(a, b ClaimDecl) int {
@@ -126,41 +167,56 @@ func CollectClaimDecls(schema map[string]interface{}, isContext bool) ([]ClaimDe
 	return decls, nil
 }
 
-func collectClaimDecls(node map[string]interface{}, path []string, required bool, inArray bool, isContext bool, decls *[]ClaimDecl) error {
-	if marker, ok := node[MarkerClaim].(map[string]interface{}); ok {
-		pathStr := strings.Join(path, ".")
+func collectClaimDecls(node map[string]interface{}, path []refPathSegment, required bool, inArray bool, isContext bool, decls *[]ClaimDecl, depth int, nodes *int) error {
+	if depth > MaxSchemaDepth {
+		return fmt.Errorf("schema exceeds maximum nesting depth of %d", MaxSchemaDepth)
+	}
+	*nodes++
+	if *nodes > MaxSchemaNodes {
+		return fmt.Errorf("schema exceeds maximum node limit of %d", MaxSchemaNodes)
+	}
+	if rawMarker, ok := node[MarkerClaim]; ok {
+		pathNames := refPathNames(path)
+		pathStr := strings.Join(pathNames, ".")
+		if _, hasConnRef := node[MarkerConnectionRef]; hasConnRef {
+			return fmt.Errorf("node '%s': cannot declare both %s and %s", pathStr, MarkerConnectionRef, MarkerClaim)
+		}
 		if isContext {
 			return fmt.Errorf("node '%s': a %s is not allowed in schema.context", pathStr, TypeClaim)
 		}
 		if inArray {
 			return fmt.Errorf("node '%s': a %s is not allowed inside array items", pathStr, TypeClaim)
 		}
+		contract, requirements, err := validateClaimNode(pathStr, node, rawMarker)
+		if err != nil {
+			return err
+		}
 		if err := checkRefPathSegments(path); err != nil {
 			return err
 		}
-		contract, _ := marker["contract"].(string)
-		if contract == "" {
-			return fmt.Errorf("node '%s': the %s marker names no contract", pathStr, MarkerClaim)
-		}
-		requirements, _ := marker["requirements"].(map[string]interface{})
-		*decls = append(*decls, ClaimDecl{Path: append([]string{}, path...), Contract: contract, Required: required,
+		*decls = append(*decls, ClaimDecl{Path: pathNames, Contract: contract, Required: required,
 			Requirements: requirements})
+		return nil
+	}
+	if _, hasConnRef := node[MarkerConnectionRef]; hasConnRef {
 		return nil
 	}
 	if properties, ok := node["properties"].(map[string]interface{}); ok {
 		requiredSet := requiredProperties(node)
-		for k, v := range properties {
-			child, ok := v.(map[string]interface{})
+		for _, k := range slices.Sorted(maps.Keys(properties)) {
+			child, ok := properties[k].(map[string]interface{})
 			if !ok {
 				continue
 			}
-			if err := collectClaimDecls(child, append(path, k), requiredSet[k], inArray, isContext, decls); err != nil {
+			nextPath := append(path[:len(path):len(path)], refPathSegment{name: k})
+			if err := collectClaimDecls(child, nextPath, requiredSet[k], inArray, isContext, decls, depth+1, nodes); err != nil {
 				return err
 			}
 		}
 	}
 	if items, ok := node["items"].(map[string]interface{}); ok {
-		if err := collectClaimDecls(items, append(path, "[]"), false, true, isContext, decls); err != nil {
+		nextPath := append(path[:len(path):len(path)], refPathSegment{name: "[]", isArray: true})
+		if err := collectClaimDecls(items, nextPath, false, true, isContext, decls, depth+1, nodes); err != nil {
 			return err
 		}
 	}

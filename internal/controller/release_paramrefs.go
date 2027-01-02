@@ -21,7 +21,6 @@ import (
 	kv1alpha1 "kubocd/api/v1alpha1"
 	"kubocd/internal/kubopackage"
 	"kubocd/internal/kuboschema"
-	"kubocd/internal/tmpl"
 	"strconv"
 	"strings"
 )
@@ -134,17 +133,19 @@ func emitDecl(decl kuboschema.ConnectionDecl, concrete []string, value interface
 		}
 		return nil
 	}
+	if len(*generated) >= MaxWatchedInputConnections {
+		return fmt.Errorf("package inputs exceed the maximum of %d entries", MaxWatchedInputConnections)
+	}
+	ns, connName, err := kv1alpha1.ParseConnectionRef(name, releaseNamespace)
+	if err != nil {
+		return fmt.Errorf("parameter '%s': %w", alias, err)
+	}
 	ir := &kubopackage.InputRendered{}
 	ir.Contract = decl.Contract
 	ir.Alias = alias
-	ir.Kind = kv1alpha1.Kind(decl.KindFilter)
-	ir.ConnectionRef.Name = name
-	if ir.Kind != kv1alpha1.KindClusterConnection {
-		// A ClusterConnection is cluster-scoped: its lookup ignores the
-		// namespace. Same rule as the hand-written stanza, where a namespace
-		// set together with kind: ClusterConnection is an error.
-		ir.ConnectionRef.Namespace = releaseNamespace
-	}
+	ir.Kind = kv1alpha1.KindConnection
+	ir.ConnectionRef.Name = connName
+	ir.ConnectionRef.Namespace = ns
 	// The deployer (or the Context) named this connection: always gate until
 	// it is READY, whatever the schema-level required flag
 	ir.Optional = false
@@ -201,18 +202,26 @@ func formatAlias(concrete []string, inContext bool) string {
 // Release is a connection name, never parsed as a template. An empty
 // rendering means "not set".
 func RenderRefDefaults(decls []kuboschema.ConnectionDecl, parameters, releaseParameters, model map[string]interface{}) error {
+	return renderRefDefaultsWithState(decls, parameters, releaseParameters, model, newParamRenderState(true))
+}
+
+func renderRefDefaultsWithState(
+	decls []kuboschema.ConnectionDecl,
+	parameters, releaseParameters, model map[string]interface{},
+	state *paramRenderState,
+) error {
 	for _, decl := range decls {
 		if decl.Default == "" || isSetAt(releaseParameters, decl.Path) {
 			continue
 		}
-		if err := renderRefDefaultAt(decl.Path, nil, parameters, model); err != nil {
+		if err := renderRefDefaultAt(decl.Path, nil, parameters, model, state); err != nil {
 			return fmt.Errorf("default of connection parameter '%s': %w", strings.Join(decl.Path, "."), err)
 		}
 	}
 	return nil
 }
 
-func renderRefDefaultAt(remaining, concrete []string, node interface{}, model map[string]interface{}) error {
+func renderRefDefaultAt(remaining, concrete []string, node interface{}, model map[string]interface{}, state *paramRenderState) error {
 	if len(remaining) == 0 {
 		return nil
 	}
@@ -223,7 +232,7 @@ func renderRefDefaultAt(remaining, concrete []string, node interface{}, model ma
 			return nil
 		}
 		for i := range list {
-			if err := renderRefDefaultAt(remaining[1:], append(append([]string{}, concrete...), strconv.Itoa(i)), list[i], model); err != nil {
+			if err := renderRefDefaultAt(remaining[1:], append(append([]string{}, concrete...), strconv.Itoa(i)), list[i], model, state); err != nil {
 				return err
 			}
 		}
@@ -238,20 +247,16 @@ func renderRefDefaultAt(remaining, concrete []string, node interface{}, model ma
 		if !ok || !strings.Contains(value, "{{") {
 			return nil
 		}
-		// The value is the schema default. It gets the Release functions,
-		// like the parameters it completes.
-		t, err := tmpl.New("", value, "", tmpl.ReleaseFunctions())
+		// The value is the schema default. It shares the Release Tier 1
+		// render state and function profile with Release.spec.parameters.
+		rendered, err := renderParamLeaf(value, model, state)
 		if err != nil {
 			return err
 		}
-		rendered, err := t.RenderToSingleLine(model)
-		if err != nil {
-			return err
-		}
-		nodeMap[seg] = rendered
+		nodeMap[seg] = strings.TrimSpace(rendered)
 		return nil
 	}
-	return renderRefDefaultAt(remaining[1:], append(concrete, seg), nodeMap[seg], model)
+	return renderRefDefaultAt(remaining[1:], append(concrete, seg), nodeMap[seg], model, state)
 }
 
 // isSetAt tells whether tree sets the value at path, or a value other than a
@@ -313,7 +318,7 @@ func setAtPath(tree map[string]interface{}, path []string, value interface{}) er
 	for _, seg := range path[:len(path)-1] {
 		if idx, err := strconv.Atoi(seg); err == nil {
 			list, ok := node.([]interface{})
-			if !ok || idx >= len(list) {
+			if !ok || idx < 0 || idx >= len(list) {
 				return fmt.Errorf("path step '%s': not a list or out of range", seg)
 			}
 			node = list[idx]
@@ -328,7 +333,7 @@ func setAtPath(tree map[string]interface{}, path []string, value interface{}) er
 	last := path[len(path)-1]
 	if idx, err := strconv.Atoi(last); err == nil {
 		list, ok := node.([]interface{})
-		if !ok || idx >= len(list) {
+		if !ok || idx < 0 || idx >= len(list) {
 			return fmt.Errorf("path step '%s': not a list or out of range", last)
 		}
 		list[idx] = value

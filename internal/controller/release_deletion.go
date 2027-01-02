@@ -21,6 +21,7 @@ import (
 	"fmt"
 	kv1alpha1 "kubocd/api/v1alpha1"
 	"kubocd/internal/global"
+	"kubocd/internal/kubopackage"
 	"kubocd/internal/misc"
 	"slices"
 	"strings"
@@ -52,37 +53,39 @@ func (r *ReleaseReconciler) reader() client.Reader {
 // reconcileDelete runs one pass of the deletion of a Release that holds the finalizer of KuboCD, in this order:
 //   - the child HelmReleases, the dependent ones before the ones they depend on, while the Flux sources and the
 //     chart folder they install from stay in place.
-//   - once they are gone, the Claims, output Connections and ClusterConnections, HelmRepository and OCIRepository of
+//   - once they are gone, the Claims, output Connections, HelmRepository and OCIRepository of
 //     the Release.
 //   - the chart folder, then the finalizer.
 //
 // A pass that waits for a child to go writes the DELETING status once and requeues the Release. A failing pass writes
 // the error in the DELETING status, emits a Warning event, and returns the error for retry. Once no child remains, the
 // finalizer is removed directly without an extra status write.
-func (r *ReleaseReconciler) reconcileDelete(op *releaseOperation, helmRepositoryFolder string) (ctrl.Result, error) {
+func (r *ReleaseReconciler) reconcileDelete(op *releaseOperation, helmRepositoryFolder string, metaFolder string, forceUpdate bool) (ctrl.Result, error) {
 	op.logger.V(0).Info("Deleting release")
 
 	// ------------------------------------------------------------ Step 1: the HelmReleases
 	helmReleases, err := r.deleteChildHelmReleases(op)
 	if err != nil {
-		return r.failDeletion(op, err)
+		var rerr ReconcileError
+		if errors.As(err, &rerr) && rerr.IsFatal() {
+			return r.reportError(op, rerr, forceUpdate)
+		}
+		return r.failDeletion(op, err, forceUpdate)
 	}
 	if len(helmReleases) > 0 {
-		return r.waitDeletion(op, fmt.Sprintf("Waiting for the deletion of the HelmReleases %s", strings.Join(helmReleases, ", ")))
+		return r.waitDeletion(op, fmt.Sprintf("Waiting for the deletion of the HelmReleases %s", strings.Join(helmReleases, ", ")), forceUpdate)
 	}
 
 	// ------------------------------------------------------------ Step 2: the other children
 	children, err := r.deleteOtherChildren(op)
 	if err != nil {
-		return r.failDeletion(op, err)
+		return r.failDeletion(op, err, forceUpdate)
 	}
 	if len(children) > 0 {
-		return r.waitDeletion(op, fmt.Sprintf("Waiting for the deletion of %s", strings.Join(children, ", ")))
+		return r.waitDeletion(op, fmt.Sprintf("Waiting for the deletion of %s", strings.Join(children, ", ")), forceUpdate)
 	}
 
-	if err := misc.SafeRemove(helmRepositoryFolder); err != nil {
-		op.logger.Error(err, "Failed to remove helm repository folder", "folder", helmRepositoryFolder)
-	}
+	r.cleanupReleaseServerDirs(op.logger, helmRepositoryFolder, metaFolder)
 	controllerutil.RemoveFinalizer(op.release, global.FinalizerName)
 	op.logger.V(1).Info(">-> Update resource (Remove finalizer)")
 	if err := r.Update(op.ctx, op.release); err != nil && !apierrors.IsNotFound(err) {
@@ -93,24 +96,25 @@ func (r *ReleaseReconciler) reconcileDelete(op *releaseOperation, helmRepository
 }
 
 // failDeletion writes the error in the DELETING status, emits a Warning event, and returns err for retry.
-func (r *ReleaseReconciler) failDeletion(op *releaseOperation, err error) (ctrl.Result, error) {
-	r.publishDeleting(op, err.Error())
+func (r *ReleaseReconciler) failDeletion(op *releaseOperation, err error, forceUpdate bool) (ctrl.Result, error) {
+	msg := truncateStatusMessage(err.Error())
+	r.publishDeleting(op, msg, forceUpdate)
 	if r.EventRecorder != nil {
-		r.Event(op.release, "Warning", "DeletionError", err.Error())
+		r.Event(op.release, "Warning", "DeletionError", msg)
 	}
 	return ctrl.Result{}, err
 }
 
 // waitDeletion writes the message in the status of the Release, and requeues it.
-func (r *ReleaseReconciler) waitDeletion(op *releaseOperation, message string) (ctrl.Result, error) {
-	r.publishDeleting(op, message)
+func (r *ReleaseReconciler) waitDeletion(op *releaseOperation, message string, forceUpdate bool) (ctrl.Result, error) {
+	r.publishDeleting(op, message, forceUpdate)
 	return ctrl.Result{RequeueAfter: DeletionRequeueDelay}, nil
 }
 
 // publishDeleting writes the phase DELETING and the message in the status of the Release. A status that cannot be
 // written does not stop the deletion.
-func (r *ReleaseReconciler) publishDeleting(op *releaseOperation, message string) {
-	if _, err := r.updateStatus(op, kv1alpha1.ReleasePhaseDeleting, message, false); err != nil {
+func (r *ReleaseReconciler) publishDeleting(op *releaseOperation, message string, forceUpdate bool) {
+	if _, err := r.updateStatus(op, kv1alpha1.ReleasePhaseDeleting, message, forceUpdate); err != nil {
 		op.logger.Error(err, "Deleting the Release without its status")
 	}
 }
@@ -143,6 +147,26 @@ func (r *ReleaseReconciler) deleteChildHelmReleases(op *releaseOperation) ([]str
 	if len(children) == 0 {
 		return nil, nil
 	}
+	// Enforce chart-source and execution-identity invariants on every live controlled HelmRelease
+	// before deleting any child (including children currently blocked by DependsOn).
+	var firstBoundaryErr ReconcileError
+	for _, child := range children {
+		if !child.DeletionTimestamp.IsZero() {
+			continue
+		}
+		if rerr := r.ensureHelmReleasePolicy(op, child); rerr != nil {
+			if errors.Is(rerr, kubopackage.ErrNamespaceBoundary) {
+				if firstBoundaryErr == nil {
+					firstBoundaryErr = rerr
+				}
+				continue
+			}
+			return nil, rerr
+		}
+	}
+	if firstBoundaryErr != nil {
+		return nil, firstBoundaryErr
+	}
 	dependencies := make(map[string][]string)
 	// A HelmRelease under uninstallation whose dependency is gone may still need what that dependency depended on
 	waitAll := false
@@ -168,7 +192,7 @@ func (r *ReleaseReconciler) deleteChildHelmReleases(op *releaseOperation) ([]str
 			continue
 		}
 		op.logger.V(0).Info("Deleting HelmRelease", "name", child.Name)
-		if err := client.IgnoreNotFound(r.Delete(op.ctx, child, client.Preconditions{UID: &child.UID})); err != nil {
+		if err := client.IgnoreNotFound(r.Delete(op.ctx, child, deletePreconditions(child))); err != nil {
 			op.logger.Error(errors.New(apiError(err)), "Failed to delete HelmRelease", "helmRelease", child.Name)
 			if failed == nil {
 				failed = fmt.Errorf("could not delete the HelmRelease '%s': %s", child.Name, apiError(err))
@@ -219,72 +243,25 @@ func blockedHelmReleases(dependencies map[string][]string) map[string]bool {
 	return blocked
 }
 
-// isOutputClusterConnectionOf reports whether clusterConnection lists release as its parent Release.
-func isOutputClusterConnectionOf(clusterConnection *kv1alpha1.ClusterConnection, release *kv1alpha1.Release) bool {
-	parent := clusterConnection.Spec.ParentRelease
-	return parent != nil && parent.Namespace == release.Namespace && parent.Name == release.Name
-}
-
-// outputClusterConnections lists around the cache the ClusterConnections whose parent is the Release.
-func (r *ReleaseReconciler) outputClusterConnections(op *releaseOperation) ([]kv1alpha1.ClusterConnection, error) {
-	list := &kv1alpha1.ClusterConnectionList{}
-	if err := r.reader().List(op.ctx, list); err != nil {
-		return nil, fmt.Errorf("could not list the ClusterConnections of the Release: %s", apiError(err))
-	}
-	clusterConnections := make([]kv1alpha1.ClusterConnection, 0)
-	for i := range list.Items {
-		if isOutputClusterConnectionOf(&list.Items[i], op.release) {
-			clusterConnections = append(clusterConnections, list.Items[i])
-		}
-	}
-	return clusterConnections, nil
-}
-
-// deleteOutputClusterConnections lists and deletes the ClusterConnections that the Release created, and returns the
-// matched ClusterConnections and the first error once each deletion is tried.
-func (r *ReleaseReconciler) deleteOutputClusterConnections(op *releaseOperation) ([]kv1alpha1.ClusterConnection, error) {
-	clusterConnections, err := r.outputClusterConnections(op)
-	if err != nil {
-		return nil, err
-	}
-	var failed error
-	for i := range clusterConnections {
-		clusterConnection := &clusterConnections[i]
-		if !clusterConnection.DeletionTimestamp.IsZero() {
-			continue
-		}
-		err := r.Delete(op.ctx, clusterConnection, client.Preconditions{UID: &clusterConnection.UID})
-		if err := client.IgnoreNotFound(err); err != nil {
-			op.logger.Error(errors.New(apiError(err)), "Failed to delete ClusterConnection", "clusterConnection", clusterConnection.Name)
-			if failed == nil {
-				failed = fmt.Errorf("could not delete the ClusterConnections of the Release: %s", apiError(err))
-			}
-		}
-	}
-	return clusterConnections, failed
-}
-
-// deleteOtherChildren deletes the Claims, output Connections and ClusterConnections, HelmRepository and
-// OCIRepository of the Release, and returns those still present, as '<Kind> <name>'.
+// deleteOtherChildren deletes the Claims, output Connections (when ConnectionsGate is enabled),
+// HelmRepository and OCIRepository of the Release, and returns those still present, as '<Kind> <name>'.
 func (r *ReleaseReconciler) deleteOtherChildren(op *releaseOperation) ([]string, error) {
-	clusterConnections, err := r.deleteOutputClusterConnections(op)
-	if err != nil {
-		return nil, err
-	}
-	claims := &kv1alpha1.ClaimList{}
-	if err := r.reader().List(op.ctx, claims, client.InNamespace(op.release.Namespace)); err != nil {
-		return nil, fmt.Errorf("could not list the Claims of the Release: %s", apiError(err))
-	}
-	connections := &kv1alpha1.ConnectionList{}
-	if err := r.reader().List(op.ctx, connections, client.InNamespace(op.release.Namespace)); err != nil {
-		return nil, fmt.Errorf("could not list the Connections of the Release: %s", apiError(err))
-	}
-	children := make([]client.Object, 0, len(claims.Items)+len(connections.Items)+2)
-	for i := range claims.Items {
-		children = append(children, &claims.Items[i])
-	}
-	for i := range connections.Items {
-		children = append(children, &connections.Items[i])
+	children := make([]client.Object, 0, 2)
+	if r.ConnectionsGate {
+		claims := &kv1alpha1.ClaimList{}
+		if err := r.reader().List(op.ctx, claims, client.InNamespace(op.release.Namespace)); err != nil && !absentKind(err) {
+			return nil, fmt.Errorf("could not list the Claims of the Release: %s", apiError(err))
+		}
+		connections := &kv1alpha1.ConnectionList{}
+		if err := r.reader().List(op.ctx, connections, client.InNamespace(op.release.Namespace)); err != nil && !absentKind(err) {
+			return nil, fmt.Errorf("could not list the Connections of the Release: %s", apiError(err))
+		}
+		for i := range claims.Items {
+			children = append(children, &claims.Items[i])
+		}
+		for i := range connections.Items {
+			children = append(children, &connections.Items[i])
+		}
 	}
 	for _, source := range []client.Object{&sourcev1.HelmRepository{}, &sourcev1.OCIRepository{}} {
 		name := op.helmRepositoryName
@@ -303,9 +280,8 @@ func (r *ReleaseReconciler) deleteOtherChildren(op *releaseOperation) ([]string,
 		if !metav1.IsControlledBy(child, op.release) || !child.GetDeletionTimestamp().IsZero() {
 			continue
 		}
-		uid := child.GetUID()
 		op.logger.V(0).Info("Deleting child", "kind", childKind(child), "name", child.GetName())
-		if err := client.IgnoreNotFound(r.Delete(op.ctx, child, client.Preconditions{UID: &uid})); err != nil {
+		if err := client.IgnoreNotFound(r.Delete(op.ctx, child, deletePreconditions(child))); err != nil {
 			op.logger.Error(errors.New(apiError(err)), "Failed to delete child", "kind", childKind(child), "name", child.GetName())
 			if failed == nil {
 				failed = fmt.Errorf("could not delete the %s '%s' of the Release: %s", childKind(child), child.GetName(), apiError(err))
@@ -315,13 +291,12 @@ func (r *ReleaseReconciler) deleteOtherChildren(op *releaseOperation) ([]string,
 	if failed != nil {
 		return nil, failed
 	}
-	return r.presentChildren(op, children, clusterConnections)
+	return r.presentChildren(op, children)
 }
 
-// presentChildren returns, as '<Kind> <name>', the children the Release controls that are still present, including
-// its ClusterConnections. Each Get uses a fresh empty object so absent JSON fields cannot leave stale metadata.
-func (r *ReleaseReconciler) presentChildren(op *releaseOperation, children []client.Object,
-	clusterConnections []kv1alpha1.ClusterConnection) ([]string, error) {
+// presentChildren returns, as '<Kind> <name>', the children the Release controls that are still present.
+// Each Get uses a fresh empty object so absent JSON fields cannot leave stale metadata.
+func (r *ReleaseReconciler) presentChildren(op *releaseOperation, children []client.Object) ([]string, error) {
 	present := make([]string, 0)
 	for _, child := range children {
 		if !metav1.IsControlledBy(child, op.release) {
@@ -333,16 +308,6 @@ func (r *ReleaseReconciler) presentChildren(op *releaseOperation, children []cli
 			present = append(present, fmt.Sprintf("%s %s", childKind(fresh), fresh.GetName()))
 		} else if err != nil && !apierrors.IsNotFound(err) {
 			return nil, fmt.Errorf("could not get the %s '%s' of the Release: %s", childKind(child), child.GetName(), apiError(err))
-		}
-	}
-	for i := range clusterConnections {
-		clusterConnection := &clusterConnections[i]
-		fresh := &kv1alpha1.ClusterConnection{}
-		err := r.reader().Get(op.ctx, client.ObjectKeyFromObject(clusterConnection), fresh)
-		if err == nil && isOutputClusterConnectionOf(fresh, op.release) {
-			present = append(present, fmt.Sprintf("%s %s", kv1alpha1.KindClusterConnection, fresh.Name))
-		} else if err != nil && !apierrors.IsNotFound(err) {
-			return nil, fmt.Errorf("could not get the %s '%s' of the Release: %s", kv1alpha1.KindClusterConnection, clusterConnection.Name, apiError(err))
 		}
 	}
 	slices.Sort(present)
@@ -358,8 +323,6 @@ func newEmptyObject(object client.Object) client.Object {
 		return &kv1alpha1.Claim{}
 	case *kv1alpha1.Connection:
 		return &kv1alpha1.Connection{}
-	case *kv1alpha1.ClusterConnection:
-		return &kv1alpha1.ClusterConnection{}
 	case *sourcev1.HelmRepository:
 		return &sourcev1.HelmRepository{}
 	case *sourcev1.OCIRepository:
@@ -376,8 +339,6 @@ func childKind(object client.Object) string {
 		return "Claim"
 	case *kv1alpha1.Connection:
 		return "Connection"
-	case *kv1alpha1.ClusterConnection:
-		return string(kv1alpha1.KindClusterConnection)
 	case *sourcev1.HelmRepository:
 		return sourcev1.HelmRepositoryKind
 	case *sourcev1.OCIRepository:

@@ -541,6 +541,78 @@ func TestGitCredentialDiagnosticsRemainReadable(t *testing.T) {
 	})
 }
 
+func TestGitPasswordlessPATRedaction(t *testing.T) {
+	const pat = "ghp_secretToken12345"
+	basicB64 := gitTestBasic(pat, "")
+	basicVal := strings.TrimPrefix(basicB64, "Basic ")
+	installGitBase(t, gitRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+		return nil, fmt.Errorf(
+			"auth failed for %s at https://%s@github.com/org/repo.git header=%s quoted=%q escaped=%s",
+			pat, pat, basicVal, pat, "ghp_secretToken12345",
+		)
+	}))
+	t.Setenv("GITHUB_TOKEN", "")
+	t.Setenv("KCD_GIT_TOKEN_HOSTS", "")
+	out, err := gitCaptureClone(t, "https://"+pat+"@github.com/org/repo.git", SourceOptions{})
+	if err == nil {
+		t.Fatal("expected clone error")
+	}
+	assertGitRedacted(t, out, err, []string{pat, basicVal})
+	if !strings.Contains(out, "https://github.com/org/repo.git") {
+		t.Errorf("sanitized clone log lost clean URL: %s", out)
+	}
+	if !strings.Contains(err.Error(), "https://github.com/org/repo.git") {
+		t.Errorf("redacted error lost clean URL: %v", err)
+	}
+
+	// Trailing-colon empty-password PAT syntax (https://<token>:@host/repo.git) must also redact the token.
+	outColon, errColon := gitCaptureClone(t, "https://"+pat+":@github.com/org/repo.git", SourceOptions{})
+	if errColon == nil {
+		t.Fatal("expected clone error")
+	}
+	assertGitRedacted(t, outColon, errColon, []string{pat, basicVal})
+
+	// Classic x-oauth-basic PAT syntax (https://<token>:x-oauth-basic@host/repo.git) must also redact the token.
+	oauthBasicVal := strings.TrimPrefix(gitTestBasic(pat, "x-oauth-basic"), "Basic ")
+	outOAuth, errOAuth := gitCaptureClone(t, "https://"+pat+":x-oauth-basic@github.com/org/repo.git", SourceOptions{})
+	if errOAuth == nil {
+		t.Fatal("expected clone error")
+	}
+	assertGitRedacted(t, outOAuth, errOAuth, []string{pat, oauthBasicVal})
+
+	// stripURLCredentialsAndQuery must strip userinfo, query tokens, and fragments.
+	cleaned := stripURLCredentialsAndQuery("https://u:sec@x.blob.core.windows.net/charts?sv=1&sig=SECRET#frag")
+	if cleaned != "https://x.blob.core.windows.net/charts" {
+		t.Fatalf("stripURLCredentialsAndQuery = %q, want clean URL without query/fragment", cleaned)
+	}
+
+	// Trivial placeholder username must not redact unrelated words in diagnostics.
+	installGitBase(t, gitRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+		return nil, fmt.Errorf("unexpected user failure for https://user@git.test/charts.git")
+	}))
+	out, err = gitCaptureClone(t, "https://user@git.test/charts.git", SourceOptions{})
+	if err == nil {
+		t.Fatal("expected clone error")
+	}
+	if strings.Contains(out, "user@") || strings.Contains(err.Error(), "user@") {
+		t.Errorf("trivial URL userinfo was not stripped: out=%s err=%v", out, err)
+	}
+	if !strings.Contains(err.Error(), "unexpected user failure") {
+		t.Errorf("unrelated diagnostic word was damaged: %v", err)
+	}
+}
+
+func TestStripURLCredentialsPreservesIPv6WithAtInPath(t *testing.T) {
+	const ipv6Safe = "https://[2001:db8::1]:8443/charts/@team/app-1.0.tgz"
+	if got := StripURLCredentials(ipv6Safe); got != ipv6Safe {
+		t.Fatalf("StripURLCredentials(%q) = %q, want unchanged IPv6 URL", ipv6Safe, got)
+	}
+	const ipv6Malformed = "https://user:123/sec@[2001:db8::1]/org/repo.git"
+	if got := StripURLCredentials(ipv6Malformed); got != "https://[2001:db8::1]/org/repo.git" {
+		t.Fatalf("StripURLCredentials(%q) = %q, want stripped IPv6 URL", ipv6Malformed, got)
+	}
+}
+
 func credentialClone(t *testing.T, target string) error {
 	t.Helper()
 	_, err := credentialCloneArchive(t, target)

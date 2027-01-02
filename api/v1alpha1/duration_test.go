@@ -96,7 +96,7 @@ func TestAnInvalidDurationIsWrittenBackAsItWasRead(t *testing.T) {
 		}
 		pck := object["spec"].(map[string]interface{})["package"].(map[string]interface{})
 		override := object["spec"].(map[string]interface{})["moduleOverrides"].([]interface{})[0].(map[string]interface{})
-		if pck["interval"] != "9999999h" || pck["timeout"] != "1m0s" || override["timeout"] != "garbage" || override["interval"] != "5m0s" {
+		if pck["interval"] != "9999999h" || pck["timeout"] != "1m" || override["timeout"] != "garbage" || override["interval"] != "5m" {
 			t.Errorf("%s: got %v and %v, want the texts read", name, pck, override)
 		}
 	}
@@ -219,5 +219,33 @@ func TestValidateDurationsNamesTheField(t *testing.T) {
 		if c.want == "" && err != nil || c.want != "" && (err == nil || !strings.HasPrefix(err.Error(), c.want)) {
 			t.Errorf("%s: got %v, want an error starting with %q", name, err, c.want)
 		}
+	}
+}
+
+func TestAValidDurationPreservesDecodedFormattingUntilMutated(t *testing.T) {
+	var d Duration
+	if err := json.Unmarshal([]byte(`"300s"`), &d); err != nil {
+		t.Fatal(err)
+	}
+	if d.Duration != 5*time.Minute {
+		t.Fatalf("got %v, want 5m", d.Duration)
+	}
+	marshaled, err := json.Marshal(d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(marshaled) != `"300s"` {
+		t.Fatalf("got %s, want \"300s\"", marshaled)
+	}
+	if got := d.ToUnstructured(); got != "300s" {
+		t.Fatalf("ToUnstructured: got %q, want \"300s\"", got)
+	}
+	copied := d.DeepCopy()
+	if got, err := json.Marshal(copied); err != nil || string(got) != `"300s"` {
+		t.Fatalf("DeepCopy marshal: got %s (%v), want \"300s\"", got, err)
+	}
+	d.Duration = 10 * time.Minute
+	if got, err := json.Marshal(d); err != nil || string(got) != `"10m0s"` {
+		t.Fatalf("mutated marshal: got %s (%v), want \"10m0s\"", got, err)
 	}
 }

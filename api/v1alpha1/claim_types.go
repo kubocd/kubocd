@@ -32,6 +32,8 @@ type ClaimTarget struct {
 	// An existing Connection, in the namespace of the claim
 	// +kubebuilder:validation:Optional
 	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=253
+	// +kubebuilder:validation:Pattern="^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$"
 	Connection string `json:"connection,omitempty"`
 }
 
@@ -110,8 +112,10 @@ func init() {
 	SchemeBuilder.Register(&Claim{}, &ClaimList{})
 }
 
-// IsBound tells whether the status binds the claim, for its current spec.
+// IsBound tells whether the status binds the claim, for its current spec, while not terminating.
 func (claim *Claim) IsBound() bool {
-	return claim.Status.Phase == ClaimPhaseBound && claim.Status.Connection != "" &&
+	return claim.DeletionTimestamp.IsZero() &&
+		claim.Status.Phase == ClaimPhaseBound &&
+		claim.Status.Connection != "" &&
 		claim.Status.ObservedGeneration == claim.Generation
 }

@@ -62,6 +62,19 @@ spec:
                   This is NOT enforced by the controller, but just for the usage of a potential front end
                   Default: false
                 type: boolean
+              allowedNamespaces:
+                description: |-
+                  Namespaces explicitly allowed to read this Context across namespaces (as a Release context or parent Context).
+                  Private to the Context's own namespace when omitted or empty. Platform-configured Config.spec.defaultContexts
+                  entries are exempted on both automatic injection and explicit Release.spec.contexts references.
+                items:
+                  maxLength: 63
+                  minLength: 1
+                  pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
+                  type: string
+                maxItems: 256
+                type: array
+                x-kubernetes-list-type: set
               context:
                 description: |-
                   Context is a map of variables witches will be injected in the data model when rendering package template.
@@ -86,6 +99,7 @@ spec:
                   required:
                   - name
                   type: object
+                maxItems: 256
                 type: array
               protected:
                 description: |-
@@ -101,6 +115,11 @@ spec:
                   Context is the resulting context, after potential parent merging
                   if there is no parent, it is empty, so use the one from Spec.
                 x-kubernetes-preserve-unknown-fields: true
+              observedGeneration:
+                description: ObservedGeneration is the metadata.generation most recently
+                  reconciled into status.
+                format: int64
+                type: integer
               parents:
                 description: |-
                   Parents is a string to list our parents. Not technically used, but intended to be displayed

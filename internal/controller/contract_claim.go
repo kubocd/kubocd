@@ -33,20 +33,32 @@ import (
 	"github.com/google/cel-go/common/types"
 	"github.com/google/cel-go/common/types/ref"
 	"github.com/google/cel-go/interpreter"
-	"github.com/xeipuuv/gojsonschema"
 	"sigs.k8s.io/yaml"
 )
 
 // contractClaim is the claim section of a contract, compiled.
 type contractClaim struct {
 	schema   map[string]interface{}
-	goSchema *gojsonschema.Schema
+	goSchema *kuboschema.Schema
 	env      *cel.Env
 	checks   map[string]*cel.Ast
 }
 
 // resolveContractClaim compiles the claim section of contract. Without one, a claim can hold no requirement.
-func resolveContractClaim(contract kv1alpha1.ContractFacade) (*contractClaim, error) {
+// Results for persisted contracts with UID and ResourceVersion are cached in a bounded LRU.
+func resolveContractClaim(contract *kv1alpha1.ClusterContract) (*contractClaim, error) {
+	if key, ok := cacheKeyForContract(contract); ok {
+		if cached, hit := compiledContractClaimCache.get(key); hit {
+			return cached.claim, cached.err
+		}
+		claim, err := compileContractClaim(contract)
+		compiledContractClaimCache.put(key, compiledContractClaimEntry{claim: claim, err: err})
+		return claim, err
+	}
+	return compileContractClaim(contract)
+}
+
+func compileContractClaim(contract *kv1alpha1.ClusterContract) (*contractClaim, error) {
 	claim := contract.GetClaim()
 	raw := []byte(`{ "properties": {} }`)
 	checks := map[string]string{}
@@ -58,17 +70,17 @@ func resolveContractClaim(contract kv1alpha1.ContractFacade) (*contractClaim, er
 	}
 	sch := make(kuboschema.KuboSchema)
 	if err := yaml.UnmarshalStrict(raw, &sch); err != nil {
-		return nil, fmt.Errorf("claim: unable to parse the requirements schema: %w", err)
+		return nil, errors.New("claim: unable to parse the requirements schema")
 	}
-	schema, err := kuboschema.Kubo2openAPI(sch, false)
+	if len(sch) == 0 {
+		sch = kuboschema.KuboSchema{schemaKeyProperties: map[string]interface{}{}}
+	}
+	goSchema, err := kuboschema.Kubo2openAPISchema(sch, false)
 	if err != nil {
 		return nil, fmt.Errorf("claim: error on the requirements schema conversion: %w", err)
 	}
-	goSchema, err := gojsonschema.NewSchema(gojsonschema.NewGoLoader(schema))
-	if err != nil {
-		return nil, fmt.Errorf("claim: error on the requirements schema compilation: %w", err)
-	}
-	properties, _ := schema["properties"].(map[string]interface{})
+	schema := goSchema.Decoded()
+	properties, _ := schema[schemaKeyProperties].(map[string]interface{})
 	for _, name := range slices.Sorted(maps.Keys(properties)) {
 		if _, ok := checks[name]; !ok {
 			return nil, fmt.Errorf("claim: the requirement '%s' has no check", name)
@@ -101,7 +113,7 @@ func (c *contractClaim) unmetRequirement(ctx context.Context, requirements, conn
 	if requirements == nil {
 		requirements = map[string]interface{}{}
 	}
-	result, err := c.goSchema.Validate(gojsonschema.NewGoLoader(requirements))
+	result, err := c.goSchema.Validate(requirements)
 	if err != nil {
 		return "", errors.New("unable to check the requirements against the contract")
 	}
@@ -119,6 +131,8 @@ func (c *contractClaim) unmetRequirement(ctx context.Context, requirements, conn
 	}
 	return "", nil
 }
+
+var errCELTimeout = errors.New("CEL evaluation deadline exceeded")
 
 func (c *contractClaim) check(ctx context.Context, name string, requirements, connection map[string]interface{}, limits ConditionLimits) (bool, error) {
 	ast, ok := c.checks[name]
@@ -144,7 +158,7 @@ func (c *contractClaim) check(ctx context.Context, name string, requirements, co
 		return false, ctx.Err()
 	}
 	if errors.Is(evalCtx.Err(), context.DeadlineExceeded) {
-		return false, fmt.Errorf("the check '%s': CEL evaluation deadline exceeded", name)
+		return false, fmt.Errorf("the check '%s': %w", name, errCELTimeout)
 	}
 	var stopped interpreter.EvalCancelledError
 	if errors.As(err, &stopped) && stopped.Cause == interpreter.CostLimitExceeded {
@@ -187,14 +201,30 @@ var versionOperators = []versionOperator{
 	{"=", func(c int) bool { return c == 0 }},
 }
 
+const (
+	maxVersionInputLen    = 128
+	maxVersionComparisons = 16
+	maxVersionSegments    = 8
+)
+
 // versionSatisfies tells whether version meets constraint, a list of comparisons separated by commas
 // (">=15, <18"). Versions are compared number by number, a missing number counting as 0.
 func versionSatisfies(version, constraint string) (bool, error) {
+	if len(version) > maxVersionInputLen {
+		return false, fmt.Errorf("version exceeds maximum length of %d bytes", maxVersionInputLen)
+	}
+	if len(constraint) > maxVersionInputLen {
+		return false, fmt.Errorf("constraint exceeds maximum length of %d bytes", maxVersionInputLen)
+	}
 	v, err := parseVersion(version)
 	if err != nil {
 		return false, err
 	}
-	for _, comparison := range strings.Split(constraint, ",") {
+	comparisons := strings.Split(constraint, ",")
+	if len(comparisons) > maxVersionComparisons {
+		return false, fmt.Errorf("constraint exceeds maximum of %d comparisons", maxVersionComparisons)
+	}
+	for _, comparison := range comparisons {
 		comparison = strings.TrimSpace(comparison)
 		idx := slices.IndexFunc(versionOperators, func(op versionOperator) bool {
 			return strings.HasPrefix(comparison, op.symbol)
@@ -214,7 +244,13 @@ func versionSatisfies(version, constraint string) (bool, error) {
 }
 
 func parseVersion(version string) ([]uint64, error) {
+	if len(version) > maxVersionInputLen {
+		return nil, fmt.Errorf("version exceeds maximum length of %d bytes", maxVersionInputLen)
+	}
 	parts := strings.Split(strings.TrimSpace(version), ".")
+	if len(parts) > maxVersionSegments {
+		return nil, fmt.Errorf("version exceeds maximum of %d numeric segments", maxVersionSegments)
+	}
 	numbers := make([]uint64, len(parts))
 	for i, part := range parts {
 		n, err := strconv.ParseUint(part, 10, 64)

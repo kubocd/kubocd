@@ -29,8 +29,8 @@ import (
 	"kubocd/internal/kubopackage"
 	"kubocd/internal/misc"
 	"kubocd/internal/tmpl"
-	"strconv"
-	"strings"
+	"slices"
+	"time"
 
 	"github.com/go-logr/logr"
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
@@ -39,43 +39,42 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
-func HandleParameters(release *kv1alpha1.Release, kcontext map[string]interface{}, configStore configstore.ConfigStore, pckContainer *kubopackage.PckContainer) (map[string]interface{}, error) {
+func HandleParameters(
+	release *kv1alpha1.Release,
+	kcontext map[string]interface{},
+	configStore configstore.Configuration,
+	pckContainer *kubopackage.PckContainer,
+) (map[string]interface{}, error) {
+	return HandleParametersWithOptions(release, kcontext, configStore, pckContainer, true)
+}
 
-	var parametersStr string
-	if release.Spec.Parameters == nil || release.Spec.Parameters.Raw == nil || len(release.Spec.Parameters.Raw) == 0 {
-		parametersStr = "{}"
-		//return pckContainer.DefaultParameters, nil
-	} else {
-		parametersStr = string(release.Spec.Parameters.Raw)
-	}
-
-	var err error
-	jsonObject := strings.HasPrefix(parametersStr, "{")
-	if strings.Contains(parametersStr, "\\n") && parametersStr[0:1] != "{" { // If there is some '\n' and this is not JSON.
-		parametersStr, err = strconv.Unquote(parametersStr)
-		if err != nil {
-			return nil, fmt.Errorf("could not unquote parameter value: %w", err)
+func HandleParametersWithOptions(
+	release *kv1alpha1.Release,
+	kcontext map[string]interface{},
+	configStore configstore.Configuration,
+	pckContainer *kubopackage.PckContainer,
+	withholdUserMessages bool,
+) (map[string]interface{}, error) {
+	configStore = configstore.Snapshot(configStore)
+	var raw []byte
+	if release.Spec.Parameters != nil {
+		raw = release.Spec.Parameters.Raw
+		if len(raw) > maxParamRenderedBytes {
+			return nil, fmt.Errorf("spec.parameters exceeds maximum size of %d bytes", maxParamRenderedBytes)
 		}
-	}
-
-	parametersTmpl, err := tmpl.NewFromAny("", parametersStr, "", tmpl.ReleaseFunctions())
-	if err != nil && jsonObject {
-		// The text that parses as stored is kept, as a JSON escape can also be a Go escape in an action
-		if written := actionsAsWritten(parametersStr); written != parametersStr {
-			parametersTmpl, err = tmpl.NewFromAny("", written, "", tmpl.ReleaseFunctions())
+		if err := misc.CheckJSONBounds(raw, maxParamDepth, maxParamNodes); err != nil {
+			return nil, fmt.Errorf("spec.parameters %w", err)
 		}
-	}
-	if err != nil {
-		return nil, fmt.Errorf("could not create template from parameters: %w", err)
 	}
 	pModel, err := BuildModel(kcontext, nil, release, configStore)
 	if err != nil {
 		return nil, err
 	}
 
-	releaseParameters, err := parametersTmpl.RenderToMap(pModel)
+	state := newParamRenderState(withholdUserMessages)
+	releaseParameters, err := renderParametersObjectWithState(raw, pModel, state)
 	if err != nil {
-		return nil, fmt.Errorf("could not render parameters template: %w", err)
+		return nil, err
 	}
 
 	parameters := misc.MergeMaps(pckContainer.DefaultParameters, releaseParameters)
@@ -86,8 +85,8 @@ func HandleParameters(release *kv1alpha1.Release, kcontext map[string]interface{
 	}
 	if len(pckContainer.ParamConnectionDecls) > 0 {
 		// Templated defaults of connectionRef parameters are rendered against
-		// the Context (a literal default is rejected at groom time)
-		err = RenderRefDefaults(pckContainer.ParamConnectionDecls, parameters, releaseParameters, pModel)
+		// the Context using the same Tier 1 state as spec.parameters
+		err = renderRefDefaultsWithState(pckContainer.ParamConnectionDecls, parameters, releaseParameters, pModel, state)
 		if err != nil {
 			return nil, err
 		}
@@ -99,53 +98,88 @@ func HandleParameters(release *kv1alpha1.Release, kcontext map[string]interface{
 	return parameters, nil
 }
 
+// MaxReleaseContexts caps Release.spec.contexts entries to bound per-reconcile API lookups and indexing.
+const MaxReleaseContexts = 256
+
 // ComputeContext is aimed to be called by this reconciler, but also by the render CLI command
-func ComputeContext(ctx context.Context, k8sClient client.Client, release *kv1alpha1.Release, store configstore.ConfigStore, defaultContext map[string]interface{}) (map[string]interface{}, []kv1alpha1.NamespacedName, ReconcileError) {
+func ComputeContext(ctx context.Context, k8sClient client.Client, release *kv1alpha1.Release, store configstore.Configuration, defaultContext map[string]interface{}) (map[string]interface{}, []kv1alpha1.NamespacedName, ReconcileError) {
+	store = configstore.Snapshot(store)
+	if len(release.Spec.Contexts) > MaxReleaseContexts {
+		return nil, nil, NewReconcileError(fmt.Errorf("spec.contexts exceeds maximum of %d entries", MaxReleaseContexts), true, "TooManyContexts")
+	}
+	type contextEntry struct {
+		ref               kv1alpha1.NamespacedName
+		optional          bool
+		isPlatformDefault bool
+	}
 
-	optionalContexts := make(map[kv1alpha1.NamespacedName]bool)
-
-	contextList := make([]kv1alpha1.NamespacedName, 0, 3)
+	var defaultContexts []kv1alpha1.NamespacedName
+	var defaultNamespaceContexts []string
+	if store != nil {
+		defaultContexts = store.GetDefaultContexts()
+		defaultNamespaceContexts = store.GetDefaultNamespaceContexts()
+	}
+	contextList := make([]contextEntry, 0, 3)
 	if !release.Spec.SkipDefaultContext {
-		contextList = append(contextList, store.GetDefaultContexts()...)
-		for _, nsContextName := range store.GetDefaultNamespaceContexts() {
+		for _, defCtx := range defaultContexts {
+			contextList = append(contextList, contextEntry{ref: defCtx, isPlatformDefault: true})
+		}
+		for _, nsContextName := range defaultNamespaceContexts {
 			nsContext := kv1alpha1.NamespacedName{
 				Namespace: release.GetNamespace(),
 				Name:      nsContextName,
 			}
-			contextList = append(contextList, nsContext)
-			optionalContexts[nsContext] = true
+			contextList = append(contextList, contextEntry{ref: nsContext, optional: true})
 		}
 	}
-	contextList = append(contextList, release.Spec.Contexts...)
+	for _, ref := range release.Spec.Contexts {
+		if ref.Namespace == "" {
+			ref.Namespace = release.GetNamespace()
+		}
+		contextList = append(contextList, contextEntry{
+			ref:               ref,
+			isPlatformDefault: slices.Contains(defaultContexts, ref),
+		})
+	}
 	effectiveContextList := make([]kv1alpha1.NamespacedName, 0, len(contextList))
-	resultContext := defaultContext
-	for _, contextRef := range contextList {
+	var resultContext map[string]interface{}
+	if defaultContext != nil {
+		// Deep-copy once up front so in-place merges never mutate cached package defaults.
+		resultContext = DeepCopyTree(defaultContext)
+	}
+	budget := newContextMergeBudget(MaxContextRawBytes, MaxMergedContextBytes, MaxMergedContextNodes)
+	for _, entry := range contextList {
 		contextObj := &kv1alpha1.Context{}
-		err := k8sClient.Get(ctx, contextRef.ToObjectKey(), contextObj)
+		err := k8sClient.Get(ctx, entry.ref.ToObjectKey(), contextObj)
 		if err != nil {
 			if k8serrors.IsNotFound(err) {
-				if optionalContexts[contextRef] {
+				if entry.optional {
 					continue // This specific context may not exist. This is not an error
-				} else {
-					return nil, nil, NewReconcileError(fmt.Errorf("context '%s' not found", contextRef.String()), true, "ContextNotFound")
 				}
-			} else {
-				return nil, nil, NewReconcileError(err, false, "ContextRetrieval")
+				return nil, nil, NewReconcileError(fmt.Errorf("context '%s' not found or not accessible", entry.ref.String()), true, "ContextNotFound")
 			}
+			return nil, nil, NewReconcileError(fmt.Errorf("could not get context '%s': %s", entry.ref.String(), apiError(err)), false, "ContextRetrieval")
 		}
-		if contextObj.Status.Phase != kv1alpha1.ContextPhaseReady {
-			return nil, nil, NewReconcileError(fmt.Errorf("context '%s' is in error", contextRef.String()), true, "ContextRetrieval")
+		if !entry.isPlatformDefault && !contextObj.AllowsNamespace(release.GetNamespace()) {
+			return nil, nil, NewReconcileError(fmt.Errorf("context '%s' not found or not accessible", entry.ref.String()), true, "ContextNotFound")
+		}
+		if !contextObj.IsReady() {
+			return nil, nil, NewReconcileError(fmt.Errorf("context '%s' is in error", entry.ref.String()), true, "ContextRetrieval")
 		}
 		// OK. Merge our info on top
-		ctx := contextObj.Status.Context
-		if ctx == nil {
-			ctx = contextObj.Spec.Context
+		ctxData := contextObj.Status.Context
+		if ctxData == nil {
+			ctxData = contextObj.Spec.Context
 		}
-		resultContext, err = mergeContext(resultContext, ctx)
+		resultContext, err = budget.merge(resultContext, ctxData)
 		if err != nil {
-			return nil, nil, NewReconcileError(fmt.Errorf("unable to merge context: %w", err), true, "ContextMerge")
+			reason := "ContextMerge"
+			if errors.Is(err, errContextTooLarge) {
+				reason = reasonContextTooLarge
+			}
+			return nil, nil, NewReconcileError(fmt.Errorf("unable to merge context: %w", err), true, reason)
 		}
-		effectiveContextList = append(effectiveContextList, contextRef)
+		effectiveContextList = append(effectiveContextList, entry.ref)
 	}
 	return resultContext, effectiveContextList, nil
 }
@@ -174,8 +208,21 @@ func buildConditionStatusByType(conditions []metav1.Condition, repoKind string, 
 	return statusByType
 }
 
+// MinReconcileInterval is the minimum interval applied to generated Flux OCIRepository,
+// HelmRepository, and HelmRelease objects so tenant durations such as 1ms cannot trigger
+// continuous polling storms against shared Flux workers or upstream registries.
+const MinReconcileInterval = 30 * time.Second
+
+func clampMinInterval(d metav1.Duration) metav1.Duration {
+	if d.Duration < MinReconcileInterval {
+		return metav1.Duration{Duration: MinReconcileInterval}
+	}
+	return d
+}
+
 // GroomRelease is aimed to be called by this reconciler, but also by the render CLI command
-func GroomRelease(release *kv1alpha1.Release, logger logr.Logger, configStore configstore.ConfigStore) {
+func GroomRelease(release *kv1alpha1.Release, logger logr.Logger, configStore configstore.Configuration) {
+	configStore = configstore.Snapshot(configStore)
 	if release.Spec.TargetNamespace == "" {
 		release.Spec.TargetNamespace = release.Namespace
 	}
@@ -195,8 +242,14 @@ func GroomRelease(release *kv1alpha1.Release, logger logr.Logger, configStore co
 	if release.Spec.Debug == nil {
 		release.Spec.Debug = &kv1alpha1.ReleaseDebug{}
 	}
-	if misc.IsZero(release.Spec.Package.Interval) {
-		release.Spec.Package.Interval = kv1alpha1.NewDuration(configStore.GetDefaultPackageInterval())
+	if release.Spec.Package.Interval.Duration <= 0 {
+		if configStore != nil {
+			release.Spec.Package.Interval = kv1alpha1.NewDuration(configStore.GetDefaultPackageInterval())
+		} else {
+			release.Spec.Package.Interval = kv1alpha1.NewDuration(MinReconcileInterval)
+		}
+	} else if release.Spec.Package.Interval.Duration < MinReconcileInterval {
+		release.Spec.Package.Interval = kv1alpha1.NewDuration(MinReconcileInterval)
 	}
 	for i := range release.Spec.Contexts {
 		kCtx := &release.Spec.Contexts[i]
@@ -214,8 +267,19 @@ var errReleaseModel = errors.New("could not build the model of the templates: th
 // BuildModel builds the data given to the templates of a Release and of its
 // package, without the inputs.
 func BuildModel(context map[string]interface{}, parameters map[string]interface{}, release *kv1alpha1.Release,
-	store configstore.ConfigStore) (map[string]interface{}, error) {
-	releaseMap, err := misc.ObjectToMap(release)
+	store configstore.Configuration) (map[string]interface{}, error) {
+	store = configstore.Snapshot(store)
+	var imageRedirects []*kv1alpha1.ImageRedirectSpec
+	if store != nil {
+		imageRedirects = store.GetImageRedirects()
+	}
+	releaseObj := release
+	if release != nil && len(release.ManagedFields) > 0 {
+		copied := *release
+		copied.ManagedFields = nil
+		releaseObj = &copied
+	}
+	releaseMap, err := misc.ObjectToMap(releaseObj)
 	if err != nil {
 		return nil, errReleaseModel
 	}
@@ -223,7 +287,7 @@ func BuildModel(context map[string]interface{}, parameters map[string]interface{
 		"Context":              context,
 		"Parameters":           parameters,
 		"Release":              releaseMap,
-		tmpl.ImageRedirectsKey: tmpl.ImageRedirectTable(store.GetImageRedirects()),
+		tmpl.ImageRedirectsKey: tmpl.ImageRedirectTable(imageRedirects),
 	}
 	return model, nil
 }

@@ -1,7 +1,11 @@
 
-{{ if and .Values.controller.enabled  .Values.controller.metrics.enabled }}
+{{- $controllerEnabled := eq (include "kubocd.controller.enabled" .) "true" }}
+{{- $metricsEnabled := eq (include "kubocd.controller.metrics.enabled" .) "true" }}
+{{- $metricsSecured := eq (include "kubocd.controller.metrics.secured" .) "true" }}
+{{- $metrics := .Values.controller.metrics | default dict }}
+{{ if and $controllerEnabled $metricsEnabled $metricsSecured }}
 
-{{ if not .Values.controller.metrics.certificateClusterIssuer }}
+{{ if not $metrics.certificateClusterIssuer }}
 ---
 apiVersion: cert-manager.io/v1
 kind: Issuer
@@ -35,12 +39,12 @@ spec:
     - {{ include "kubocd.controller.metrics.serviceName" . }}.{{ .Release.Namespace }}.svc
     - {{ include "kubocd.controller.metrics.serviceName" . }}.{{ .Release.Namespace }}.svc.cluster.local
   issuerRef:
-{{- if not .Values.controller.metrics.certificateClusterIssuer }}
+{{- if not $metrics.certificateClusterIssuer }}
     kind: Issuer
     name: {{ include "kubocd.controller.metrics.certificateSelfSignedIssuerName" . }}
 {{- else }}
     kind: ClusterIssuer
-    name: {{ .Values.controller.metrics.certificateClusterIssuer}}
+    name: {{ $metrics.certificateClusterIssuer | quote }}
 {{- end }}
   secretName: {{ include "kubocd.controller.metrics.secretName" . }}
 

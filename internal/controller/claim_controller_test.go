@@ -92,19 +92,16 @@ func TestAClaimOnAConnectionIsBoundWhenTheConnectionMeetsItsRequirements(t *test
 		"no requirement": {func(_ *kv1alpha1.ClusterContract, _ *kv1alpha1.Connection, claim *kv1alpha1.Claim) {
 			claim.Spec.Requirements = nil
 		}, false, ""},
-		"no contract and no requirement": {func(_ *kv1alpha1.ClusterContract, connection *kv1alpha1.Connection, claim *kv1alpha1.Claim) {
+		"missing contract": {func(_ *kv1alpha1.ClusterContract, connection *kv1alpha1.Connection, claim *kv1alpha1.Claim) {
 			connection.Spec.Values = nil
 			claim.Spec.Requirements = nil
-		}, true, ""},
+		}, true, "contract 'database-v1' not found"},
 		"unmet requirement": {func(_ *kv1alpha1.ClusterContract, _ *kv1alpha1.Connection, claim *kv1alpha1.Claim) {
 			claim.Spec.Requirements = &apiextensionsv1.JSON{Raw: []byte(`{"serverVersion": ">=17"}`)}
 		}, false, "requirement 'serverVersion' is not met by connection 'ext-pg'"},
 		"unknown requirement": {func(_ *kv1alpha1.ClusterContract, _ *kv1alpha1.Connection, claim *kv1alpha1.Claim) {
 			claim.Spec.Requirements = &apiextensionsv1.JSON{Raw: []byte(`{"size": "10Gi"}`)}
 		}, false, "invalid requirements: "},
-		"no contract and a requirement": {func(_ *kv1alpha1.ClusterContract, connection *kv1alpha1.Connection, _ *kv1alpha1.Claim) {
-			connection.Spec.Values = nil
-		}, true, "invalid requirements: "},
 		"missing connection": {func(_ *kv1alpha1.ClusterContract, _ *kv1alpha1.Connection, claim *kv1alpha1.Claim) {
 			claim.Spec.Target.Connection = "other"
 		}, false, "connection 'other' not found"},
@@ -200,5 +197,35 @@ func TestARefusedReadOfTheConnectionOfAClaimIsReturned(t *testing.T) {
 	}
 	if got.Status.Phase != "" {
 		t.Fatalf("got status %+v, want none", got.Status)
+	}
+}
+
+func TestRecreatedClusterContractAtGeneration1BlocksStaleConnectionUntilRevalidated(t *testing.T) {
+	contract, connection, claim := claimFixtures()
+	contract.Generation = 1
+	contract.UID = "contract-uid-new"
+	connection.Generation = 1
+	connection.Status.ObservedGeneration = 1
+	connection.Status.ContractGeneration = 1
+	connection.Status.ContractUID = "contract-uid-old"
+
+	k8sClient := claimClient(t, nil, contract, connection, claim)
+	got, err := reconcileClaim(t, k8sClient, record.NewFakeRecorder(10), claim)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Status.Phase != kv1alpha1.ClaimPhaseUnbound || !strings.Contains(got.Status.Message, "has not observed") {
+		t.Fatalf("stale Connection from deleted ClusterContract at gen 1 was bound: %+v", got.Status)
+	}
+
+	// Once ConnectionReconciler re-validates against the recreated ClusterContract and stamps ContractUID, Claim binds.
+	connection.Status.ContractUID = contract.UID
+	k8sClient2 := claimClient(t, nil, contract, connection, claim)
+	got2, err := reconcileClaim(t, k8sClient2, record.NewFakeRecorder(10), claim)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got2.Status.Phase != kv1alpha1.ClaimPhaseBound || got2.Status.Connection != "ext-pg" {
+		t.Fatalf("revalidated Connection failed to bind: %+v", got2.Status)
 	}
 }

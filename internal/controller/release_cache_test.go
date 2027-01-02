@@ -23,6 +23,7 @@ import (
 	kv1alpha1 "kubocd/api/v1alpha1"
 	"kubocd/internal/cache"
 	"kubocd/internal/configstore"
+	"kubocd/internal/kubopackage"
 	"os"
 	"path/filepath"
 	"sync/atomic"
@@ -59,6 +60,11 @@ func (s *movingVersion) Version() uint64 {
 	return s.version.Add(1)
 }
 
+func newDurationPtr(d time.Duration) *kv1alpha1.Duration {
+	v := kv1alpha1.NewDuration(d)
+	return &v
+}
+
 func TestAChangeOfTheConfigsReachesAPackageInCache(t *testing.T) {
 	testbed := newReleaseTestbed(t, fmt.Sprintf(afterRenderPackage, "", ""), "", afterRenderContext)
 	cached := &recordingCache{Cache: testbed.reconciler.PackageCache}
@@ -69,7 +75,7 @@ func TestAChangeOfTheConfigsReachesAPackageInCache(t *testing.T) {
 	}{
 		{nil, 2 * time.Minute, 30 * time.Minute},
 		{[]kv1alpha1.Config{{ObjectMeta: metav1.ObjectMeta{Name: "config"}, Spec: kv1alpha1.ConfigSpec{
-			DefaultHelmTimeout: &metav1.Duration{Duration: 7 * time.Minute}, DefaultHelmInterval: &metav1.Duration{Duration: 9 * time.Minute}}}},
+			DefaultHelmTimeout: newDurationPtr(7 * time.Minute), DefaultHelmInterval: newDurationPtr(9 * time.Minute)}}},
 			7 * time.Minute, 9 * time.Minute},
 	} {
 		if want.configs != nil {
@@ -112,12 +118,21 @@ func TestThePackageInCacheWeighsItsManifests(t *testing.T) {
 	if got := testbed.reconcile(t); got.err != nil {
 		t.Fatal(got.err)
 	}
-	status, err := os.ReadFile(filepath.Join(testbed.reconciler.ServerRoot, "hr", "apps", "demo", "status.yaml"))
+	status, err := os.ReadFile(filepath.Join(testbed.reconciler.ServerRoot, "meta", "apps", "demo", "status.yaml"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if want := int64(len(manifest) + len(status)); len(cached.weights) != 1 || cached.weights[0] != want {
-		t.Fatalf("got the weights %v, want one of %d bytes", cached.weights, want)
+	rawBytes := int64(len(manifest) + len(status))
+	if len(cached.sets) != 1 || len(cached.weights) != 1 {
+		t.Fatalf("got %d sets / %d weights, want 1", len(cached.sets), len(cached.weights))
+	}
+	entry := testbed.reconciler.PackageCache.Get(cached.sets[0])
+	if entry == nil {
+		t.Fatalf("expected cached package entry for %q", cached.sets[0])
+	}
+	container := entry.(*kubopackage.PckContainer)
+	if minWant := container.CacheWeight(rawBytes); cached.weights[0] < minWant || minWant < rawBytes {
+		t.Fatalf("got the weights %v, want at least %d bytes (raw %d)", cached.weights, minWant, rawBytes)
 	}
 }
 
@@ -143,7 +158,18 @@ func withRevision(t *testing.T, revision string) func(*ReleaseReconciler) {
 		if err := r.Update(ctx, helmRepository); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(filepath.Join(r.ServerRoot, "hr", "apps", "demo", "revision.txt"), []byte(revision), 0o600); err != nil {
+		_, revDigest, err := kubopackage.ExtractRevisionDigest(revision)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(r.ServerRoot, "meta", "apps", "demo", "revision.txt"), []byte(revision), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		hrDir := filepath.Join(r.ServerRoot, "hr", "apps", "demo", revDigest)
+		if err := os.MkdirAll(hrDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(hrDir, "index.yaml"), []byte("apiVersion: v1\nentries: {}\n"), 0o600); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -169,5 +195,59 @@ func TestTwoReleasesTakeTurnsInACacheOfOnePackage(t *testing.T) {
 	}
 	if len(shared.sets) != 4 {
 		t.Fatalf("got the packages %q put in the cache, want each loaded again at each pass", shared.sets)
+	}
+}
+
+func TestPackageCacheIsIsolatedAcrossReleasesWithSameRevision(t *testing.T) {
+	shared := &recordingCache{Cache: cache.NewCache(time.Minute, 10, 4<<20, logr.Discard())}
+	victim := newReleaseTestbed(t, fmt.Sprintf(reconciledPackage, "owner: victim"), "", "")
+	attacker := newReleaseTestbed(t, fmt.Sprintf(reconciledPackage, "owner: attacker"), "", "")
+	victim.reconciler.PackageCache, attacker.reconciler.PackageCache = shared, shared
+
+	// Give the two Releases distinct UIDs while keeping the exact same OCI revision string.
+	setReleaseUID := func(tb *releaseTestbed, uid types.UID) {
+		ctx := context.Background()
+		rel := demoRelease(t, tb)
+		rel.UID = uid
+		if err := tb.client.Update(ctx, rel); err != nil {
+			t.Fatal(err)
+		}
+		ociKey := types.NamespacedName{Namespace: "apps", Name: fmt.Sprintf(OciRepositoryNameFormat, "demo")}
+		oci := &sourcev1.OCIRepository{}
+		if err := tb.client.Get(ctx, ociKey, oci); err != nil {
+			t.Fatal(err)
+		}
+		oci.OwnerReferences[0].UID = uid
+		if err := tb.client.Update(ctx, oci); err != nil {
+			t.Fatal(err)
+		}
+		hrKey := types.NamespacedName{Namespace: "apps", Name: fmt.Sprintf(HelmRepositoryNameFormat, "demo")}
+		hr := &sourcev1.HelmRepository{}
+		if err := tb.client.Get(ctx, hrKey, hr); err != nil {
+			t.Fatal(err)
+		}
+		hr.OwnerReferences[0].UID = uid
+		if err := tb.client.Update(ctx, hr); err != nil {
+			t.Fatal(err)
+		}
+	}
+	setReleaseUID(victim, "victim-uid")
+	setReleaseUID(attacker, "attacker-uid")
+
+	// Attacker populates the shared cache first, then victim reconciles (twice so the second pass reads cache).
+	if got := attacker.reconcile(t); got.err != nil {
+		t.Fatal(got.err)
+	}
+	if got := victim.reconcile(t); got.err != nil {
+		t.Fatal(got.err)
+	}
+	if got := victim.reconcile(t); got.err != nil {
+		t.Fatal(got.err)
+	}
+	if got := string(getDemoMain(t, victim).Spec.Values.Raw); got != `{"owner":"victim"}` {
+		t.Fatalf("victim rendered poisoned values %s, want {\"owner\":\"victim\"}", got)
+	}
+	if got := string(getDemoMain(t, attacker).Spec.Values.Raw); got != `{"owner":"attacker"}` {
+		t.Fatalf("attacker rendered unexpected values %s, want {\"owner\":\"attacker\"}", got)
 	}
 }

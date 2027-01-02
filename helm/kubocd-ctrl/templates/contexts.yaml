@@ -3,14 +3,21 @@
 apiVersion: kubocd.kubotal.io/v1alpha1
 kind: Context
 metadata:
-  name: {{ required "name must be defined" .name }}
-  namespace: {{ required "namespace must be defined" .namespace  }}
+  name: {{ required "name must be defined" .name | quote }}
+  namespace: {{ required "namespace must be defined" .namespace | quote }}
 spec:
   {{- with .description }}
-  description: {{ . }}
+  description: {{ . | quote }}
   {{- end }}
-  {{- with .protected }}
-  protected: {{ . }}
+  {{- if and (hasKey . "protected") (not (kindIs "invalid" .protected)) }}
+  {{- if not (kindIs "bool" .protected) }}
+  {{- fail (printf "invalid value %v for contexts[%s].protected: expected a boolean (true or false)" .protected .name) }}
+  {{- end }}
+  protected: {{ .protected }}
+  {{- end }}
+  {{- with .allowedNamespaces }}
+  allowedNamespaces:
+{{- toYaml . | nindent 4 }}
   {{- end }}
   {{- with .parents }}
   parents:

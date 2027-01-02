@@ -35,6 +35,10 @@ import (
 type Duration struct {
 	time.Duration
 
+	// raw holds the original decoded string of a valid duration so updates
+	// preserve exact user formatting (such as "300s" instead of "5m0s").
+	raw string
+
 	// invalid holds the text that did not decode as a duration
 	invalid *string
 }
@@ -60,25 +64,31 @@ func (d *Duration) UnmarshalJSON(b []byte) error {
 		*d = Duration{invalid: &text}
 		return nil
 	}
-	*d = Duration{Duration: parsed}
+	*d = Duration{Duration: parsed, raw: text}
 	return nil
 }
 
-// MarshalJSON implements json.Marshaler. An invalid Duration writes back the
-// text it was decoded from, so that an update of the object keeps it.
-func (d Duration) MarshalJSON() ([]byte, error) {
+func (d Duration) marshalText() string {
 	if d.invalid != nil {
-		return json.Marshal(*d.invalid)
+		return *d.invalid
 	}
-	return json.Marshal(d.String())
+	if d.raw != "" {
+		if parsed, err := time.ParseDuration(d.raw); err == nil && parsed == d.Duration {
+			return d.raw
+		}
+	}
+	return d.String()
+}
+
+// MarshalJSON implements json.Marshaler. Every decoded Duration writes back
+// the original text it was decoded from so updates preserve exact formatting.
+func (d Duration) MarshalJSON() ([]byte, error) {
+	return json.Marshal(d.marshalText())
 }
 
 // ToUnstructured implements the value.UnstructuredConverter interface.
 func (d Duration) ToUnstructured() interface{} {
-	if d.invalid != nil {
-		return *d.invalid
-	}
-	return d.String()
+	return d.marshalText()
 }
 
 // Validate tells why the Duration cannot be used: a text that is not a
@@ -152,6 +162,40 @@ func (spec *ReleaseSpec) ValidateDurations() error {
 		if err := check(fmt.Sprintf("moduleOverrides[%d].interval", i), override.Interval); err != nil {
 			return err
 		}
+	}
+	return nil
+}
+
+// ValidateDurations returns the first duration of ConfigSpec that cannot be used, with its path.
+func (spec *ConfigSpec) ValidateDurations() error {
+	check := func(path string, d *Duration) error {
+		if d == nil {
+			return nil
+		}
+		if err := d.Validate(); err != nil {
+			return fmt.Errorf("spec.%s: %w", path, err)
+		}
+		return nil
+	}
+	for i, redirect := range spec.PackageRedirects {
+		if redirect == nil {
+			return fmt.Errorf("spec.packageRedirects[%d]: entry cannot be null", i)
+		}
+		if err := check(fmt.Sprintf("packageRedirects[%d].interval", i), &redirect.Interval); err != nil {
+			return err
+		}
+		if err := check(fmt.Sprintf("packageRedirects[%d].timeout", i), redirect.Timeout); err != nil {
+			return err
+		}
+	}
+	if err := check("defaultHelmTimeout", spec.DefaultHelmTimeout); err != nil {
+		return err
+	}
+	if err := check("defaultHelmInterval", spec.DefaultHelmInterval); err != nil {
+		return err
+	}
+	if err := check("defaultPackageInterval", spec.DefaultPackageInterval); err != nil {
+		return err
 	}
 	return nil
 }

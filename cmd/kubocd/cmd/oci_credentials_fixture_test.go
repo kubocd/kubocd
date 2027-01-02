@@ -256,8 +256,8 @@ func installOCIFixture(t *testing.T, f *ociRegistryFixture, credentials string) 
 	previous := http.DefaultTransport
 	http.DefaultTransport = f
 	t.Cleanup(func() { http.DefaultTransport = previous })
-	for _, key := range []string{"KCD_OCI_USER", "KCD_OCI_SECRET", "KCD_OCI_REGISTRY_TEST_USER",
-		"KCD_OCI_REGISTRY_TEST_SECRET"} {
+	for _, key := range []string{"KCD_OCI_USER", "KCD_OCI_SECRET", "KCD_OCI_REGISTRY_TEST_HOST",
+		"KCD_OCI_REGISTRY_TEST_USER", "KCD_OCI_REGISTRY_TEST_SECRET", "KCD_OCI_CREDENTIAL_HOSTS"} {
 		t.Setenv(key, "")
 	}
 	helper := filepath.Join(t.TempDir(), "credentials")
@@ -267,6 +267,7 @@ func installOCIFixture(t *testing.T, f *ociRegistryFixture, credentials string) 
 		t.Setenv("KCD_OCI_USER", ociTestUser)
 		t.Setenv("KCD_OCI_SECRET", ociTestSecret)
 	case ociTestRegistryMode:
+		t.Setenv("KCD_OCI_REGISTRY_TEST_HOST", ociTestHost)
 		t.Setenv("KCD_OCI_REGISTRY_TEST_USER", ociTestUser)
 		t.Setenv("KCD_OCI_REGISTRY_TEST_SECRET", ociTestSecret)
 	case "helper":

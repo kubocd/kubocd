@@ -17,10 +17,12 @@ limitations under the License.
 package misc
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -95,5 +97,66 @@ func TestYamlDecodeRejectsKeysThatAreTheSameAsStrings(t *testing.T) {
 				t.Fatalf("got outcomes %v, want 200 times %q", outcomes, c.want)
 			}
 		})
+	}
+}
+
+func TestYamlDecodeFailsClosedOnAliasAmplificationAndExcessDepth(t *testing.T) {
+	var b strings.Builder
+	b.WriteString("anchor: &a ")
+	b.WriteString(strings.Repeat("x", 16<<10))
+	b.WriteString("\nitems:\n")
+	for range 600 {
+		b.WriteString("  - *a\n")
+	}
+	target := map[string]interface{}{}
+	err := YamlDecode(b.String(), &target)
+	if !errors.Is(err, ErrYAMLTooManyNodes) {
+		t.Fatalf("expected ErrYAMLTooManyNodes on flat alias scalar amplification, got %v", err)
+	}
+
+	var deep strings.Builder
+	for i := range 70 {
+		deep.WriteString(strings.Repeat("  ", i))
+		deep.WriteString("k:\n")
+	}
+	deep.WriteString(strings.Repeat("  ", 70))
+	deep.WriteString("v: 1\n")
+	err = YamlDecode(deep.String(), &target)
+	if !errors.Is(err, ErrYAMLTooDeep) {
+		t.Fatalf("expected ErrYAMLTooDeep on deep YAML nesting, got %v", err)
+	}
+}
+
+func TestAny2YamlEscapesC1ControlCharsAndPreservesStructFieldOrder(t *testing.T) {
+	type orderedSample struct {
+		Zeta  string `json:"zeta"`
+		Alpha string `json:"alpha"`
+		Mid   string `json:"mid"`
+	}
+	in := orderedSample{
+		Zeta:  "csi:\u009b31mRED\u0080\u0085\u009f",
+		Alpha: "del:\x7f_esc:\x1b_nul:\x00",
+		Mid:   "plain-utf8-é",
+	}
+	outBytes, err := MarshalYAML(in)
+	if err != nil {
+		t.Fatalf("MarshalYAML failed on C1/C0 control runes: %v", err)
+	}
+	anyOut := string(Any2Yaml(in))
+	if anyOut != string(outBytes) {
+		t.Fatalf("Any2Yaml mismatch with MarshalYAML:\n%s\nvs\n%s", anyOut, outBytes)
+	}
+	zIdx := strings.Index(anyOut, "zeta:")
+	aIdx := strings.Index(anyOut, "alpha:")
+	mIdx := strings.Index(anyOut, "mid:")
+	if zIdx < 0 || aIdx <= zIdx || mIdx <= aIdx {
+		t.Fatalf("struct field order was not preserved in YAML output:\n%s", anyOut)
+	}
+	decoded := map[string]interface{}{}
+	if err := YamlDecode(anyOut, &decoded); err != nil {
+		t.Fatalf("YamlDecode failed on MarshalYAML output: %v\n%s", err, anyOut)
+	}
+	if decoded["zeta"] != in.Zeta || decoded["alpha"] != in.Alpha || decoded["mid"] != in.Mid {
+		t.Fatalf("round-trip mismatch: got %#v", decoded)
 	}
 }

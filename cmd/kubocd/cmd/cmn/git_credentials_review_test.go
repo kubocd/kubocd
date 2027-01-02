@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"os"
 	"strconv"
 	"strings"
 	"testing"
@@ -156,8 +157,11 @@ func TestGitSafeAtSignsRemainReadable(t *testing.T) {
 			return nil, errors.New("failure at https://git.test/repo.git?owner=dev@work")
 		}))
 		_, err := gitCaptureClone(t, "https://git.test/repo.git", SourceOptions{})
-		if err == nil || !strings.Contains(err.Error(), "owner=dev@work") {
-			t.Errorf("query lost: %v", err)
+		if err == nil || !strings.Contains(err.Error(), "failure at https://git.test/repo.git") {
+			t.Errorf("safe host/path lost on query with @: %v", err)
+		}
+		if strings.Contains(err.Error(), "owner=dev@work") {
+			t.Errorf("query string must be stripped from git diagnostics: %v", err)
 		}
 	})
 	t.Run("emailInProse", func(t *testing.T) {
@@ -169,4 +173,143 @@ func TestGitSafeAtSignsRemainReadable(t *testing.T) {
 			t.Errorf("prose email lost: %v", err)
 		}
 	})
+}
+
+func TestGitShortHostSSHAtInPathAndHTTPQueryTokenGates(t *testing.T) {
+	const sshShortHostAtPath = "ssh://git@gitlab/org/repo@v1.git"
+	if got := StripURLCredentials(sshShortHostAtPath); got != sshShortHostAtPath {
+		t.Fatalf("StripURLCredentials(%q) = %q, want preserved", sshShortHostAtPath, got)
+	}
+	if _, err := newGitCredentialPolicy(sshShortHostAtPath); err != nil {
+		t.Fatalf("newGitCredentialPolicy(%q) failed: %v", sshShortHostAtPath, err)
+	}
+
+	// Plain-HTTP Git URL with query token is rejected before hitting the network.
+	if _, err := newGitCredentialPolicy("http://git.test/org/repo.git?token=SECRET_Q_TOKEN"); err == nil ||
+		!strings.Contains(err.Error(), gitCredentialsTLS) {
+		t.Fatalf("expected gitCredentialsTLS on plain-HTTP Git query token, got %v", err)
+	}
+
+	// HTTPS Git URL with query token marks policy authenticated, blocks cross-origin redirects,
+	// and scrubs query secret values even when echoed outside the URL in diagnostics.
+	httpsPolicy, err := newGitCredentialPolicy("https://git.test/org/repo.git?token=SECRET_Q_TOKEN")
+	if err != nil || !httpsPolicy.authenticated {
+		t.Fatalf("expected authenticated HTTPS query-token policy, got (%+v, %v)", httpsPolicy, err)
+	}
+	reqCross, err := http.NewRequest(http.MethodGet, "https://evil.test/org/repo.git/info/refs", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reqOrigin, err := http.NewRequest(http.MethodGet, "https://git.test/org/repo.git/info/refs", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rerr := httpsPolicy.checkRedirect(reqCross, []*http.Request{reqOrigin}); rerr == nil ||
+		!strings.Contains(rerr.Error(), gitCredentialsOrigin) {
+		t.Fatalf("expected cross-origin redirect refusal on HTTPS query-token clone, got %v", rerr)
+	}
+	redacted := httpsPolicy.redact(
+		"server rejected token SECRET_Q_TOKEN on https://cdn.test/x?sig=DYN_SIG_999 (DYN_SIG_999)",
+	)
+	if strings.Contains(redacted, "SECRET_Q_TOKEN") || strings.Contains(redacted, "DYN_SIG_999") {
+		t.Fatalf("query secret leaked in redacted diagnostic: %q", redacted)
+	}
+
+	// Malformed non-HTTP(S) userinfo (e.g. unencoded '#' in SSH token before '@') is rejected and scrubbed,
+	// whereas local file:/// paths containing '@' in directory names remain intact.
+	for _, badSSH := range []string{
+		"ssh://s3cr3tToken#pass@git.test/repo.git",
+		"ssh://tok@en#sec@git.test/repo.git",
+		"ssh://tok@en/pass@git.test/repo.git",
+		"ssh://tok@en/pass@gitlab/org/repo.git",
+		"ssh://tok@en/pass@git.test/repo%25name.git",
+		"ssh://tok@en/pass@github.com:org/repo.git",
+		"ssh://tok@en/pass@git.test/",
+		"ssh://tok@en/pass@git.test:22",
+		"ssh://tok@en/pass@10.0.0.1",
+		"ssh://git@en/pass@git.test./repo.git",
+		"ssh://tok@en/pass@git.test.",
+		"ssh://git@en/pass@git.test",
+	} {
+		if _, err := newGitCredentialPolicy(badSSH); err == nil {
+			t.Fatalf("expected malformed SSH userinfo %q to be rejected", badSSH)
+		}
+		stripped := StripURLCredentials(badSSH)
+		if strings.Contains(stripped, "s3cr3tToken") ||
+			strings.Contains(stripped, "tok") ||
+			strings.Contains(stripped, "pass") ||
+			strings.Contains(stripped, "sec") {
+			t.Fatalf("StripURLCredentials(%q) leaked malformed secret: %q", badSSH, stripped)
+		}
+	}
+	for _, goodSSH := range []string{
+		sshShortHostAtPath,
+		"ssh://git@gitlab/team@work/repo.git",
+		"ssh://git@gitlab/org/app@v1.0/repo.git",
+		"ssh://git@gitlab/org/chart@1.2.3/repo.git",
+	} {
+		if got := StripURLCredentials(goodSSH); got != goodSSH {
+			t.Fatalf("StripURLCredentials(%q) = %q, want preserved", goodSSH, got)
+		}
+		p, err := newGitCredentialPolicy(goodSSH)
+		if err != nil {
+			t.Fatalf("newGitCredentialPolicy(%q) failed: %v", goodSSH, err)
+		}
+		wantRedacted := strings.Replace(goodSSH, "ssh://git@", "ssh://", 1)
+		for _, tmplFmt := range []string{
+			"Cloning %s",
+			"fatal: repository '%s' not found",
+			"clone failed (%s)",
+			"%s: permission denied",
+		} {
+			inMsg := fmt.Sprintf(tmplFmt, goodSSH)
+			wantMsg := fmt.Sprintf(tmplFmt, wantRedacted)
+			if gotRedacted := p.redact(inMsg); gotRedacted != wantMsg {
+				t.Fatalf("policy.redact(%q) = %q, want %q", inMsg, gotRedacted, wantMsg)
+			}
+		}
+	}
+	const localAtFile = "file:///tmp/repo@v1/demo.git"
+	if got := StripURLCredentials(localAtFile); got != localAtFile {
+		t.Fatalf("StripURLCredentials(%q) = %q, want preserved", localAtFile, got)
+	}
+
+	// PrintCLIError escapes ANSI/OSC/C1/BiDi terminal control sequences on stderr.
+	origStderr := os.Stderr
+	rPipe, wPipe, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	os.Stderr = wPipe
+	PrintCLIError(&urlErrorStub{msg: "bad \x1b]52;c;ZWNobw==\x07 \u202e evil \x9b2J"})
+	_ = wPipe.Close()
+	os.Stderr = origStderr
+	var buf [512]byte
+	n, _ := rPipe.Read(buf[:])
+	_ = rPipe.Close()
+	gotStderr := string(buf[:n])
+	if strings.ContainsRune(gotStderr, '\x1b') ||
+		strings.ContainsRune(gotStderr, '\u202e') || strings.ContainsRune(gotStderr, '\x9b') {
+		t.Fatalf("PrintCLIError leaked raw terminal/BiDi control runes: %q", gotStderr)
+	}
+}
+
+type urlErrorStub struct{ msg string }
+
+func (e *urlErrorStub) Error() string { return e.msg }
+
+func TestGitSmartHTTPUploadPackPunctuatedDiagnostics(t *testing.T) {
+	p, err := newGitCredentialPolicy("https://git.test/charts.git")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, uploadDiag := range []string{
+		"fatal: repository 'https://git.test/charts.git/info/refs?service=git-upload-pack' not found",
+		"clone failed (https://git.test/charts.git/info/refs?service=git-upload-pack)",
+		"https://git.test/charts.git/info/refs?service=git-upload-pack: 500",
+	} {
+		if got := p.redact(uploadDiag); got != uploadDiag {
+			t.Fatalf("policy.redact(%q) = %q, want preserved Smart HTTP diagnostic", uploadDiag, got)
+		}
+	}
 }

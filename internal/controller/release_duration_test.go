@@ -25,11 +25,13 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	sourcev1 "github.com/fluxcd/source-controller/api/v1"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	ctrl "sigs.k8s.io/controller-runtime"
 )
 
 // invalidDuration is the Duration decoded from the text given.
@@ -114,5 +116,120 @@ func TestADurationOutOfRangeInASpecPatchIsReportedOnItsRelease(t *testing.T) {
 		"the spec merged from the package, the configuration and the Release has a value of the wrong type or format"
 	if got.status != want || got.err == nil {
 		t.Fatalf("got the status %q and the error %v, want %q", got.status, got.err, want)
+	}
+}
+
+func TestShortIntervalsAreClampedToMinReconcileIntervalAndNotFoundClearsRoles(t *testing.T) {
+	testbed := newReleaseTestbed(t, fmt.Sprintf(afterRenderPackage, "", "    interval: 1ms"), "", "")
+	changeRelease(t, testbed, func(r *kv1alpha1.Release) {
+		r.Spec.Package.Interval = kv1alpha1.NewDuration(1 * time.Millisecond)
+		r.Spec.Roles = []string{"db-provider"}
+		r.Spec.ModuleOverrides = []kv1alpha1.ModuleOverrideSpec{{
+			Module:   "main",
+			Interval: invalidDuration(t, "5ms"),
+			SpecPatch: &apiextensionsv1.JSON{Raw: []byte(
+				`{"interval":"2ms","install":{"strategy":{"name":"RetryOnFailure","retryInterval":"3ms"}},` +
+					`"upgrade":{"strategy":{"name":"RetryOnFailure","retryInterval":"4ms"}}}`,
+			)},
+		}}
+	})
+	if got := testbed.reconcile(t); got.err != nil {
+		t.Fatalf("reconcile failed: %v (status=%q)", got.err, got.status)
+	}
+
+	oci := &sourcev1.OCIRepository{}
+	if err := testbed.client.Get(context.Background(), types.NamespacedName{Namespace: "apps", Name: "kcd-demo"}, oci); err != nil {
+		t.Fatal(err)
+	}
+	if oci.Spec.Interval.Duration != MinReconcileInterval {
+		t.Fatalf("OCIRepository interval = %v, want %v", oci.Spec.Interval.Duration, MinReconcileInterval)
+	}
+
+	hrRepo := &sourcev1.HelmRepository{}
+	if err := testbed.client.Get(context.Background(), types.NamespacedName{Namespace: "apps", Name: "kcd-demo"}, hrRepo); err != nil {
+		t.Fatal(err)
+	}
+	if hrRepo.Spec.Interval.Duration != MinReconcileInterval {
+		t.Fatalf("HelmRepository interval = %v, want %v", hrRepo.Spec.Interval.Duration, MinReconcileInterval)
+	}
+
+	hr := getDemoMain(t, testbed)
+	if hr.Spec.Interval.Duration != MinReconcileInterval {
+		t.Fatalf("HelmRelease interval = %v, want %v", hr.Spec.Interval.Duration, MinReconcileInterval)
+	}
+	if hr.Spec.Chart == nil || hr.Spec.Chart.Spec.Interval == nil || hr.Spec.Chart.Spec.Interval.Duration != MinReconcileInterval {
+		t.Fatalf("HelmRelease chart interval = %v, want %v", hr.Spec.Chart, MinReconcileInterval)
+	}
+	if hr.Spec.Install == nil || hr.Spec.Install.Strategy == nil || hr.Spec.Install.Strategy.RetryInterval == nil ||
+		hr.Spec.Install.Strategy.RetryInterval.Duration != MinReconcileInterval {
+		t.Fatalf("HelmRelease install retryInterval = %+v, want %v", hr.Spec.Install, MinReconcileInterval)
+	}
+	if hr.Spec.Upgrade == nil || hr.Spec.Upgrade.Strategy == nil || hr.Spec.Upgrade.Strategy.RetryInterval == nil ||
+		hr.Spec.Upgrade.Strategy.RetryInterval.Duration != MinReconcileInterval {
+		t.Fatalf("HelmRelease upgrade retryInterval = %+v, want %v", hr.Spec.Upgrade, MinReconcileInterval)
+	}
+
+	// Verify NotFound reconciliation unregisters stale role entries even if finalizer was force-removed,
+	// and a Release never satisfies its own role dependency.
+	rs := testbed.reconciler.RoleStore
+	peerKey := types.NamespacedName{Namespace: demoKey.Namespace, Name: "peer-consumer"}
+	rs.RegisterRelease(demoKey, []string{"db-provider"})
+	if got := rs.MissingDependency(demoKey, []string{"db-provider"}); got != "db-provider" {
+		t.Fatalf("expected Release not to satisfy its own role dependency, got missing=%q", got)
+	}
+	if got := rs.MissingDependency(peerKey, []string{"db-provider"}); got != "" {
+		t.Fatalf("expected pre-registered role to satisfy peer dependency, got missing=%q", got)
+	}
+	rel := &kv1alpha1.Release{}
+	if err := testbed.client.Get(context.Background(), demoKey, rel); err != nil {
+		t.Fatal(err)
+	}
+	rel.Finalizers = nil
+	if err := testbed.client.Update(context.Background(), rel); err != nil {
+		t.Fatal(err)
+	}
+	if err := testbed.client.Delete(context.Background(), rel); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := testbed.reconciler.Reconcile(context.Background(), ctrl.Request{NamespacedName: demoKey}); err != nil {
+		t.Fatalf("NotFound reconcile failed: %v", err)
+	}
+	if got := rs.MissingDependency(peerKey, []string{"db-provider"}); got != "db-provider" {
+		t.Fatalf("expected NotFound reconciliation to unregister stale Release roles, got missing=%q", got)
+	}
+}
+
+func TestZeroJSONDurationInheritsDefaultsInsteadOfClampingToMinimum(t *testing.T) {
+	testbed := newReleaseTestbed(t, fmt.Sprintf(afterRenderPackage, "", "    interval: 15m\n    timeout: 6m"), "", "")
+	changeRelease(t, testbed, func(r *kv1alpha1.Release) {
+		r.Spec.Package.Interval = *invalidDuration(t, "0s")
+		r.Spec.ModuleOverrides = []kv1alpha1.ModuleOverrideSpec{{
+			Module:   "main",
+			Interval: invalidDuration(t, "0s"),
+			Timeout:  invalidDuration(t, "0s"),
+		}}
+	})
+	if got := testbed.reconcile(t); got.err != nil {
+		t.Fatalf("reconcile with 0s JSON durations failed: %v (status=%q)", got.err, got.status)
+	}
+
+	wantPkgInterval := testbed.reconciler.ConfigStore.GetDefaultPackageInterval()
+	if wantPkgInterval != 30*time.Minute {
+		t.Fatalf("unexpected defaultPackageInterval %v, want 30m", wantPkgInterval)
+	}
+	oci := &sourcev1.OCIRepository{}
+	if err := testbed.client.Get(context.Background(), types.NamespacedName{Namespace: "apps", Name: "kcd-demo"}, oci); err != nil {
+		t.Fatal(err)
+	}
+	if oci.Spec.Interval.Duration != wantPkgInterval {
+		t.Fatalf("OCIRepository interval = %v, want default %v (not clamped 30s)", oci.Spec.Interval.Duration, wantPkgInterval)
+	}
+
+	hr := getDemoMain(t, testbed)
+	if hr.Spec.Interval.Duration != 15*time.Minute {
+		t.Fatalf("HelmRelease interval = %v, want inherited module interval 15m", hr.Spec.Interval.Duration)
+	}
+	if hr.Spec.Timeout == nil || hr.Spec.Timeout.Duration != 6*time.Minute {
+		t.Fatalf("HelmRelease timeout = %v, want inherited module timeout 6m", hr.Spec.Timeout)
 	}
 }

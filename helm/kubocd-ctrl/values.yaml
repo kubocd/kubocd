@@ -16,20 +16,24 @@
 # Allow overriding base name of all resources
 baseNameOverride:
 
-# Image is same for controller and webhook
+# Image is same for controller and webhook (contains /kubocd-controller and /kubocd-webhook)
 image:
   pullSecrets: []
   # -- Override the image repository. Default is .Chart.Annotations.kubotal_image_repository (See Chart.yaml)
   repository:
   # -- Overrides the image tag whose default is the chart appVersion.
   tag:
+  # -- Optional sha256:<64 lowercase hex> image digest appended as <repository>:<tag>@<digest>.
+  digest: ""
   pullPolicy: IfNotPresent
 
 
 contexts: []
 #  - name: # TBD
-#    namespace: # Default to .Release.namespace
-#    description: #TBD
+#    namespace: # Required
+#    description: # TBD
+#    protected: false
+#    allowedNamespaces: []
 #    parents: []
 #    context: {}
 
@@ -42,8 +46,16 @@ config:
   #      certSecretRef:
   #        name: # TBD
   #     # Other OciRepositorySpec elements
+    # Roles treated as satisfied cluster-wide, independently of any Release.
     clusterRoles: []
   #    - storage
+    # Namespaces whose Releases may satisfy role dependencies in other namespaces (empty by default, platform-admin only).
+    trustedRoleNamespaces: []
+  #    - kubocd-infra
+    # Package sources accepted when controller.security.restrictPackageSources is true: an exact OCI repository or a
+    # prefix ending in '/', without scheme. With the restriction on, an empty list denies every package source.
+    allowedPackageSources: []
+  #    - quay.io/kubocd/packages/
     defaultContexts: []
   #    - name: cluster
   #      namespace: contexts
@@ -83,16 +95,20 @@ config:
               retryInterval: 1m0s
 
 
-# for example, to store contexts
+# for example, to store contexts (optional labels map supports Pod Security Admission labels)
 extraNamespaces: []
 # - name: contexts
+#   labels:
+#     pod-security.kubernetes.io/enforce: restricted
 
 networkPolicies:
   enabled: true
   fluxNamespace: flux-system
 
 controller:
-  replicaCount: 2
+  # Single-replica default while the internal HTTP chart server is active (0 is allowed to scale down).
+  # Values > 1 fail chart rendering until OCI chart artifacts replace the internal HTTP chart server.
+  replicaCount: 1
 
   # Allow to change some logger configuration
   logger:
@@ -175,9 +191,31 @@ controller:
       cpu: 100m
       memory: 512Mi
 
+  # EmptyDir sizing for controller working data (/works holds staging, metadata, and locally published charts).
+  # The chart automatically sets --maxServerPublishedBytes to works minus 80 MiB (leaving up to 60 MiB for peak
+  # transient staging and 20 MiB of filesystem/headroom slack, and failing chart rendering if works <= 80Mi). For the 200Mi
+  # default, maxServerPublishedBytes derives to 125829120 (120 MiB), covering all concurrent /works/server/hr and
+  # /works/server/meta bytes plus incoming publication (recoverable ChartStorageLimit otherwise).
   volumeSize:
-    works: 100Mi
+    works: 200Mi
     tmp: 100Mi
+
+  # -- Optional override, in bytes, of the cumulative published chart and metadata cap (positive integer, passed
+  # as --maxServerPublishedBytes). Empty derives works minus 80 MiB automatically (125829120 for works: 200Mi).
+  # Values exceeding works minus 80 MiB fail chart rendering.
+  maxServerPublishedBytes: ""
+
+  security:
+    # Optional catalog governance: restrict Release package sources to Config.spec.allowedPackageSources
+    # (--restrictPackageSources). Each entry is an exact OCI repository or a prefix ending in '/', without scheme.
+    # When true and the list is empty, every package source is denied.
+    restrictPackageSources: false
+    # Pin a uniform ServiceAccount name on every generated HelmRelease (--executionIdentity).
+    # An empty string leaves Open Mode pass-through unchanged. Setting a DNS-1123 ServiceAccount
+    # name such as "kubocd-deployer" stamps spec.serviceAccountName uniformly on every generated
+    # HelmRelease, rejects kubeConfig and cross-namespace dependsOn, and restricts unredirected
+    # OCIRepository provider to generic.
+    executionIdentity: ""
 
   # Security Context for container
   containerSecurityContext:
@@ -201,8 +239,11 @@ controller:
 
   # -- Hooks for specific configuration. Leave as is for standard usage
   extraEnv:
-  # CEL limits per condition evaluation; 0 disables that limit, negative values are refused.
-  # additionalArgs: ["--conditionCelCostLimit=1000000", "--conditionCelTimeout=1s"]
+  # Additional CLI flags passed directly to the controller command.
+  # When raising --maxPackageArtifactSize or --maxPackageContentSize, staging shares the works
+  # volume: raise controller.volumeSize.works and set controller.maxServerPublishedBytes
+  # explicitly (for example 125829120, its derived default), so the extra space goes to staging.
+  # additionalArgs: ["--maxPackageArtifactSize=52428800"]
   additionalArgs: []
   disableProbes: false
   extraVolumes: []
@@ -220,8 +261,10 @@ controller:
   # -- Will default to {{ include "kubocd.controller.baseName" . }}
   serviceAccountName:
   # -- Will default to {{ include "kubocd.controller.baseName" . }}
-  # Also names the Lease Role/RoleBinding: <clusterRoleName>-leader-election, in the installation namespace.
-  # The ClusterRole has no Lease access; the Role grants get/create/update only.
+  # Also names two installation-namespace Roles/RoleBindings:
+  # - <clusterRoleName>-leader-election: coordination.k8s.io/leases (get, create, update)
+  # - <clusterRoleName>-config: kubocd.kubotal.io/configs (get, list, watch)
+  # The ClusterRole has no Lease or Config access.
   clusterRoleName:
 
   enabled: true   # Set to false for controller running outside kubernetes, for dev
@@ -236,12 +279,9 @@ controller:
   # behavior may change, or be removed, in any future release without prior notice and without a migration path. Do not
   # use for production and be ready to modify any application using one of these features.
   #
-  # NB: The CRDs of a gated feature are always installed, as helm does not allow conditional CRDs. So a gate only
-  # controls the controller: with 'connections: false', (Cluster)Connection resources can be created, but are never
-  # reconciled, and so never used by a Release.
+  # NB: The CRDs of a gated feature are always installed, as helm does not allow conditional CRDs. With
+  # 'connections: false', controller RBAC omits connections, claims, and clustercontracts, and
+  # the controller does not index, watch, or reconcile them.
   featureGates:
-    # Activate the Contract/Connection subsystem, allowing a Release to publish and consume services.
+    # Activate the ClusterContract/Connection subsystem, allowing a Release to publish and consume services.
     connections: false
-    # Activate the Replication subsystem, allowing a Secret/ConfigMap to be copied in other namespaces.
-    # NB: When on, the controller watches Secrets and ConfigMaps cluster wide.
-    replications: false

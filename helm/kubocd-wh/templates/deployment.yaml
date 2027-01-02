@@ -1,4 +1,9 @@
 
+{{- $img := .Values.image | default dict }}
+{{- $metricsEnabled := eq (include "kubocd.webhook.metrics.enabled" .) "true" }}
+{{- $metricsSecured := eq (include "kubocd.webhook.metrics.secured" .) "true" }}
+{{- $deployInControlPlane := eq (include "kubocd.webhook.deployInControlPlane" .) "true" }}
+{{- $disableProbes := eq (include "kubocd.webhook.disableProbes" .) "true" }}
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -26,11 +31,11 @@ spec:
         {{- include "kubocd.webhook.labels" . | nindent 8 }}
         {{- include "kubocd.webhook.selectorLabels" . | nindent 8 }}
     spec:
-      {{- with .Values.image.pullSecrets }}
+      {{- with $img.pullSecrets }}
       imagePullSecrets:
         {{ toYaml . | nindent 8 }}
       {{- end }}
-      {{- if .Values.webhook.deployInControlPlane }}
+      {{- if $deployInControlPlane }}
       tolerations:
         - key: "node-role.kubernetes.io/control-plane"
           operator: "Exists"
@@ -49,19 +54,18 @@ spec:
       {{- end }}
       containers:
         - name: controller
-          image: "{{ .Values.image.repository | default .Chart.Annotations.kubotal_image_repository  }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
-          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          image: {{ include "kubocd.webhook.image" . | quote }}
+          imagePullPolicy: {{ $img.pullPolicy | default "IfNotPresent" | quote }}
           command:
-            - /kubocd
+            - /kubocd-webhook
           args:
-            - webhook
             - --healthProbeBindAddress=:8081
             - --webhookCertPath=/tmp/k8s-webhook-server/serving-certs
-            - --logMode={{ .Values.webhook.logger.mode}}
-            - --logLevel={{ .Values.webhook.logger.level}}
-            {{- if .Values.webhook.metrics.enabled }}
+            - {{ printf "--logMode=%v" .Values.webhook.logger.mode | quote }}
+            - {{ printf "--logLevel=%v" .Values.webhook.logger.level | quote }}
+            {{- if $metricsEnabled }}
             - --metricsBindAddress=:8443
-              {{- if .Values.webhook.metrics.secured }}
+              {{- if $metricsSecured }}
             - --metricsSecure=true
             - --metricsCertPath=/tmp/k8s-metrics-server/metrics-certs
               {{- else }}
@@ -71,7 +75,7 @@ spec:
             - --metricsBindAddress=0
             {{- end }}
           {{-  range .Values.webhook.additionalArgs }}
-            - {{ . }}
+            - {{ . | quote }}
           {{- end }}
           env:
           {{- with .Values.webhook.extraEnv }}
@@ -85,7 +89,7 @@ spec:
             valueFrom:
               fieldRef:
                 fieldPath: metadata.namespace
-          {{- if not .Values.webhook.disableProbes }}
+          {{- if not $disableProbes }}
           livenessProbe:
             httpGet:
               path: /healthz
@@ -113,23 +117,24 @@ spec:
             - mountPath: /tmp/k8s-webhook-server/serving-certs
               name: webhook-certs
               readOnly: true
-            {{- if .Values.webhook.metrics.enabled }}
+            {{- if and $metricsEnabled $metricsSecured }}
             - mountPath: /tmp/k8s-metrics-server/metrics-certs
               name: metrics-certs
               readOnly: true
             {{- end }}
           {{- if .Values.webhook.extraVolumes }}
           {{- range .Values.webhook.extraVolumes }}
-            - name: {{ .name }}
-              mountPath: {{ .mountPath }}
+            - name: {{ .name | quote }}
+              mountPath: {{ .mountPath | quote }}
           {{- end }}
           {{- end }}
+      automountServiceAccountToken: {{ if and $metricsEnabled $metricsSecured }}true{{ else }}false{{ end }}
       securityContext:
         {{- toYaml .Values.webhook.podSecurityContext | nindent 8 }}
       serviceAccountName: {{ include "kubocd.webhook.serviceAccountName" . }}
       terminationGracePeriodSeconds: 10
       volumes:
-        {{- if .Values.webhook.metrics.enabled }}
+        {{- if and $metricsEnabled $metricsSecured }}
         - name: metrics-certs
           secret:
             items:
@@ -147,9 +152,9 @@ spec:
             secretName: {{ include "kubocd.webhook.secretName" . }}
       {{- if .Values.webhook.extraVolumes }}
       {{- range .Values.webhook.extraVolumes }}
-        - name: {{ .name }}
+        - name: {{ .name | quote }}
           persistentVolumeClaim:
-            claimName: {{ .claimName }}
+            claimName: {{ .claimName | quote }}
       {{- end }}
       {{- end }}
 

@@ -27,12 +27,15 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 )
 
+// NewReleaseCustomValidator returns a Release deletion validator configured with logger.
+func NewReleaseCustomValidator(logger logr.Logger) *ReleaseCustomValidator {
+	return &ReleaseCustomValidator{logger: logger}
+}
+
 // SetupReleaseWebhookWithManager registers the webhook for Release in the manager.
 func SetupReleaseWebhookWithManager(mgr ctrl.Manager) error {
 	return ctrl.NewWebhookManagedBy(mgr, &kubocdv1alpha1.Release{}).
-		WithValidator(&ReleaseCustomValidator{
-			logger: mgr.GetLogger().WithName("release-webhook-validator"),
-		}).
+		WithValidator(NewReleaseCustomValidator(mgr.GetLogger().WithName("release-webhook-validator"))).
 		Complete()
 }
 
@@ -58,11 +61,14 @@ func (v *ReleaseCustomValidator) ValidateUpdate(ctx context.Context, oldObj, rel
 }
 
 // ValidateDelete refuses the deletion of a protected Release: by
-// spec.protected when set, by the protection in its status otherwise. The
-// controller writes that status once it has loaded the package. While no
-// status written since holds it, status.printProtected is empty: the
-// protection is not known, so the deletion is refused unless spec.protected
-// is set.
+// spec.protected when set, or by the protection computed in its status for the
+// current generation otherwise. Once an initial DELETE has already been
+// admitted and metadata.deletionTimestamp is set, repeated DELETE requests on
+// the terminating Release remain idempotent unless spec.protected is true.
+// When spec.protected is unset on a live Release, deletion is only allowed
+// once the controller has computed protection for the current generation
+// (status.protectedGeneration == metadata.generation) and recorded
+// status.printProtected as "-".
 func (v *ReleaseCustomValidator) ValidateDelete(ctx context.Context, release *kubocdv1alpha1.Release) (admission.Warnings, error) {
 	v.logger.Info("Validation for Release upon deletion", "name", release.GetName())
 
@@ -72,11 +78,24 @@ func (v *ReleaseCustomValidator) ValidateDelete(ctx context.Context, release *ku
 		}
 		return nil, nil
 	}
+	if !release.DeletionTimestamp.IsZero() {
+		return nil, nil
+	}
 	if release.Status.PrintProtected == "" {
 		return nil, fmt.Errorf("release %s may be protected by its package, and the controller has not computed its "+
 			"protection yet: set spec.protected to false to delete it anyway", release.GetName())
 	}
-	if release.Status.Protected {
+	if release.Status.ProtectedGeneration != release.Generation {
+		return nil, fmt.Errorf("release %s may be protected by its package, and the controller has not computed its "+
+			"protection yet for generation %d (protectedGeneration %d): set spec.protected to false to delete it anyway",
+			release.GetName(), release.Generation, release.Status.ProtectedGeneration)
+	}
+	if release.Status.ObservedGeneration != release.Generation {
+		return nil, fmt.Errorf("release %s may be protected by its package, and the controller has not computed its "+
+			"protection yet for generation %d (observed %d): set spec.protected to false to delete it anyway",
+			release.GetName(), release.Generation, release.Status.ObservedGeneration)
+	}
+	if release.Status.Protected || release.Status.PrintProtected != "-" {
 		return nil, fmt.Errorf("release %s is protected", release.GetName())
 	}
 	return nil, nil

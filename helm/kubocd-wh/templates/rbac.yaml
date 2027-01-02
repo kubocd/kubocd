@@ -1,4 +1,7 @@
 
+{{- $metrics := .Values.webhook.metrics | default dict }}
+{{- $metricsEnabled := eq (include "kubocd.webhook.metrics.enabled" .) "true" }}
+{{- $metricsSecured := eq (include "kubocd.webhook.metrics.secured" .) "true" }}
 ---
 apiVersion: v1
 kind: ServiceAccount
@@ -11,6 +14,7 @@ metadata:
   annotations:
     {{- toYaml . | nindent 4 }}
   {{- end }}
+automountServiceAccountToken: false
 
 ---
 apiVersion: rbac.authorization.k8s.io/v1
@@ -45,7 +49,7 @@ subjects:
     name: {{ include "kubocd.webhook.serviceAccountName" . }}
     namespace: {{ .Release.Namespace }}
 
-{{ if and .Values.webhook.metrics.enabled .Values.webhook.metrics.secured }}
+{{ if and $metricsEnabled $metricsSecured }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
@@ -99,7 +103,8 @@ rules:
       - /metrics
     verbs:
       - get
-{{- $scraper := .Values.webhook.metrics.serviceMonitor.prometheusServiceAccount | default dict }}
+{{- $monitor := $metrics.serviceMonitor | default dict }}
+{{- $scraper := $monitor.prometheusServiceAccount | default dict }}
 {{- if and $scraper.name $scraper.namespace }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1

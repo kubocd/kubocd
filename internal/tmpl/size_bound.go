@@ -17,6 +17,7 @@ limitations under the License.
 package tmpl
 
 import (
+	"math/bits"
 	"reflect"
 	"unicode/utf8"
 )
@@ -53,8 +54,33 @@ func boundMultiply(a, b int) int {
 	return a * b
 }
 
+// sizeWalkState bounds recursive value sizing against cycles, excessive depth, and DAG node blowup.
+type sizeWalkState struct {
+	ancestors  map[visitKey]bool
+	nodes      int
+	mapEntries int
+}
+
 // plainSize bounds a plain operand, using general bounds for join and verb-aware bounds for printf.
 func plainSize(value reflect.Value, d formatDirective) valueSize {
+	vs, _, _ := plainSizeWithStats(value, d)
+	return vs
+}
+
+func plainSizeWithStats(value reflect.Value, d formatDirective) (valueSize, int, int) {
+	ws := &sizeWalkState{ancestors: make(map[visitKey]bool)}
+	vs := plainSizeWalk(value, d, 0, ws)
+	return vs, ws.nodes, ws.mapEntries
+}
+
+func plainSizeWalk(value reflect.Value, d formatDirective, depth int, state *sizeWalkState) valueSize {
+	if depth > maxTemplateDepth {
+		return valueSize{size: saturatedBound, leaves: 1}
+	}
+	state.nodes++
+	if state.nodes > maxTemplateNodes {
+		return valueSize{size: saturatedBound, leaves: 1}
+	}
 	for value.IsValid() && value.Kind() == reflect.Interface {
 		if value.IsNil() && !d.general && d.sharp && (d.verb == 'v' || d.verb == 'w') {
 			return valueSize{size: boundAdd(len(value.Type().String()), len("(nil)")), leaves: 1}
@@ -81,7 +107,7 @@ func plainSize(value reflect.Value, d formatDirective) valueSize {
 		reflect.Float32, reflect.Float64, reflect.Complex64, reflect.Complex128:
 		return numberSize(value.Kind(), d)
 	case reflect.Slice, reflect.Array, reflect.Map:
-		return containerSize(value, d)
+		return containerSize(value, d, depth, state)
 	default:
 		return valueSize{size: saturatedBound, leaves: 1}
 	}
@@ -179,17 +205,37 @@ func stringPrefix(value string, precision int) string {
 	return value
 }
 
-// containerSize sums element bounds without sorting maps or formatting their contents.
-func containerSize(value reflect.Value, d formatDirective) valueSize {
+// containerSize sums element bounds without sorting maps or formatting their contents,
+// guarding against cyclic graphs, excessive depth, and diamond DAG explosion.
+func containerSize(value reflect.Value, d formatDirective, depth int, state *sizeWalkState) valueSize {
+	if value.Kind() == reflect.Map && !value.IsNil() {
+		key := visitKey{kind: reflect.Map, ptr: value.Pointer()}
+		if state.ancestors[key] {
+			return valueSize{size: saturatedBound, leaves: 1}
+		}
+		state.ancestors[key] = true
+		defer delete(state.ancestors, key)
+	} else if value.Kind() == reflect.Slice && !value.IsNil() && value.Len() > 0 {
+		key := visitKey{kind: reflect.Slice, ptr: value.Pointer(), len: value.Len()}
+		if state.ancestors[key] {
+			return valueSize{size: saturatedBound, leaves: 1}
+		}
+		state.ancestors[key] = true
+		defer delete(state.ancestors, key)
+	}
 	result := valueSize{size: diagnosticBound}
 	add := func(child reflect.Value) {
-		size := plainSize(child, d)
+		size := plainSizeWalk(child, d, depth+1, state)
 		result.size = boundAdd(result.size, boundAdd(size.size, 8))
 		result.leaves = boundAdd(result.leaves, size.leaves)
 	}
 	if value.Kind() == reflect.Map {
+		var keyBytes uint64
+		visitedKeys := 0
 		iter := value.MapRange()
 		for iter.Next() {
+			visitedKeys++
+			keyBytes += reflectMapKeyBytes(iter.Key())
 			add(iter.Key())
 			if result.size > maxRenderedText {
 				break
@@ -199,6 +245,7 @@ func containerSize(value reflect.Value, d formatDirective) valueSize {
 				break
 			}
 		}
+		state.mapEntries += mapSortUnits(max(visitedKeys, value.Len()), keyBytes)
 	} else {
 		for i := 0; i < value.Len(); i++ {
 			add(value.Index(i))
@@ -216,10 +263,15 @@ func containerSize(value reflect.Value, d formatDirective) valueSize {
 
 // joinSize follows Sprig's item selection without constructing its string slice.
 func joinSize(separator string, value interface{}) int {
+	size, _, _ := joinSizeStats(separator, value)
+	return size
+}
+
+func joinSizeStats(separator string, value interface{}) (total int, nodes int, mapEntries int) {
 	if value == nil {
-		return 0
+		return 0, 0, 0
 	}
-	total, count := 0, 0
+	count := 0
 	add := func(item reflect.Value) {
 		for item.IsValid() && item.Kind() == reflect.Interface {
 			item = item.Elem()
@@ -231,10 +283,14 @@ func joinSize(separator string, value interface{}) int {
 			total = boundAdd(total, len(separator))
 		}
 		count++
+		nodes++
 		if item.Kind() == reflect.String && item.Type().NumMethod() == 0 {
 			total = boundAdd(total, item.Len())
 		} else {
-			total = boundAdd(total, plainSize(item, formatDirective{general: true}).size)
+			vs, n, m := plainSizeWithStats(item, formatDirective{general: true})
+			nodes += n
+			mapEntries += m
+			total = boundAdd(total, vs.size)
 		}
 	}
 	v := reflect.ValueOf(value)
@@ -248,5 +304,209 @@ func joinSize(separator string, value interface{}) int {
 	} else {
 		add(v)
 	}
-	return total
+	return total, nodes, mapEntries
+}
+
+const (
+	// maxReleaseDerivedString caps any single string produced by a Tier 1 Release parameter function.
+	maxReleaseDerivedString = 1 << 20
+	maxReleasePrintfDigits  = 3
+)
+
+// isScalarValue reports whether value is nil or a plain scalar (no maps, slices, structs, or methods).
+func isScalarValue(value interface{}) bool {
+	if value == nil {
+		return true
+	}
+	v := reflect.ValueOf(value)
+	for v.IsValid() && v.Kind() == reflect.Interface {
+		if v.IsNil() {
+			return true
+		}
+		v = v.Elem()
+	}
+	if !v.IsValid() {
+		return true
+	}
+	if v.Type().NumMethod() != 0 {
+		return false
+	}
+	switch v.Kind() {
+	case reflect.String, reflect.Bool,
+		reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
+		reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr,
+		reflect.Float32, reflect.Float64, reflect.Complex64, reflect.Complex128:
+		return true
+	default:
+		return false
+	}
+}
+
+// releasePrintfSize validates and bounds a Tier 1 printf call. It rejects %p,
+// positional indexes ('['), dynamic width/precision ('*'), widths or precisions
+// over 3 digits, non-scalar arguments, and derived strings over maxReleaseDerivedString.
+func releasePrintfSize(format string, args []interface{}) (int, error) {
+	if len(format) > maxReleaseDerivedString {
+		return 0, textBoundLimitFor("printf", maxReleaseDerivedString)
+	}
+	if _, pointer, badIndex := printfSizeChecked(format, nil); pointer {
+		return 0, shownf("printf: the %%p verb is not allowed")
+	} else if badIndex {
+		return 0, &limitError{msg: "printf: unclosed or oversized positional argument index"}
+	}
+	for _, arg := range args {
+		if !isScalarValue(arg) {
+			return 0, &limitError{msg: "printf: only scalar arguments are allowed"}
+		}
+	}
+	total := 0
+	nextArg := 0
+	for i := 0; i < len(format); {
+		start := i
+		for i < len(format) && format[i] != '%' {
+			i++
+		}
+		total = boundAdd(total, i-start)
+		if total > maxReleaseDerivedString {
+			return 0, textBoundLimitFor("printf", maxReleaseDerivedString)
+		}
+		if i >= len(format) {
+			break
+		}
+		i++ // skip '%'
+		d, consumed, argUsed, err := parseReleaseDirective(format, i, args, nextArg)
+		if err != nil {
+			return 0, err
+		}
+		i = consumed
+		if argUsed {
+			nextArg++
+		}
+		total = boundAdd(total, d)
+		if total > maxReleaseDerivedString {
+			return 0, textBoundLimitFor("printf", maxReleaseDerivedString)
+		}
+	}
+	if nextArg < len(args) {
+		total = boundAdd(total, len("%!(EXTRA ")+1)
+		for idx, arg := range args[nextArg:] {
+			if idx > 0 {
+				total = boundAdd(total, 2)
+			}
+			if arg == nil {
+				total = boundAdd(total, len("<nil>"))
+			} else {
+				total = boundAdd(total, len(reflect.TypeOf(arg).String())+1)
+				total = boundAdd(total, plainSize(reflect.ValueOf(arg), formatDirective{verb: 'v'}).size)
+			}
+			if total > maxReleaseDerivedString {
+				return 0, textBoundLimitFor("printf", maxReleaseDerivedString)
+			}
+		}
+	}
+	return total, nil
+}
+
+func parseReleaseDirective(format string, i int, args []interface{}, nextArg int) (int, int, bool, error) {
+	d := formatDirective{}
+	for i < len(format) && isFlag(format[i]) {
+		d.sharp = d.sharp || format[i] == '#'
+		i++
+	}
+	if i < len(format) && (format[i] == '[' || format[i] == '*') {
+		return 0, i, false, releaseDirectiveFeatureErr(format[i])
+	}
+	width, digits, next := parseBoundedDigits(format, i, maxReleasePrintfDigits)
+	if digits > maxReleasePrintfDigits {
+		return 0, next, false, &limitError{msg: "printf: width exceeds 3 digits"}
+	}
+	d.width = width
+	i = next
+	if i+1 < len(format) && format[i] == '.' {
+		i++
+		d.hasPrecision = true
+		if i < len(format) && (format[i] == '[' || format[i] == '*') {
+			return 0, i, false, releaseDirectiveFeatureErr(format[i])
+		}
+		prec, pDigits, pNext := parseBoundedDigits(format, i, maxReleasePrintfDigits)
+		if pDigits > maxReleasePrintfDigits {
+			return 0, pNext, false, &limitError{msg: "printf: precision exceeds 3 digits"}
+		}
+		d.precision = prec
+		i = pNext
+	}
+	if i < len(format) && (format[i] == '[' || format[i] == '*') {
+		return 0, i, false, releaseDirectiveFeatureErr(format[i])
+	}
+	if i >= len(format) {
+		return len("%!(NOVERB)"), i, false, nil
+	}
+	verb, rSize := utf8.DecodeRuneInString(format[i:])
+	if verb == 'p' {
+		return 0, i + rSize, false, shownf("printf: the %%p verb is not allowed")
+	}
+	d.verb = verb
+	if verb == '%' {
+		return 1, i + rSize, false, nil
+	}
+	if nextArg >= len(args) {
+		return diagnosticBound, i + rSize, false, nil
+	}
+	valSize := plainSize(reflect.ValueOf(args[nextArg]), d).size
+	return valSize, i + rSize, true, nil
+}
+
+func releaseDirectiveFeatureErr(ch byte) error {
+	if ch == '[' {
+		return &limitError{msg: "printf: positional argument indexes are not allowed"}
+	}
+	return &limitError{msg: "printf: dynamic width or precision is not allowed"}
+}
+
+func parseBoundedDigits(s string, start, maxDigits int) (val, digits, next int) {
+	next = start
+	for next < len(s) && s[next] >= '0' && s[next] <= '9' {
+		digits++
+		if digits <= maxDigits {
+			val = val*10 + int(s[next]-'0')
+		}
+		next++
+	}
+	return val, digits, next
+}
+
+// reflectMapKeyBytes returns the byte weight of a map key for sort-work
+// accounting, unwrapping interface{} keys used by map[any]any maps.
+func reflectMapKeyBytes(k reflect.Value) uint64 {
+	for depth := 0; depth < maxTemplateDepth && k.IsValid() && k.Kind() == reflect.Interface; depth++ {
+		if k.IsNil() {
+			return 16
+		}
+		k = k.Elem()
+	}
+	if k.IsValid() && k.Kind() == reflect.String {
+		return uint64(k.Len()) + 16
+	}
+	return 16
+}
+
+// mapSortUnits returns a mapEntries-equivalent weight reflecting O(K log K * avgKeyLen)
+// key-comparison work performed by fmtsort.Sort, json.Marshal, and yaml.Marshal.
+// Because containerFormatTicks divides mapEntries by 4, dividing (keyBytes * logFactor)
+// by 1024 charges (keyBytes * logFactor) / 4096 ticks while preserving n/4 for small keys.
+func mapSortUnits(n int, keyBytes uint64) int {
+	if n <= 1 {
+		return n
+	}
+	logFactor := uint64(max(1, bits.Len(uint(n))))
+	const maxUnits = uint64(maxPackageTicks+1) * 4
+	if keyBytes > maxUnits*1024/logFactor {
+		return int(maxUnits)
+	}
+	extra := (keyBytes * logFactor) / 1024
+	units := uint64(n) + extra
+	if units > maxUnits {
+		return int(maxUnits)
+	}
+	return int(units)
 }

@@ -21,6 +21,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 )
 
 func SafeEnsureEmpty(loc string) error {
@@ -41,75 +42,139 @@ func SafeEnsureEmpty(loc string) error {
 
 var transientFlag = ".transient"
 
+func normalizeLocalDirTarget(loc string) (string, error) {
+	if loc == "" {
+		return "", fmt.Errorf("empty directory path")
+	}
+	if !hasNoPostSegmentParentTraversal(loc) {
+		return "", pathBoundary(loc)
+	}
+	return filepath.Clean(loc), nil
+}
+
 // ensureLocation() ensure folder exists and is empty
 func ensureLocation(loc string) error {
-	info, err := os.Stat(loc)
+	cleanLoc, err := normalizeLocalDirTarget(loc)
+	if err != nil {
+		return err
+	}
+	info, err := os.Lstat(cleanLoc)
 	if err != nil {
 		if os.IsNotExist(err) {
-			return os.MkdirAll(loc, os.ModePerm)
+			return os.MkdirAll(cleanLoc, 0o700)
 		}
 		return err
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("%s is a symlink, not a folder", loc)
 	}
 	if !info.IsDir() {
 		return fmt.Errorf("%s is a file, not a folder", loc)
 	}
-	// it is an existing folder. Check if empty
-	f, err := os.Open(loc)
+	f, err := os.Open(cleanLoc)
 	if err != nil {
-		return err // Should not occurs, as os.Stat() was ok
+		return err
 	}
 	defer func() {
 		_ = f.Close()
 	}()
-	// read in ONLY one file
 	_, err = f.Readdir(1)
-	// and if the file is EOF... well, the dir is empty.
 	if err == io.EOF {
 		return nil
+	}
+	if err != nil {
+		return err
 	}
 	return fmt.Errorf("folder %s is not empty", loc)
 }
 
 func SafeRemove(loc string) error {
-	_, err := os.Stat(loc)
+	cleanLoc, err := normalizeLocalDirTarget(loc)
+	if err != nil {
+		return err
+	}
+	info, err := os.Lstat(cleanLoc)
 	if err != nil {
 		if os.IsNotExist(err) {
-			return nil //
+			return nil
 		}
 		return err
 	}
-	// Folder exist. Must check if flag is set
-	flag := filepath.Join(loc, transientFlag)
-	_, err = os.Stat(flag)
+	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return fmt.Errorf("unable to remove %s: target is not a real directory", loc)
+	}
+	flag := filepath.Join(cleanLoc, transientFlag)
+	flagInfo, err := os.Lstat(flag)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return fmt.Errorf("unable to remove %s. Missing %s flag", loc, transientFlag)
 		}
 		return err
 	}
-	return os.RemoveAll(loc)
+	if !flagInfo.Mode().IsRegular() {
+		return fmt.Errorf("unable to remove %s. %s flag is not a regular file", loc, transientFlag)
+	}
+	return os.RemoveAll(cleanLoc)
 }
 
 func setTransientFlag(loc string) error {
-	flag := filepath.Join(loc, transientFlag)
-	f, err := os.Create(flag)
+	cleanLoc, err := normalizeLocalDirTarget(loc)
+	if err != nil {
+		return err
+	}
+	flag := filepath.Join(cleanLoc, transientFlag)
+	if info, err := os.Lstat(flag); err == nil && !info.Mode().IsRegular() {
+		return fmt.Errorf("transient flag %s is not a regular file", flag)
+	}
+	f, err := os.OpenFile(flag, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
 	if err != nil {
 		return err
 	}
 	return f.Close()
 }
 
-func SafeRemoveAt(parent RootedDir, name string) error {
+func checkNoSymlinkSegments(parent RootedDir, name string) (string, error) {
 	if name == "" || filepath.Clean(name) == "." {
-		return fmt.Errorf("refusing to clean the trusted parent directory")
+		return "", fmt.Errorf("refusing to clean the trusted parent directory")
+	}
+	for _, seg := range strings.Split(filepath.ToSlash(name), "/") {
+		if seg == ".." {
+			return "", pathBoundary(name)
+		}
 	}
 	if !filepath.IsLocal(name) {
-		return pathBoundary(name)
+		return "", pathBoundary(name)
 	}
-	if _, err := parent.checked(filepath.Dir(name)); err != nil {
+	cleanName := filepath.Clean(name)
+	current := parent.Rel
+	for _, seg := range strings.Split(filepath.ToSlash(cleanName), "/") {
+		if seg == "" || seg == "." {
+			continue
+		}
+		current = joinPathComponents(current, seg)
+		info, err := parent.Root.Lstat(current)
+		if os.IsNotExist(err) {
+			break
+		}
+		if err != nil {
+			return "", err
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return "", fmt.Errorf("refusing to traverse symlink directory %q", name)
+		}
+	}
+	return cleanName, nil
+}
+
+func SafeRemoveAt(parent RootedDir, name string) error {
+	cleanName, err := checkNoSymlinkSegments(parent, name)
+	if err != nil {
 		return err
 	}
-	info, err := parent.Root.Lstat(joinPathComponents(parent.Rel, name))
+	if _, err := parent.checked(filepath.Dir(cleanName)); err != nil {
+		return err
+	}
+	info, err := parent.Root.Lstat(joinPathComponents(parent.Rel, cleanName))
 	if os.IsNotExist(err) {
 		return nil
 	}
@@ -119,7 +184,7 @@ func SafeRemoveAt(parent RootedDir, name string) error {
 	if info.Mode()&os.ModeSymlink != 0 {
 		return fmt.Errorf("refusing to clean symlink directory %q", name)
 	}
-	child, err := parent.Child(name)
+	child, err := parent.Child(cleanName)
 	if err != nil {
 		return err
 	}
@@ -149,14 +214,18 @@ func SafeRemoveAt(parent RootedDir, name string) error {
 }
 
 func SafeEnsureEmptyAt(parent RootedDir, name string) error {
-	if err := SafeRemoveAt(parent, name); err != nil {
-		return err
-	}
-	child, err := parent.Child(name)
+	cleanName, err := checkNoSymlinkSegments(parent, name)
 	if err != nil {
 		return err
 	}
-	if err := child.MkdirAll(".", os.ModePerm); err != nil {
+	if err := SafeRemoveAt(parent, cleanName); err != nil {
+		return err
+	}
+	child, err := parent.Child(cleanName)
+	if err != nil {
+		return err
+	}
+	if err := child.MkdirAll(".", 0o700); err != nil {
 		return err
 	}
 	f, err := child.Create(transientFlag)

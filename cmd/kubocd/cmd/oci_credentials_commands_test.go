@@ -185,7 +185,7 @@ func (f ociCommandFixture) run(t *testing.T, args []string, env ...string) (stri
 }
 func TestOCICommandCredentialOptions(t *testing.T) {
 	f := newOCIRegistryFixture(t)
-	installOCIFixture(t, f, "deprecated")
+	installOCIFixture(t, f, ociTestRegistryMode)
 	fixture := newOCICommandFixture(t)
 	cases := []struct {
 		name string
@@ -299,7 +299,7 @@ func TestCredentialOptionsRemainIndependent(t *testing.T) {
 		flag.Changed = changed
 	}
 	f := newOCIRegistryFixture(t)
-	installOCIFixture(t, f, "deprecated")
+	installOCIFixture(t, f, ociTestRegistryMode)
 	fixture := newOCICommandFixture(t)
 	t.Run("GitUnaffected", func(t *testing.T) {
 		manifest := filepath.Join(fixture.base, "git.yaml")

@@ -1,4 +1,8 @@
-{{ if .Values.controller.enabled }}
+{{- $controllerEnabled := eq (include "kubocd.controller.enabled" .) "true" }}
+{{- $metricsEnabled := eq (include "kubocd.controller.metrics.enabled" .) "true" }}
+{{- $metricsSecured := eq (include "kubocd.controller.metrics.secured" .) "true" }}
+{{ if $controllerEnabled }}
+{{- $connectionsEnabled := eq (include "kubocd.controller.featureGate.connections" .) "true" }}
 ---
 apiVersion: v1
 kind: ServiceAccount
@@ -11,6 +15,7 @@ metadata:
   annotations:
     {{- toYaml . | nindent 4 }}
   {{- end }}
+automountServiceAccountToken: false
 
 ---
 apiVersion: rbac.authorization.k8s.io/v1
@@ -37,59 +42,10 @@ rules:
       - kubocd.kubotal.io
     resources:
       - contexts
-      - contracts
-      - clustercontracts
-      - configs
     verbs:
       - get
       - list
       - watch
-  - apiGroups:
-      - kubocd.kubotal.io
-    resources:
-      - connections
-      - clusterconnections
-      - claims
-    verbs:
-      - get
-      - list
-      - watch
-      - create
-      - patch
-      - delete
-  {{- if .Values.controller.featureGates.replications }}
-  # The rules below are granted only when the 'replications' feature gate is on, as the replication
-  # controller needs them. The Secret/ConfigMap one is the only rule on these kinds: it also lets the
-  # conditions of a package read them.
-  - apiGroups:
-      - kubocd.kubotal.io
-    resources:
-      - replications
-    verbs:
-      - get
-      - list
-      - watch
-      - update
-  - apiGroups:
-      - kubocd.kubotal.io
-    resources:
-      - replications/status
-    verbs:
-      - patch
-  # To duplicate Secret/ConfigMap across namespaces
-  - apiGroups:
-      - ""
-    resources:
-      - secrets
-      - configmaps
-    verbs:
-      - get
-      - list
-      - watch
-      - create
-      - update
-      - delete
-  {{- end }}
   - apiGroups:
       - kubocd.kubotal.io
     resources:
@@ -103,16 +59,36 @@ rules:
       - contexts/status
     verbs:
       - update
+  {{- if $connectionsEnabled }}
+  - apiGroups:
+      - kubocd.kubotal.io
+    resources:
+      - clustercontracts
+    verbs:
+      - get
+      - list
+      - watch
+  - apiGroups:
+      - kubocd.kubotal.io
+    resources:
+      - connections
+      - claims
+    verbs:
+      - get
+      - list
+      - watch
+      - create
+      - patch
+      - delete
   - apiGroups:
       - kubocd.kubotal.io
     resources:
       - connections/status
-      - clusterconnections/status
-      - contracts/status
       - clustercontracts/status
       - claims/status
     verbs:
       - patch
+  {{- end }}
   - apiGroups:
       - source.toolkit.fluxcd.io
     resources:
@@ -199,6 +175,49 @@ subjects:
 
 ---
 apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ include "kubocd.controller.clusterRoleName" . }}-config
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "kubocd.controller.labels" . | nindent 4 }}
+  {{- with .Values.controller.commonAnnotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+rules:
+  - apiGroups:
+      - kubocd.kubotal.io
+    resources:
+      - configs
+    verbs:
+      - get
+      - list
+      - watch
+
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ include "kubocd.controller.clusterRoleName" . }}-config
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "kubocd.controller.labels" . | nindent 4 }}
+  {{- with .Values.controller.commonAnnotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ include "kubocd.controller.clusterRoleName" . }}-config
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "kubocd.controller.serviceAccountName" . }}
+    namespace: {{ .Release.Namespace }}
+
+---
+apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
 metadata:
   name: {{ include "kubocd.controller.serviceAccountName" . }}-{{ include "kubocd.controller.clusterRoleName" .}}-binding
@@ -217,7 +236,8 @@ subjects:
     name: {{ include "kubocd.controller.serviceAccountName" . }}
     namespace: {{ .Release.Namespace }}
 
-{{ if and .Values.controller.metrics.enabled .Values.controller.metrics.secured }}
+{{- $metrics := .Values.controller.metrics | default dict }}
+{{ if and $metricsEnabled $metricsSecured }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
@@ -271,7 +291,8 @@ rules:
       - /metrics
     verbs:
       - get
-{{- $scraper := .Values.controller.metrics.serviceMonitor.prometheusServiceAccount | default dict }}
+{{- $monitor := $metrics.serviceMonitor | default dict }}
+{{- $scraper := $monitor.prometheusServiceAccount | default dict }}
 {{- if and $scraper.name $scraper.namespace }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1

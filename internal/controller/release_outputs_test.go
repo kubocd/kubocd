@@ -25,6 +25,7 @@ import (
 	kv1alpha1 "kubocd/api/v1alpha1"
 	"testing"
 
+	fluxv2 "github.com/fluxcd/helm-controller/api/v2"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -53,94 +54,96 @@ func outputOfDemo(t *testing.T, testbed *releaseTestbed) kv1alpha1.ReleaseOutput
 }
 
 func TestTheStatusOfAReleaseNamesItsOutputConnectionFromItsCreation(t *testing.T) {
-	cases := map[kv1alpha1.Kind]kv1alpha1.ReleaseOutputConnection{
-		kv1alpha1.KindConnection:        {Kind: kv1alpha1.KindConnection, Name: "kcd-demo-db", Namespace: "apps"},
-		kv1alpha1.KindClusterConnection: {Kind: kv1alpha1.KindClusterConnection, Name: "kcd-apps-demo-db"},
-	}
-	for kind, want := range cases {
-		t.Run(string(kind), func(t *testing.T) {
-			manifest := fmt.Sprintf(afterRenderPackage, fmt.Sprintf(outputPackage, databaseContract, kind, ""), "")
-			testbed := newReleaseTestbed(t, manifest, "", afterRenderContext, withObjects(t, readyHelmRelease()))
-			for _, pass := range []string{"creation", "update"} {
-				if got := testbed.reconcile(t); got.err != nil {
-					t.Fatalf("%s: got error %v", pass, got.err)
-				}
-				if got := outputOfDemo(t, testbed); got != want {
-					t.Fatalf("%s: got the output %+v, want %+v", pass, got, want)
-				}
-			}
-		})
+	want := kv1alpha1.ReleaseOutputConnection{Kind: kv1alpha1.KindConnection, Name: "kcd-demo-db", Namespace: "apps"}
+	manifest := fmt.Sprintf(afterRenderPackage, fmt.Sprintf(outputPackage, databaseContract, kv1alpha1.KindConnection, ""), "")
+	testbed := newReleaseTestbed(t, manifest, "", afterRenderContext, withConnectionsGate, withObjects(t, readyHelmRelease()))
+	for _, pass := range []string{"creation", "update"} {
+		if got := testbed.reconcile(t); got.err != nil {
+			t.Fatalf("%s: got error %v", pass, got.err)
+		}
+		if got := outputOfDemo(t, testbed); got != want {
+			t.Fatalf("%s: got the output %+v, want %+v", pass, got, want)
+		}
 	}
 }
 
-// clusterConnectionDb is the ClusterConnection that the output db of the
-// Release demo names, READY, with the parent Release given, if any.
-func clusterConnectionDb(parent *kv1alpha1.ParentReleaseRef, values string) *kv1alpha1.ClusterConnection {
-	return &kv1alpha1.ClusterConnection{
-		ObjectMeta: metav1.ObjectMeta{Name: "kcd-apps-demo-db"},
-		Spec: kv1alpha1.ClusterConnectionSpec{Contract: databaseContract, Values: &apiextensionsv1.JSON{Raw: []byte(values)},
-			ParentRelease: parent},
-		Status: kv1alpha1.ClusterConnectionStatus{Phase: kv1alpha1.ConnectionPhaseReady},
+func outputConnectionDb(owner *metav1.OwnerReference, values string) *kv1alpha1.Connection {
+	conn := &kv1alpha1.Connection{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "kcd-demo-db"},
+		Spec:       kv1alpha1.ConnectionSpec{Contract: databaseContract, OutputName: "db", Values: &apiextensionsv1.JSON{Raw: []byte(values)}},
+		Status:     kv1alpha1.ConnectionStatus{Phase: kv1alpha1.ConnectionPhaseReady},
 	}
+	if owner != nil {
+		conn.OwnerReferences = []metav1.OwnerReference{*owner}
+	}
+	return conn
 }
 
-// getClusterConnectionDb reads the ClusterConnection of clusterConnectionDb.
-func getClusterConnectionDb(t *testing.T, testbed *releaseTestbed) *kv1alpha1.ClusterConnection {
+func getConnectionDb(t *testing.T, testbed *releaseTestbed) *kv1alpha1.Connection {
 	t.Helper()
-	clusterConnection := &kv1alpha1.ClusterConnection{}
-	if err := testbed.client.Get(context.Background(), types.NamespacedName{Name: "kcd-apps-demo-db"}, clusterConnection); err != nil {
+	conn := &kv1alpha1.Connection{}
+	if err := testbed.client.Get(context.Background(), types.NamespacedName{Namespace: "apps", Name: "kcd-demo-db"}, conn); err != nil {
 		t.Fatal(err)
 	}
-	return clusterConnection
+	return conn
 }
 
-func TestAClusterConnectionOfAnotherReleaseIsLeftAlone(t *testing.T) {
-	const theirs, refused = `{"host":"theirs"}`, "output[0]: its ClusterConnection belongs to another Release"
-	demo := &kv1alpha1.ParentReleaseRef{Namespace: "apps", Name: "demo"}
+func TestAConnectionNotControlledByTheReleaseIsLeftAlone(t *testing.T) {
+	const theirs = `{"host":"theirs"}`
+	const refused = "output[0]: Connection 'kcd-demo-db' exists and is not controlled by this Release"
+	ctrlTrue := true
+	demoOwner := &metav1.OwnerReference{APIVersion: kv1alpha1.GroupVersion.String(), Kind: "Release", Name: "demo", UID: "demo", Controller: &ctrlTrue}
+	otherOwner := &metav1.OwnerReference{APIVersion: kv1alpha1.GroupVersion.String(), Kind: "Release", Name: "other", UID: "other", Controller: &ctrlTrue}
+	staleUIDOwner := &metav1.OwnerReference{APIVersion: kv1alpha1.GroupVersion.String(), Kind: "Release", Name: "demo", UID: "old-demo-uid", Controller: &ctrlTrue}
+
 	cases := map[string]struct {
-		parent     *kv1alpha1.ParentReleaseRef
+		owner      *metav1.OwnerReference
 		wantStatus string
 		wantValues string
-		wantParent *kv1alpha1.ParentReleaseRef
 	}{
-		"of another Release in another namespace": {&kv1alpha1.ParentReleaseRef{Namespace: "other", Name: "other"}, refused, theirs,
-			&kv1alpha1.ParentReleaseRef{Namespace: "other", Name: "other"}},
-		"of a Release of the same name in another namespace": {&kv1alpha1.ParentReleaseRef{Namespace: "other", Name: "demo"}, refused,
-			theirs, &kv1alpha1.ParentReleaseRef{Namespace: "other", Name: "demo"}},
-		"of another Release in the same namespace": {&kv1alpha1.ParentReleaseRef{Namespace: "apps", Name: "other"}, refused, theirs,
-			&kv1alpha1.ParentReleaseRef{Namespace: "apps", Name: "other"}},
-		"of the Release":   {demo, "", `{"host":"pg"}`, demo},
-		"without a parent": {nil, "", `{"host":"pg"}`, demo},
+		"controlled by another Release":     {otherOwner, refused, theirs},
+		"controlled by stale UID same name": {staleUIDOwner, refused, theirs},
+		"unowned pre-existing Connection":   {nil, refused, theirs},
+		"controlled by the current Release": {demoOwner, "", `{"host":"pg"}`},
 	}
 	for name, c := range cases {
 		t.Run(name, func(t *testing.T) {
-			manifest := fmt.Sprintf(afterRenderPackage, fmt.Sprintf(outputPackage, databaseContract, kv1alpha1.KindClusterConnection, ""), "")
+			manifest := fmt.Sprintf(afterRenderPackage, fmt.Sprintf(outputPackage, databaseContract, kv1alpha1.KindConnection, ""), "")
 			testbed := newReleaseTestbed(t, manifest, "", afterRenderContext,
-				withObjects(t, readyHelmRelease(), clusterConnectionDb(c.parent, theirs)))
+				withConnectionsGate, withObjects(t, readyHelmRelease(), outputConnectionDb(c.owner, theirs)))
 			got := testbed.reconcile(t)
 			if got.status != c.wantStatus {
 				t.Fatalf("got the status %q, want %q", got.status, c.wantStatus)
 			}
-			// Retried, as no watch tells the Release when the other one frees the name
 			if phase := getDemo(t, testbed).Status.Phase; c.wantStatus == refused && (got.err == nil || phase != kv1alpha1.ReleasePhaseError) {
 				t.Fatalf("got the error %v and the phase %q, want an error to retry and ERROR", got.err, phase)
 			}
-			left := getClusterConnectionDb(t, testbed)
-			if values := string(left.Spec.Values.Raw); values != c.wantValues || *left.Spec.ParentRelease != *c.wantParent {
-				t.Fatalf("got the values %s and the parent %+v, want %s and %+v", values, left.Spec.ParentRelease, c.wantValues,
-					c.wantParent)
+			left := getConnectionDb(t, testbed)
+			if values := string(left.Spec.Values.Raw); values != c.wantValues {
+				t.Fatalf("got the values %s, want %s", values, c.wantValues)
 			}
 		})
 	}
 }
 
 // changingAfterRead applies change to the object of key once the controller
-// read it. Its API server refuses, as a real one does, a patch that carries
-// another UID than that of the object it holds, and a deletion whose
-// precondition names another UID.
-func changingAfterRead(t *testing.T, key client.ObjectKey, change func(ctx context.Context, c client.WithWatch, read client.Object)) func(*ReleaseReconciler) {
+// read it (skipListReads skips earlier read-only HelmRelease policy Lists when > 0,
+// and negative values trigger only on Get). Its API server refuses, as a real one
+// does, a patch that carries another UID than that of the object it holds, and a
+// deletion whose precondition names another UID.
+func changingAfterRead(
+	t *testing.T,
+	key client.ObjectKey,
+	change func(ctx context.Context, c client.WithWatch, read client.Object),
+	skipListReads ...int,
+) func(*ReleaseReconciler) {
+	skipLists := 0
+	if len(skipListReads) > 0 {
+		skipLists = skipListReads[0]
+	}
 	return func(r *ReleaseReconciler) {
 		changed := false
+		listSeen := 0
 		heldUID := func(ctx context.Context, c client.WithWatch, obj client.Object) types.UID {
 			current := obj.DeepCopyObject().(client.Object)
 			if err := c.Get(ctx, key, current); err != nil {
@@ -155,6 +158,24 @@ func changingAfterRead(t *testing.T, key client.ObjectKey, change func(ctx conte
 				}
 				changed = true
 				change(ctx, c, obj.DeepCopyObject().(client.Object))
+				return nil
+			},
+			List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+				if err := c.List(ctx, list, opts...); err != nil || changed || skipLists < 0 {
+					return err
+				}
+				if hrList, ok := list.(*fluxv2.HelmReleaseList); ok {
+					for i := range hrList.Items {
+						if client.ObjectKeyFromObject(&hrList.Items[i]) == key {
+							listSeen++
+							if listSeen > skipLists {
+								changed = true
+								change(ctx, c, hrList.Items[i].DeepCopy())
+							}
+							break
+						}
+					}
+				}
 				return nil
 			},
 			Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
@@ -201,8 +222,7 @@ func changingAfterRead(t *testing.T, key client.ObjectKey, change func(ctx conte
 	}
 }
 
-// replacedBy deletes the object read and creates replacement, under the same
-// name.
+// replacedBy deletes the object read and creates replacement, under the same name.
 func replacedBy(t *testing.T, replacement client.Object) func(ctx context.Context, c client.WithWatch, read client.Object) {
 	return func(ctx context.Context, c client.WithWatch, read client.Object) {
 		if err := c.Delete(ctx, read); err != nil {
@@ -225,38 +245,42 @@ func rewritten(t *testing.T) func(ctx context.Context, c client.WithWatch, read 
 	}
 }
 
-func TestAClusterConnectionReplacedOnceReadIsLeftAlone(t *testing.T) {
+func TestAConnectionReplacedOnceReadIsLeftAlone(t *testing.T) {
 	const theirs = `{"host":"theirs"}`
-	mine := clusterConnectionDb(&kv1alpha1.ParentReleaseRef{Namespace: "apps", Name: "demo"}, `{"host":"old"}`)
+	ctrlTrue := true
+	demoOwner := &metav1.OwnerReference{APIVersion: kv1alpha1.GroupVersion.String(), Kind: "Release", Name: "demo", UID: "demo", Controller: &ctrlTrue}
+	otherOwner := &metav1.OwnerReference{APIVersion: kv1alpha1.GroupVersion.String(), Kind: "Release", Name: "other", UID: "other", Controller: &ctrlTrue}
+	mine := outputConnectionDb(demoOwner, `{"host":"old"}`)
 	mine.UID = "mine"
-	replacement := clusterConnectionDb(&kv1alpha1.ParentReleaseRef{Namespace: "other", Name: "other"}, theirs)
+	replacement := outputConnectionDb(otherOwner, theirs)
 	replacement.UID = "theirs"
-	manifest := fmt.Sprintf(afterRenderPackage, fmt.Sprintf(outputPackage, databaseContract, kv1alpha1.KindClusterConnection, ""), "")
+	manifest := fmt.Sprintf(afterRenderPackage, fmt.Sprintf(outputPackage, databaseContract, kv1alpha1.KindConnection, ""), "")
 	key := client.ObjectKeyFromObject(mine)
-	testbed := newReleaseTestbed(t, manifest, "", afterRenderContext, withObjects(t, readyHelmRelease(), mine),
+	testbed := newReleaseTestbed(t, manifest, "", afterRenderContext, withConnectionsGate, withObjects(t, readyHelmRelease(), mine),
 		changingAfterRead(t, key, replacedBy(t, replacement)))
 	if got := testbed.reconcile(t); got.err == nil {
 		t.Fatalf("got no error and the status %q, want the patch refused", got.status)
 	}
-	left := getClusterConnectionDb(t, testbed)
-	if values := string(left.Spec.Values.Raw); left.UID != "theirs" || values != theirs || left.Spec.ParentRelease.Name != "other" {
-		t.Fatalf("got the ClusterConnection %s with the values %s and the parent %+v, want the replacement unchanged", left.UID,
-			values, left.Spec.ParentRelease)
+	left := getConnectionDb(t, testbed)
+	if values := string(left.Spec.Values.Raw); left.UID != "theirs" || values != theirs {
+		t.Fatalf("got the Connection %s with the values %s, want the replacement unchanged", left.UID, values)
 	}
 }
 
 // A control: an object written again between the read and the patch, with the
 // same UID, does not make the patch fail.
-func TestARewriteOfTheClusterConnectionOnceReadDoesNotFailThePatch(t *testing.T) {
-	mine := clusterConnectionDb(&kv1alpha1.ParentReleaseRef{Namespace: "apps", Name: "demo"}, `{"host":"old"}`)
+func TestARewriteOfTheConnectionOnceReadDoesNotFailThePatch(t *testing.T) {
+	ctrlTrue := true
+	demoOwner := &metav1.OwnerReference{APIVersion: kv1alpha1.GroupVersion.String(), Kind: "Release", Name: "demo", UID: "demo", Controller: &ctrlTrue}
+	mine := outputConnectionDb(demoOwner, `{"host":"old"}`)
 	mine.UID = "mine"
-	manifest := fmt.Sprintf(afterRenderPackage, fmt.Sprintf(outputPackage, databaseContract, kv1alpha1.KindClusterConnection, ""), "")
-	testbed := newReleaseTestbed(t, manifest, "", afterRenderContext, withObjects(t, readyHelmRelease(), mine),
+	manifest := fmt.Sprintf(afterRenderPackage, fmt.Sprintf(outputPackage, databaseContract, kv1alpha1.KindConnection, ""), "")
+	testbed := newReleaseTestbed(t, manifest, "", afterRenderContext, withConnectionsGate, withObjects(t, readyHelmRelease(), mine),
 		changingAfterRead(t, client.ObjectKeyFromObject(mine), rewritten(t)))
 	if got := testbed.reconcile(t); got.err != nil {
-		t.Fatalf("got the error %v, want the ClusterConnection patched", got.err)
+		t.Fatalf("got the error %v, want the Connection patched", got.err)
 	}
-	if values := string(getClusterConnectionDb(t, testbed).Spec.Values.Raw); values != `{"host":"pg"}` {
+	if values := string(getConnectionDb(t, testbed).Spec.Values.Raw); values != `{"host":"pg"}` {
 		t.Fatalf("got the values %s, want those of the output", values)
 	}
 }

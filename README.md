@@ -22,6 +22,19 @@ Kubernetes operators), enabling the fully automated bootstrapping of a productio
 
 The documentation can be found at [kubocd.io](https://www.kubocd.io).
 
+## Security
+
+KuboCD is designed for namespace-isolated multi-tenant Kubernetes clusters with zero `Secret` and zero `ConfigMap` RBAC
+permissions on the controller and webhook.
+
+- [Security Policy and Vulnerability Reporting](SECURITY.md)
+- [Multi-Tenant Trust Model and Flux Lockdown Guide](docs/security/trust-model.md)
+- [RBAC Matrix and Zero-Secrets Verification](docs/security/rbac-matrix.md)
+- [ANSSI Kubernetes Security Recommendations Traceability Matrix](docs/security/anssi-compliance.md)
+
+Multi-tenant deployments require Flux `source-controller >= v1.9.5` (`go-containerregistry >= v0.21.6`) for OCI
+plain-HTTP transport-policy parity.
+
 ## Development
 
 If you wish to contribute to KuboCD or set up a local development environment, please refer to the

@@ -8,7 +8,7 @@ metadata:
   labels:
     {{- include "kubocd.webhook.labels" . | nindent 4 }}
   annotations:
-    cert-manager.io/inject-ca-from: {{ .Release.Namespace }}/{{ include "kubocd.webhook.secretName" . }}
+    cert-manager.io/inject-ca-from: {{ .Release.Namespace }}/{{ include "kubocd.webhook.certificateName" . }}
   {{- with .Values.webhook.commonAnnotations }}
     {{- toYaml . | nindent 4 }}
   {{- end }}

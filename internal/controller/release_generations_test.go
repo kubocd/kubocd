@@ -98,7 +98,7 @@ func TestAHelmReleaseReadyForAnOlderGenerationKeepsTheReleaseWaiting(t *testing.
 	manifest := fmt.Sprintf(afterRenderPackage, fmt.Sprintf(outputPackage, databaseContract, kv1alpha1.KindConnection, ""), "")
 	for _, ready := range []metav1.ConditionStatus{metav1.ConditionTrue, metav1.ConditionFalse} {
 		t.Run(string(ready), func(t *testing.T) {
-			testbed := newReleaseTestbed(t, manifest, "", afterRenderContext, withObjects(t, helmReleaseOfGeneration(2, 1, ready)))
+			testbed := newReleaseTestbed(t, manifest, "", afterRenderContext, withConnectionsGate, withObjects(t, helmReleaseOfGeneration(2, 1, ready)))
 			got := testbed.reconcile(t)
 			if phase := phaseOf(t, testbed); got.err != nil || phase != kv1alpha1.ReleasePhaseWaitHelmReleases ||
 				got.status != "HelmRelease main: Deploying..." {
@@ -113,12 +113,12 @@ func TestAHelmReleaseReadyForAnOlderGenerationKeepsTheReleaseWaiting(t *testing.
 	// Ready for its generation by its condition, while the HelmRelease records an older one
 	unreconciled := helmReleaseOfGeneration(2, 2, metav1.ConditionTrue)
 	unreconciled.Status.ObservedGeneration = 1
-	testbed := newReleaseTestbed(t, manifest, "", afterRenderContext, withObjects(t, unreconciled))
+	testbed := newReleaseTestbed(t, manifest, "", afterRenderContext, withConnectionsGate, withObjects(t, unreconciled))
 	if got := testbed.reconcile(t); got.err != nil || connectionDb(t, testbed) || phaseOf(t, testbed) != kv1alpha1.ReleasePhaseWaitHelmReleases {
 		t.Fatalf("got the phase %q, the status %q and the error %v, want the Release waiting", phaseOf(t, testbed), got.status, got.err)
 	}
 	// A control: the same HelmRelease, ready for its generation
-	testbed = newReleaseTestbed(t, manifest, "", afterRenderContext, withObjects(t, helmReleaseOfGeneration(2, 2, metav1.ConditionTrue)))
+	testbed = newReleaseTestbed(t, manifest, "", afterRenderContext, withConnectionsGate, withObjects(t, helmReleaseOfGeneration(2, 2, metav1.ConditionTrue)))
 	if got := testbed.reconcile(t); got.err != nil || !connectionDb(t, testbed) || phaseOf(t, testbed) != kv1alpha1.ReleasePhaseWaitOutputConnections {
 		t.Fatalf("got the phase %q, the status %q and the error %v, want the output Connection created", phaseOf(t, testbed),
 			got.status, got.err)

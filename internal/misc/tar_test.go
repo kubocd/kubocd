@@ -77,4 +77,38 @@ func TestListTarGzContentsRequiresCompleteArchive(t *testing.T) {
 			}
 		})
 	}
+	t.Run("escapes control characters and invalid UTF-8 in entry names", func(t *testing.T) {
+		raw := testarchive.Raw(t,
+			testarchive.Entry{Name: "chart/\x1b]52;c;ZXY=\x07Chart.yaml", Data: "x"},
+			testarchive.Entry{Name: "chart/bad\xff", Data: "x"},
+			testarchive.Entry{Name: "chart/\x80\x81", Data: "x"},
+			testarchive.Entry{Name: "chart/\xff\xc3\xa9", Data: "x"},
+			testarchive.Entry{Name: "chart/\uFFFD\x1b", Data: "x"},
+		)
+		listing, err := ListTarGzContentsReader(bytes.NewReader(testarchive.Gzip(t, raw)))
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		want := strings.Join([]string{
+			"chart/\\x1b]52;c;ZXY=\\x07Chart.yaml",
+			"chart/bad\\xff",
+			"chart/\\x80\\x81",
+			"chart/\\xff\xc3\xa9",
+			"chart/\uFFFD\\x1b",
+		}, "\n") + "\n"
+		if strings.ContainsAny(listing, "\x1b\x07") || listing != want {
+			t.Fatalf("expected terminal escapes and invalid UTF-8 neutralized, got %q want %q", listing, want)
+		}
+	})
+}
+
+func TestSanitizePrintableMultilineNeutralizesBiDiAndPreservesNewlines(t *testing.T) {
+	raw := "line1\tok-é\nosc:\x1b]0;PWNED\x07\ncsi:\u009b31m\nbidi:\u202e\u2066\ndel:\x7f_bad:\xff\n"
+	got := SanitizePrintableMultiline(raw)
+	if strings.ContainsAny(got, "\x1b\x07\x7f\u009b\u202e\u2066") {
+		t.Fatalf("expected terminal and BiDi control runes escaped, got %q", got)
+	}
+	if !strings.Contains(got, "line1\\x09ok-é\n") || !strings.Contains(got, `\x1b]0;PWNED\x07`) {
+		t.Fatalf("expected newlines, escaped tabs, and printable UTF-8 preserved, got %q", got)
+	}
 }

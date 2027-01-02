@@ -54,6 +54,9 @@ func OpenChartSource(dir string, allowExternal bool) (*ChartSource, error) {
 func (s *ChartSource) Close() error { return s.Root.Close() }
 
 func (s *ChartSource) Resolve(name string) (string, os.FileInfo, error) {
+	if name == "" || filepath.IsAbs(name) {
+		return "", nil, fmt.Errorf("chart source path %q is outside its trusted root", name)
+	}
 	return s.resolve(joinPathComponents(s.prefix, name), name, 0)
 }
 
@@ -70,6 +73,9 @@ func (s *ChartSource) resolve(name, display string, links int) (string, os.FileI
 	for i, part := range parts {
 		if part == "" || part == "." {
 			continue
+		}
+		if s.SkipGit && strings.EqualFold(part, ".git") {
+			return "", nil, fmt.Errorf("chart source path %q references .git metadata which is not allowed", display)
 		}
 		if part == ".." && current == "." {
 			return "", nil, fmt.Errorf("chart source path %q is outside its trusted root", display)
@@ -135,38 +141,136 @@ func (s *ChartSource) OpenRegular(name string) (*os.File, error) {
 	return f, nil
 }
 
-func (s *ChartSource) CopyTree(name string, dst *os.Root, target string, preserveLinks bool) error {
-	return s.copyTree(name, dst, target, preserveLinks, nil)
+var (
+	// ErrCopyTreeEntriesLimit reports that CopyTreeWithLimits exceeded MaxEntries.
+	ErrCopyTreeEntriesLimit = errors.New("chart source entries exceed limit")
+	// ErrCopyTreeBytesLimit reports that CopyTreeWithLimits exceeded MaxBytes.
+	ErrCopyTreeBytesLimit = errors.New("chart source content size exceeds limit")
+)
+
+// CopyTreeLimits bounds materialized entries and copied bytes across one or
+// more ChartSource copy operations (for example against internal symlink DAGs).
+// Zero fields disable the corresponding check.
+type CopyTreeLimits struct {
+	MaxEntries int64
+	MaxBytes   int64
 }
 
-func (s *ChartSource) copyTree(name string, dst *os.Root, target string, preserveLinks bool, active []os.FileInfo) error {
+// CopyTreeTracker tracks cumulative entries and copied bytes across multiple
+// CopyTreeWithTracker calls sharing one staging budget.
+type CopyTreeTracker struct {
+	Limits  CopyTreeLimits
+	Entries int64
+	Bytes   int64
+}
+
+func (t *CopyTreeTracker) chargeEntry() error {
+	if t == nil {
+		return nil
+	}
+	t.Entries++
+	if t.Limits.MaxEntries > 0 && t.Entries > t.Limits.MaxEntries {
+		return fmt.Errorf("%w (%d)", ErrCopyTreeEntriesLimit, t.Limits.MaxEntries)
+	}
+	return nil
+}
+
+func (s *ChartSource) CopyTree(name string, dst *os.Root, target string, preserveLinks bool) error {
+	return s.copyTree(name, "", dst, target, target, preserveLinks, nil, nil)
+}
+
+func (s *ChartSource) CopyTreeWithTracker(
+	name string, dst *os.Root, target string, preserveLinks bool, tracker *CopyTreeTracker,
+) error {
+	return s.copyTree(name, "", dst, target, target, preserveLinks, nil, tracker)
+}
+
+func hasNoPostSegmentParentTraversal(link string) bool {
+	seenNormalSegment := false
+	for _, seg := range strings.Split(filepath.ToSlash(link), "/") {
+		if seg == "" || seg == "." {
+			continue
+		}
+		if seg == ".." {
+			if seenNormalSegment {
+				return false
+			}
+			continue
+		}
+		seenNormalSegment = true
+	}
+	return true
+}
+
+func isSafePreservedSymlink(rootResolved, resolved, rootTarget, target, link string) bool {
+	if filepath.IsAbs(link) || !hasNoPostSegmentParentTraversal(link) {
+		return false
+	}
+	relTarget, err := filepath.Rel(rootTarget, target)
+	if err != nil || !filepath.IsLocal(relTarget) {
+		return false
+	}
+	dstRel := filepath.Clean(filepath.Join(filepath.Dir(relTarget), link))
+	if !filepath.IsLocal(dstRel) {
+		return false
+	}
+	relResolved, err := filepath.Rel(rootResolved, resolved)
+	return err == nil && filepath.IsLocal(relResolved) && dstRel == relResolved
+}
+
+func (s *ChartSource) copyTree(
+	name, rootResolved string,
+	dst *os.Root,
+	rootTarget, target string,
+	preserveLinks bool,
+	active []os.FileInfo,
+	tracker *CopyTreeTracker,
+) error {
 	resolved, info, err := s.Resolve(name)
 	if err != nil {
 		return err
 	}
+	if len(active) == 0 {
+		rootResolved = resolved
+	}
 	if !info.IsDir() && !info.Mode().IsRegular() {
 		return fmt.Errorf("chart source path %q is not a regular file or directory", name)
 	}
-	if preserveLinks {
-		linkInfo, err := s.Root.Lstat(filepath.Join(s.prefix, name))
+	if err := tracker.chargeEntry(); err != nil {
+		return err
+	}
+	if info.IsDir() {
+		for _, ancestor := range active {
+			if os.SameFile(ancestor, info) {
+				return fmt.Errorf("chart source link %q is dangling or cyclic", name)
+			}
+		}
+	}
+	if preserveLinks && len(active) > 0 && filepath.Clean(name) != "." {
+		parentResolved, _, perr := s.Resolve(filepath.Dir(name))
+		if perr != nil {
+			return perr
+		}
+		entryInParent := filepath.Join(parentResolved, filepath.Base(name))
+		linkInfo, err := s.Root.Lstat(entryInParent)
 		if err != nil {
 			return err
 		}
 		if linkInfo.Mode()&os.ModeSymlink != 0 {
-			link, err := s.Root.Readlink(filepath.Join(s.prefix, name))
+			link, err := s.Root.Readlink(entryInParent)
 			if err != nil {
 				return err
 			}
-			return dst.Symlink(link, target)
+			// Only emit a symlink into dst when its POSIX-resolved target stays inside rootResolved,
+			// its lexical target stays inside rootTarget, and it cannot bounce through an intermediate
+			// symlink followed by '..'; otherwise materialize the validated resolved target directly.
+			if isSafePreservedSymlink(rootResolved, resolved, rootTarget, target, link) {
+				return dst.Symlink(link, target)
+			}
 		}
 	}
 	if !info.IsDir() {
-		return s.copyFile(name, dst, target, info.Mode().Perm())
-	}
-	for _, ancestor := range active {
-		if os.SameFile(ancestor, info) {
-			return fmt.Errorf("chart source link %q is dangling or cyclic", name)
-		}
+		return s.copyFile(name, dst, target, info.Mode().Perm(), tracker)
 	}
 	active = append(active, info)
 	if err := dst.MkdirAll(target, 0700); err != nil {
@@ -181,18 +285,18 @@ func (s *ChartSource) copyTree(name string, dst *os.Root, target string, preserv
 		return err
 	}
 	for _, entry := range entries {
-		if s.SkipGit && entry.Name() == ".git" {
+		if s.SkipGit && strings.EqualFold(entry.Name(), ".git") {
 			continue
 		}
-		if err := s.copyTree(filepath.Join(name, entry.Name()), dst,
-			filepath.Join(target, entry.Name()), preserveLinks, active); err != nil {
+		if err := s.copyTree(filepath.Join(name, entry.Name()), rootResolved, dst, rootTarget,
+			filepath.Join(target, entry.Name()), preserveLinks, active, tracker); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func (s *ChartSource) copyFile(name string, dst *os.Root, target string, mode os.FileMode) error {
+func (s *ChartSource) copyFile(name string, dst *os.Root, target string, mode os.FileMode, tracker *CopyTreeTracker) error {
 	in, err := s.OpenRegular(name)
 	if err != nil {
 		return err
@@ -200,6 +304,24 @@ func (s *ChartSource) copyFile(name string, dst *os.Root, target string, mode os
 	out, err := dst.OpenFile(target, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, mode)
 	if err != nil {
 		return errors.Join(err, in.Close())
+	}
+	if tracker != nil && tracker.Limits.MaxBytes > 0 {
+		remaining := tracker.Limits.MaxBytes - tracker.Bytes
+		if remaining < 0 {
+			remaining = 0
+		}
+		n, copyErr := io.Copy(out, io.LimitReader(in, remaining+1))
+		closeErr := errors.Join(out.Close(), in.Close())
+		if copyErr != nil {
+			_ = dst.Remove(target)
+			return errors.Join(copyErr, closeErr)
+		}
+		if n > remaining {
+			_ = dst.Remove(target)
+			return fmt.Errorf("%w (%d bytes)", ErrCopyTreeBytesLimit, tracker.Limits.MaxBytes)
+		}
+		tracker.Bytes += n
+		return closeErr
 	}
 	_, err = io.Copy(out, in)
 	return errors.Join(err, out.Close(), in.Close())
@@ -219,5 +341,9 @@ func rootLinkTarget(root, target string) (string, bool) {
 	if !strings.HasPrefix(target, prefix) {
 		return "", false
 	}
-	return strings.TrimPrefix(target, prefix), true
+	rel := strings.TrimLeft(strings.TrimPrefix(target, prefix), string(filepath.Separator))
+	if rel == "" {
+		return ".", true
+	}
+	return rel, true
 }

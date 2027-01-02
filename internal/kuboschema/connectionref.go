@@ -18,6 +18,9 @@ package kuboschema
 
 import (
 	"fmt"
+	"maps"
+	"slices"
+	"strconv"
 	"strings"
 )
 
@@ -51,9 +54,8 @@ func desugarConnectionRef(path string, node map[string]interface{}) (map[string]
 		return nil, false, err
 	}
 	if def, ok := node["default"]; ok {
-		defStr, isStr := def.(string)
-		if !isStr || !strings.Contains(defStr, "{{") {
-			return nil, false, fmt.Errorf("node '%s': the 'default' of a %s must be a template string (rendered against the Context), literal targets are not allowed", path, TypeConnectionRef)
+		if _, err := validateConnectionRefDefault(path, def); err != nil {
+			return nil, false, err
 		}
 	}
 	marker := map[string]interface{}{"contract": contract}
@@ -71,17 +73,57 @@ func desugarConnectionRef(path string, node map[string]interface{}) (map[string]
 	return node, required, nil
 }
 
-// connectionKind reads the optional 'kind' restriction and stores it in the
-// marker. Absent means "look both kinds up", which is only ambiguous when the
-// same name (or connection type) is carried by a Connection AND a ClusterConnection.
+func validateConnectionRefDefault(path string, raw interface{}) (string, error) {
+	defStr, isStr := raw.(string)
+	if !isStr || !strings.Contains(defStr, "{{") {
+		return "", fmt.Errorf("node '%s': the 'default' of a %s must be a template string (rendered against the Context), literal targets are not allowed", path, TypeConnectionRef)
+	}
+	return defStr, nil
+}
+
+func validateConnectionRefNode(path string, node map[string]interface{}, rawMarker interface{}) (contract, kind, def string, err error) {
+	if rawType, hasType := node["type"]; hasType {
+		if typeStr, ok := rawType.(string); !ok || typeStr != "string" {
+			return "", "", "", fmt.Errorf("node '%s': %s must be declared on a string schema", path, MarkerConnectionRef)
+		}
+	}
+	if _, hasProps := node["properties"]; hasProps {
+		return "", "", "", fmt.Errorf("node '%s': %s cannot declare nested properties", path, MarkerConnectionRef)
+	}
+	if _, hasItems := node["items"]; hasItems {
+		return "", "", "", fmt.Errorf("node '%s': %s cannot declare array items", path, MarkerConnectionRef)
+	}
+	markerMap, isMap := rawMarker.(map[string]interface{})
+	if !isMap {
+		return "", "", "", fmt.Errorf("node '%s': the %s marker must be an object", path, MarkerConnectionRef)
+	}
+	contract, err = contractOf(path, markerMap)
+	if err != nil {
+		return "", "", "", err
+	}
+	validated := map[string]interface{}{"contract": contract}
+	if err := connectionKind(path, markerMap, validated); err != nil {
+		return "", "", "", err
+	}
+	kind, _ = validated["kind"].(string)
+	if rawDef, hasDef := node["default"]; hasDef {
+		def, err = validateConnectionRefDefault(path, rawDef)
+		if err != nil {
+			return "", "", "", err
+		}
+	}
+	return contract, kind, def, nil
+}
+
+// connectionKind reads the optional 'kind' restriction and stores it in the marker.
 func connectionKind(path string, node map[string]interface{}, marker map[string]interface{}) error {
 	kind, ok := node["kind"]
 	if !ok {
 		return nil
 	}
 	kindStr, isStr := kind.(string)
-	if !isStr || (kindStr != "Connection" && kindStr != "ClusterConnection") {
-		return fmt.Errorf("node '%s': 'kind' must be 'Connection' or 'ClusterConnection'", path)
+	if !isStr || kindStr != "Connection" {
+		return fmt.Errorf("node '%s': 'kind' must be 'Connection'", path)
 	}
 	marker["kind"] = kindStr
 	return nil
@@ -111,7 +153,7 @@ type ConnectionDecl struct {
 	Required bool
 	// The default template ("" if none)
 	Default string
-	// Restrict the lookup to one kind ("" = both)
+	// Restrict the lookup to one kind ("Connection" or "")
 	KindFilter string
 }
 
@@ -122,34 +164,51 @@ func CollectConnectionDecls(schema map[string]interface{}, isContext bool) ([]Co
 	if len(schema) == 0 {
 		return nil, nil
 	}
+	if err := validateMarkerAncestorDefaults(schema); err != nil {
+		return nil, err
+	}
 	decls := make([]ConnectionDecl, 0)
-	err := collectConnectionDecls(schema, nil, false, false, isContext, &decls)
+	nodes := 0
+	err := collectConnectionDecls(schema, nil, false, false, isContext, &decls, 0, &nodes)
 	if err != nil {
 		return nil, err
 	}
 	return decls, nil
 }
 
-func collectConnectionDecls(node map[string]interface{}, path []string, required bool, inArray bool, isContext bool, decls *[]ConnectionDecl) error {
-	pathStr := strings.Join(path, ".")
-	if marker, ok := node[MarkerConnectionRef]; ok {
-		markerMap, _ := marker.(map[string]interface{})
-		contract, _ := markerMap["contract"].(string)
-		kind, _ := markerMap["kind"].(string)
-		def, _ := node["default"].(string)
-		if isContext && def != "" {
-			return fmt.Errorf("node '%s': a %s in schema.context cannot have a default, the name always comes from the Context", pathStr, TypeConnectionRef)
+func collectConnectionDecls(node map[string]interface{}, path []refPathSegment, required bool, inArray bool, isContext bool, decls *[]ConnectionDecl, depth int, nodes *int) error {
+	if depth > MaxSchemaDepth {
+		return fmt.Errorf("schema exceeds maximum nesting depth of %d", MaxSchemaDepth)
+	}
+	*nodes++
+	if *nodes > MaxSchemaNodes {
+		return fmt.Errorf("schema exceeds maximum node limit of %d", MaxSchemaNodes)
+	}
+	pathNames := refPathNames(path)
+	pathStr := strings.Join(pathNames, ".")
+	if rawMarker, ok := node[MarkerConnectionRef]; ok {
+		if _, hasClaim := node[MarkerClaim]; hasClaim {
+			return fmt.Errorf("node '%s': cannot declare both %s and %s", pathStr, MarkerConnectionRef, MarkerClaim)
 		}
-		if inArray && def != "" {
-			// The defaulter never descends into array items: such a default
-			// would be silently dead. Reject loudly.
-			return fmt.Errorf("node '%s': a %s inside array items cannot have a default", pathStr, TypeConnectionRef)
+		if _, hasDef := node["default"]; hasDef {
+			if isContext {
+				return fmt.Errorf("node '%s': a %s in schema.context cannot have a default, the name always comes from the Context", pathStr, TypeConnectionRef)
+			}
+			if inArray {
+				// The defaulter never descends into array items: such a default
+				// would be silently dead. Reject loudly.
+				return fmt.Errorf("node '%s': a %s inside array items cannot have a default", pathStr, TypeConnectionRef)
+			}
+		}
+		contract, kind, def, err := validateConnectionRefNode(pathStr, node, rawMarker)
+		if err != nil {
+			return err
 		}
 		if err := checkRefPathSegments(path); err != nil {
 			return err
 		}
 		*decls = append(*decls, ConnectionDecl{
-			Path:       append([]string{}, path...),
+			Path:       pathNames,
 			Contract:   contract,
 			Required:   required,
 			Default:    def,
@@ -157,20 +216,25 @@ func collectConnectionDecls(node map[string]interface{}, path []string, required
 		})
 		return nil
 	}
+	if _, hasClaim := node[MarkerClaim]; hasClaim {
+		return nil
+	}
 	if properties, ok := node["properties"].(map[string]interface{}); ok {
 		requiredSet := requiredProperties(node)
-		for k, v := range properties {
-			child, ok := v.(map[string]interface{})
+		for _, k := range slices.Sorted(maps.Keys(properties)) {
+			child, ok := properties[k].(map[string]interface{})
 			if !ok {
 				continue
 			}
-			if err := collectConnectionDecls(child, append(path, k), requiredSet[k], inArray, isContext, decls); err != nil {
+			nextPath := append(path[:len(path):len(path)], refPathSegment{name: k})
+			if err := collectConnectionDecls(child, nextPath, requiredSet[k], inArray, isContext, decls, depth+1, nodes); err != nil {
 				return err
 			}
 		}
 	}
 	if items, ok := node["items"].(map[string]interface{}); ok {
-		if err := collectConnectionDecls(items, append(path, "[]"), false, true, isContext, decls); err != nil {
+		nextPath := append(path[:len(path):len(path)], refPathSegment{name: "[]", isArray: true})
+		if err := collectConnectionDecls(items, nextPath, false, true, isContext, decls, depth+1, nodes); err != nil {
 			return err
 		}
 	}
@@ -195,23 +259,53 @@ func requiredProperties(node map[string]interface{}) map[string]bool {
 	return requiredSet
 }
 
-// checkRefPathSegments rejects all-digit property names on a connection
-// declaration path: the substitution machinery distinguishes map keys from
-// array indices by their digit-only shape.
-func checkRefPathSegments(path []string) error {
-	for _, seg := range path {
-		if seg == "[]" {
+type refPathSegment struct {
+	name    string
+	isArray bool
+}
+
+func refPathNames(segs []refPathSegment) []string {
+	names := make([]string, len(segs))
+	for i, seg := range segs {
+		names[i] = seg.name
+	}
+	return names
+}
+
+func isAllDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// checkRefPathSegments rejects object property names that collide with the
+// array wildcard ("[]") or integer index parsing (all-digit or strconv.Atoi
+// parseable names such as "0", "+0", or "-1") along a connection or claim path.
+func checkRefPathSegments(segs []refPathSegment) error {
+	if len(segs) == 0 {
+		return fmt.Errorf("connection or claim declaration is not allowed at the schema root")
+	}
+	if segs[0].isArray {
+		return fmt.Errorf("connection or claim declaration is not allowed at a root array schema")
+	}
+	for _, seg := range segs {
+		if seg.isArray {
 			continue
 		}
-		allDigits := len(seg) > 0
-		for _, c := range seg {
-			if c < '0' || c > '9' {
-				allDigits = false
-				break
-			}
+		if seg.name == "" || strings.ContainsAny(seg.name, ".[]") {
+			return fmt.Errorf("property '%s': property name %q is not supported on a connection or claim declaration path", strings.Join(refPathNames(segs), "."), seg.name)
 		}
-		if allDigits {
-			return fmt.Errorf("property '%s': an all-digit property name is not supported on a connection declaration path", strings.Join(path, "."))
+		if isAllDigits(seg.name) {
+			return fmt.Errorf("property '%s': an all-digit property name is not supported on a connection declaration path", strings.Join(refPathNames(segs), "."))
+		}
+		if _, err := strconv.Atoi(seg.name); err == nil {
+			return fmt.Errorf("property '%s': a numeric property name %q is not supported on a connection or claim declaration path", strings.Join(refPathNames(segs), "."), seg.name)
 		}
 	}
 	return nil

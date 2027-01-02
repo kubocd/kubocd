@@ -66,13 +66,52 @@ func TestCLIArchiveMetadataConsumers(t *testing.T) {
 			l := archiveio.Defaults()
 			l.MetadataSize = 1024
 			data := "key: " + strings.Repeat("x", 1020)
-			raw := testarchive.Raw(t, testarchive.Entry{Name: "prefix/" + file, Data: data})
+			entryName := file
+			if file == "Chart.yaml" {
+				entryName = "prefix/Chart.yaml"
+			}
+			raw := testarchive.Raw(t, testarchive.Entry{Name: entryName, Data: data})
 			name := testarchive.Write(t, testarchive.Gzip(t, raw))
 			root, err := misc.OpenRootedDir(filepath.Dir(name))
 			if err != nil {
 				t.Fatal(err)
 			}
 			defer func() { _ = root.Root.Close() }()
+			if file == "Chart.yaml" {
+				for _, call := range []func() error{
+					func() error {
+						got, err := ExtractChartMetadataFromTgz(name, &l)
+						if got != nil {
+							t.Fatal("oversized chart metadata was returned")
+						}
+						return err
+					},
+					func() error {
+						got, err := ExtractChartMetadataAt(root, filepath.Base(name), &l)
+						if got != nil {
+							t.Fatal("oversized chart metadata was returned")
+						}
+						return err
+					},
+				} {
+					if err := call(); !errors.Is(err, archiveio.ErrLimit) {
+						t.Fatalf("chart metadata limit bypassed: %v", err)
+					}
+				}
+				for _, disabled := range []bool{false, true} {
+					l.Disabled = disabled
+					if !disabled {
+						l.MetadataSize = 1025
+					} else {
+						l.MetadataSize = 1
+					}
+					got, err := ExtractChartMetadataFromTgz(name, &l)
+					if err != nil || string(got) != data {
+						t.Fatalf("raised/disabled chart metadata limit failed: %v", err)
+					}
+				}
+				return
+			}
 			var sink bytes.Buffer
 			var decoded map[string]interface{}
 			for _, call := range []func() error{
@@ -143,7 +182,8 @@ func TestCLIArchiveDisabledKeepsPathProtection(t *testing.T) {
 	}
 	raw = testarchive.Raw(t, testarchive.Entry{Name: "link", Type: tar.TypeSymlink},
 		testarchive.Entry{Name: "file", Data: "x"})
-	if err := ExtractAllFromTgz(testarchive.Write(t, testarchive.Gzip(t, raw)), t.TempDir(), &l); err != nil {
-		t.Fatal(err)
+	if err := ExtractAllFromTgz(testarchive.Write(t, testarchive.Gzip(t, raw)), t.TempDir(), &l); err == nil ||
+		!strings.Contains(err.Error(), "unsupported entry type") {
+		t.Fatalf("disabled limits bypassed symlink rejection: %v", err)
 	}
 }

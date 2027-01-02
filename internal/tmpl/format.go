@@ -31,26 +31,53 @@ type formatDirective struct {
 	general      bool
 }
 
+const (
+	// maxArgIndexSpan caps the bytes scanned after '[' for a closing ']'. Valid
+	// fmt argument indexes are at most 7 digits (<= 1e6), so any bracket span
+	// wider than 16 bytes cannot be a valid index.
+	maxArgIndexSpan = 16
+	// maxPrintfIndexScan bounds worst-case scanning work that Go's fmt.Sprintf
+	// parseArgNumber would perform on malformed or unclosed '%[' sequences.
+	maxPrintfIndexScan = 65536
+)
+
 // formatWalk tracks fmt's argument consumption and the bound of its output.
 type formatWalk struct {
-	format    string
-	args      []interface{}
-	next      int
-	reordered bool
-	size      int
-	pointer   bool
+	format        string
+	args          []interface{}
+	next          int
+	reordered     bool
+	size          int
+	nodes         int
+	mapEntries    int
+	pointer       bool
+	indexScanCost int
+	badIndex      bool
 }
 
 // hasPointerVerb reports whether the shared fmt directive walk encounters %p.
 func hasPointerVerb(format string) bool {
-	_, pointer := printfSize(format, nil)
+	_, pointer, _ := printfSizeChecked(format, nil)
 	return pointer
 }
 
 // printfSize bounds formatting while walking the same directives as fmt.Sprintf.
 func printfSize(format string, args []interface{}) (int, bool) {
+	size, pointer, _ := printfSizeChecked(format, args)
+	return size, pointer
+}
+
+// printfSizeChecked walks format in guaranteed O(len(format)) time and flags
+// both %p and malformed/unclosed '%[' sequences whose scan cost in fmt.Sprintf
+// would exceed maxPrintfIndexScan.
+func printfSizeChecked(format string, args []interface{}) (int, bool, bool) {
+	size, _, _, pointer, badIndex := printfSizeCheckedWithStats(format, args)
+	return size, pointer, badIndex
+}
+
+func printfSizeCheckedWithStats(format string, args []interface{}) (int, int, int, bool, bool) {
 	w := formatWalk{format: format, args: args}
-	for i := 0; i < len(format); {
+	for i := 0; i < len(format) && !w.badIndex; {
 		start := i
 		for i < len(format) && format[i] != '%' {
 			i++
@@ -60,10 +87,10 @@ func printfSize(format string, args []interface{}) (int, bool) {
 			i = w.directive(i + 1)
 		}
 	}
-	if !w.reordered && w.next < len(args) && w.size <= maxRenderedText {
+	if !w.badIndex && !w.reordered && w.next < len(args) && w.size <= maxRenderedText {
 		w.extra()
 	}
-	return w.size, w.pointer
+	return w.size, w.nodes, w.mapEntries, w.pointer, w.badIndex
 }
 
 // directive must follow fmt/print.go doPrintf: flags, argument index, width, precision, argument index, verb.
@@ -76,6 +103,9 @@ func (w *formatWalk) directive(i int) int {
 	}
 	good := true
 	i, afterIndex := w.argIndex(i, &good)
+	if w.badIndex {
+		return len(w.format)
+	}
 	if i < len(w.format) && w.format[i] == '*' {
 		d.width = w.star(false)
 		i++
@@ -92,6 +122,9 @@ func (w *formatWalk) directive(i int) int {
 			good = false
 		}
 		i, afterIndex = w.argIndex(i+1, &good)
+		if w.badIndex {
+			return len(w.format)
+		}
 		d.hasPrecision = true
 		if i < len(w.format) && w.format[i] == '*' {
 			d.precision = w.star(true)
@@ -104,6 +137,9 @@ func (w *formatWalk) directive(i int) int {
 	}
 	if !afterIndex {
 		i, _ = w.argIndex(i, &good)
+		if w.badIndex {
+			return len(w.format)
+		}
 	}
 	if i >= len(w.format) {
 		w.size = boundAdd(w.size, len("%!(NOVERB)"))
@@ -119,7 +155,9 @@ func (w *formatWalk) directive(i int) int {
 		w.size = boundAdd(w.size, diagnosticBound)
 	default:
 		if w.size <= maxRenderedText {
-			value := plainSize(reflect.ValueOf(w.args[w.next]), d)
+			value, nodes, mapEntries := plainSizeWithStats(reflect.ValueOf(w.args[w.next]), d)
+			w.nodes += nodes
+			w.mapEntries += mapEntries
 			w.size = boundAdd(w.size, value.size)
 		}
 		w.next++
@@ -133,7 +171,7 @@ func (w *formatWalk) argIndex(i int, good *bool) (int, bool) {
 		return i, false
 	}
 	w.reordered = true
-	index, next, valid := parseArgIndex(w.format, i)
+	index, next, valid := w.parseArgIndex(i)
 	if valid && index > 0 && index <= len(w.args) {
 		w.next = index - 1
 	} else {
@@ -142,10 +180,27 @@ func (w *formatWalk) argIndex(i int, good *bool) (int, bool) {
 	return next, valid
 }
 
-// parseArgIndex reads an argument index with fmt's recovery for missing brackets.
-func parseArgIndex(format string, i int) (int, int, bool) {
+// parseArgIndex reads an argument index with fmt's recovery for missing brackets,
+// bounding the bracket search to O(1) and tracking worst-case fmt.Sprintf scan cost.
+func (w *formatWalk) parseArgIndex(i int) (int, int, bool) {
+	format := w.format
 	if len(format)-i >= 3 {
-		for j := i + 1; j < len(format); j++ {
+		end := min(len(format), i+1+maxArgIndexSpan)
+		for j := i + 1; j < end; j++ {
+			if format[j] == ']' {
+				number, present, next := parseNumber(format, i+1, j)
+				return number, j + 1, present && next == j
+			}
+		}
+		// No ']' within maxArgIndexSpan bytes: fmt.Sprintf's parseArgNumber may scan
+		// up to the remainder of format. Reject once cumulative scan cost exceeds budget.
+		rem := len(format) - i
+		if rem > maxPrintfIndexScan-w.indexScanCost {
+			w.badIndex = true
+			return 0, len(format), false
+		}
+		w.indexScanCost += rem
+		for j := end; j < len(format); j++ {
 			if format[j] == ']' {
 				number, present, next := parseNumber(format, i+1, j)
 				return number, j + 1, present && next == j
@@ -204,7 +259,9 @@ func (w *formatWalk) extra() {
 			w.size = boundAdd(w.size, len("<nil>"))
 		} else {
 			w.size = boundAdd(w.size, len(reflect.TypeOf(arg).String())+1)
-			value := plainSize(reflect.ValueOf(arg), formatDirective{verb: 'v'})
+			value, nodes, mapEntries := plainSizeWithStats(reflect.ValueOf(arg), formatDirective{verb: 'v'})
+			w.nodes += nodes
+			w.mapEntries += mapEntries
 			w.size = boundAdd(w.size, value.size)
 		}
 		if w.size > maxRenderedText {

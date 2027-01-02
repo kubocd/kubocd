@@ -88,6 +88,7 @@ spec:
                   required:
                   - name
                   type: object
+                maxItems: 256
                 type: array
               createNamespace:
                 description: |-
@@ -115,7 +116,10 @@ spec:
                   The roles we depend on. (appended to the one of the underlying package)
                   Default: []
                 items:
+                  maxLength: 253
+                  minLength: 1
                   type: string
+                maxItems: 256
                 type: array
               description:
                 description: Short description of this release. Single line only
@@ -126,6 +130,7 @@ spec:
                     interval:
                       description: Will be set as spec.interval of the generated HelmRelease,
                         thus providing interval to which reconcile the helmRelease
+                      maxLength: 64
                       type: string
                     module:
                       description: The module this override apply on
@@ -142,11 +147,40 @@ spec:
                       description: |-
                         Will be set as spec.timeout of the generated HelmRelease, thus providing timeout on Helm deployment.
                         If provided, override package provided value
+                      maxLength: 64
                       type: string
                   required:
                   - module
                   type: object
+                maxItems: 128
                 type: array
+                x-kubernetes-validations:
+                - message: moduleOverrides interval and timeout must be valid non-negative
+                    Go durations using ms, s, m, or h units
+                  optionalOldSelf: true
+                  rule: (oldSelf.hasValue() && self == oldSelf.value()) || self.all(m,
+                    (!has(m.interval) || (m.interval.matches('^([0-9]+(\\.[0-9]+)?(ms|s|m|h))+$')
+                    && duration(m.interval) >= duration('0s'))) && (!has(m.timeout)
+                    || (m.timeout.matches('^([0-9]+(\\.[0-9]+)?(ms|s|m|h))+$') &&
+                    duration(m.timeout) >= duration('0s'))))
+              outputAllowedNamespaces:
+                additionalProperties:
+                  description: |-
+                    AllowedNamespaces lists the namespaces allowed to consume a resource across namespaces.
+                    When omitted or empty, only consumers in the resource's own namespace may access it.
+                  items:
+                    maxLength: 63
+                    minLength: 1
+                    pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
+                    type: string
+                  maxItems: 256
+                  type: array
+                  x-kubernetes-list-type: set
+                description: |-
+                  Namespaces explicitly allowed to consume each managed output Connection of this Release, keyed by output name.
+                  Outputs not listed remain private to the Release namespace.
+                maxProperties: 64
+                type: object
               package:
                 description: The package to deploy
                 properties:
@@ -194,6 +228,11 @@ spec:
                       in kubocd render to an interval that the Release file does not set.
                     pattern: ^([0-9]+(\.[0-9]+)?(ms|s|m|h))+$
                     type: string
+                    x-kubernetes-validations:
+                    - message: must be a valid non-negative Go duration
+                      optionalOldSelf: true
+                      rule: (oldSelf.hasValue() && self == oldSelf.value()) || duration(self)
+                        >= duration('0s')
                   provider:
                     description: |-
                       The source will be handled by a child fluxCD OciRepository resource, which will be created by this operator
@@ -252,6 +291,11 @@ spec:
                       like pulling, defaults to 60s.
                     pattern: ^([0-9]+(\.[0-9]+)?(ms|s|m))+$
                     type: string
+                    x-kubernetes-validations:
+                    - message: must be a valid non-negative Go duration
+                      optionalOldSelf: true
+                      rule: (oldSelf.hasValue() && self == oldSelf.value()) || duration(self)
+                        >= duration('0s')
                   verify:
                     description: |-
                       Verify contains the secret name containing the trusted public keys
@@ -338,7 +382,10 @@ spec:
                   List of roles fulfilled by this release. (appended to the one of the underlying package)
                   Default: []
                 items:
+                  maxLength: 253
+                  minLength: 1
                   type: string
+                maxItems: 256
                 type: array
               skipDefaultContext:
                 description: |-
@@ -353,9 +400,8 @@ spec:
                 type: boolean
               targetNamespace:
                 description: |-
-                  The namespace to deploy in. (May also be a partial name for a multi-namespaces package)
-                  Not required, as it can be setup another way, depending on the package
-                  (i.e. the package has a fixed namespace, or several ones).
+                  The namespace to deploy into. Defaults to Release.metadata.namespace.
+                  Passed through to the underlying deployment driver (Flux HelmRelease or Argo CD).
                   Default: Release.metadata.namespace
                 type: string
             required:
@@ -482,8 +528,8 @@ spec:
                 type: integer
               outputConnectionByName:
                 additionalProperties:
-                  description: ReleaseOutputConnection describe the state of a managed
-                    (output) connection or clusterConnection, inside Release status
+                  description: ReleaseOutputConnection describes the state of a managed
+                    output Connection inside Release status.
                   properties:
                     kind:
                       type: string
@@ -494,8 +540,8 @@ spec:
                     namespace:
                       type: string
                     phase:
-                      description: ConnectionPhase is used both for Connection and
-                        ClusterConnection
+                      description: ConnectionPhase describes the validation state
+                        of a Connection.
                       type: string
                   required:
                   - kind
@@ -533,6 +579,16 @@ spec:
                   Protected result of Release.spec.protected defaulted to package.spec.protected
                   The webhook checks it when Release.spec.protected is not set
                 type: boolean
+              protectedGeneration:
+                description: |-
+                  ProtectedGeneration is the metadata.generation for which Protected and PrintProtected were last computed
+                  from the package manifest.
+                format: int64
+                type: integer
+              protectedRevision:
+                description: ProtectedRevision is the OCI artifact revision for which
+                  Protected and PrintProtected were last computed.
+                type: string
               provisioners:
                 description: The provisioners the Release runs, from its package
                 items:

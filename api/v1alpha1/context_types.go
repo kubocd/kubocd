@@ -37,6 +37,7 @@ type ContextSpec struct {
 	// Context can be merged together.
 	// See each property description for more detail.
 	// +kubebuilder:validation:Optional
+	// +kubebuilder:validation:MaxItems=256
 	// Default: []
 	Parents []NamespacedName `json:"parents,omitempty"`
 
@@ -45,6 +46,12 @@ type ContextSpec struct {
 	// +kubebuilder:validation:Optional
 	// Default: false
 	Protected bool `json:"protected,omitempty"`
+
+	// Namespaces explicitly allowed to read this Context across namespaces (as a Release context or parent Context).
+	// Private to the Context's own namespace when omitted or empty. Platform-configured Config.spec.defaultContexts
+	// entries are exempted on both automatic injection and explicit Release.spec.contexts references.
+	// +kubebuilder:validation:Optional
+	AllowedNamespaces AllowedNamespaces `json:"allowedNamespaces,omitempty"`
 
 	// Context is a map of variables witches will be injected in the data model when rendering package template.
 	// When merging setting, context merge is performed by patching 'oldest' one with the 'newest' one.
@@ -62,6 +69,10 @@ const ContextPhaseError = ContextPhase("ERROR")
 // ContextStatus defines the observed state of Context.
 type ContextStatus struct {
 	Phase ContextPhase `json:"phase"`
+
+	// ObservedGeneration is the metadata.generation most recently reconciled into status.
+	// +kubebuilder:validation:Optional
+	ObservedGeneration int64 `json:"observedGeneration,omitempty"`
 
 	// Parents is a string to list our parents. Not technically used, but intended to be displayed
 	// as printcolumn
@@ -88,6 +99,19 @@ type Context struct {
 
 	Spec   ContextSpec   `json:"spec,omitempty"`
 	Status ContextStatus `json:"status,omitempty"`
+}
+
+// IsReady reports whether the Context is READY for its current spec generation and not terminating.
+func (c *Context) IsReady() bool {
+	return c != nil &&
+		c.DeletionTimestamp.IsZero() &&
+		c.Status.Phase == ContextPhaseReady &&
+		c.Status.ObservedGeneration == c.Generation
+}
+
+// AllowsNamespace reports whether consumerNamespace is permitted to read this Context.
+func (c *Context) AllowsNamespace(consumerNamespace string) bool {
+	return c.Spec.AllowedNamespaces.AllowsNamespace(c.Namespace, consumerNamespace)
 }
 
 // +kubebuilder:object:root=true

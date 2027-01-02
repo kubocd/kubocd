@@ -17,245 +17,170 @@ limitations under the License.
 package controller
 
 import (
-	"strconv"
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"kubocd/internal/tmpl"
+	"maps"
+	"slices"
 	"strings"
-	"unicode"
-	"unicode/utf16"
-	"unicode/utf8"
 )
 
-// The parts of a template action, as text/template lexes them.
 const (
-	actionCode = iota
-	actionQuoted
-	actionChar
-	actionRaw
-	actionComment
+	maxParamRenderedBytes       = 4 << 20
+	maxParamLeafTemplateBytes   = 64 << 10
+	maxParamTemplateSourceBytes = 256 << 10
+	maxParamTemplateASTNodes    = 8192
+	maxParamTemplateEvals       = 1024
+	maxParamNodes               = 10000
+	maxParamDepth               = 64
 )
 
-// jsonUnit is a character of a JSON string, as written, and the bytes that
-// store it. A \u escape of a lone surrogate is invalid.
-type jsonUnit struct {
-	char    string
-	raw     string
-	invalid bool
+type paramRenderState struct {
+	bytes               int
+	evals               int
+	nodes               int
+	templateSourceBytes int
+	templateASTNodes    int
+	prepared            *tmpl.PreparedModel
+	release             *tmpl.ReleaseState
 }
 
-// actionsAsWritten returns text, the JSON form of the parameters of a
-// Release, with its template actions as their author wrote them, so that a
-// quoted string, stored as \"...\", reads "...". From the {{ of an action to
-// the }} that ends it, inside a JSON string, a JSON escape is decoded when it
-// stands for a printable character other than a backslash, or for a blank
-// between the words of the action, and a character written as it is must be
-// one of those too. A comment keeps its stored bytes. The rest
-// of the text is left as stored. The text is returned unchanged when an action
-// holds another escape, such as \\ or \n in a string, whose value would differ
-// from what renders back through the JSON string, or when an action does not
-// end within its JSON string.
-func actionsAsWritten(text string) string {
-	var out strings.Builder
-	for i := 0; i < len(text); {
-		if text[i] != '"' {
-			out.WriteByte(text[i])
-			i++
-			continue
-		}
-		units, next, ok := jsonStringUnits(text, i)
-		if !ok {
-			return text
-		}
-		written, ok := writtenActions(units)
-		if !ok {
-			return text
-		}
-		out.WriteByte('"')
-		out.WriteString(written)
-		out.WriteByte('"')
-		i = next
+func newParamRenderState(withholdUserMessages bool) *paramRenderState {
+	return &paramRenderState{
+		release: tmpl.NewReleaseState(withholdUserMessages),
 	}
-	return out.String()
 }
 
-// writtenActions returns the stored bytes of a JSON string, with its actions
-// as actionsAsWritten tells, or false when one of them cannot be.
-func writtenActions(units []jsonUnit) (string, bool) {
-	var out strings.Builder
-	for i := 0; i < len(units); {
-		if units[i].raw != "{" || i+1 == len(units) || units[i+1].raw != "{" {
-			out.WriteString(units[i].raw)
-			i++
-			continue
-		}
-		action, next, ok := writtenAction(units, i)
-		if !ok {
-			return "", false
-		}
-		out.WriteString(action)
-		i = next
-	}
-	return out.String(), true
+// renderParametersObject decodes Release.spec.parameters strictly as a JSON object
+// (preserving float64 numeric types) and renders ONLY string leaf values under one
+// cumulative byte, allocation, scan, operand, evaluation, node, and depth budget.
+// Map keys are never templated and rendered string leaves are never re-parsed as
+// JSON or YAML. User-authored fail/required messages are withheld by default.
+func renderParametersObject(raw []byte, model map[string]interface{}) (map[string]interface{}, error) {
+	return renderParametersObjectWithOptions(raw, model, true)
 }
 
-// writtenAction returns the action whose {{ is units[start], as
-// actionsAsWritten tells, and the index after its }}. It finds that end as
-// text/template does. It tells false when the string ends first, or when the
-// action holds an escape that it does not decode.
-func writtenAction(units []jsonUnit, start int) (string, int, bool) {
-	char := func(i int) string {
-		if i < len(units) {
-			return units[i].char
-		}
-		return ""
-	}
-	var out strings.Builder
-	out.WriteString("{{")
-	i := start + 2
-	if char(i) == "-" && char(i+1) != "" && strings.Contains(" \t\r\n", char(i+1)) {
-		if !decodable(units[i+1], actionCode) {
-			return "", 0, false
-		}
-		out.WriteString(char(i) + char(i+1))
-		i += 2
-	}
-	state := actionCode
-	// A comment is one only right after the delimiter and its trim marker
-	if char(i) == "/" && char(i+1) == "*" {
-		out.WriteString("/*")
-		i += 2
-		state = actionComment
-	}
-	for ; i < len(units); i++ {
-		c := units[i].char
-		if state == actionComment {
-			if c == "*" && char(i+1) == "/" {
-				out.WriteString("*/")
-				i++
-				state = actionCode
-				continue
-			}
-			out.WriteString(units[i].raw)
-			continue
-		}
-		if !decodable(units[i], state) {
-			return "", 0, false
-		}
-		switch {
-		case state != actionCode:
-			if c == `"` && state == actionQuoted || c == "'" && state == actionChar || c == "`" && state == actionRaw {
-				state = actionCode
-			}
-		case c == "}" && char(i+1) == "}":
-			out.WriteString("}}")
-			return out.String(), i + 2, true
-		default:
-			state = codeState(c)
-		}
-		out.WriteString(c)
-	}
-	return "", 0, false
+func renderParametersObjectWithOptions(
+	raw []byte, model map[string]interface{}, withholdUserMessages bool,
+) (map[string]interface{}, error) {
+	return renderParametersObjectWithState(raw, model, newParamRenderState(withholdUserMessages))
 }
 
-// codeState returns the part of an action that the character c opens, in its
-// code.
-func codeState(c string) int {
-	switch c {
-	case `"`:
-		return actionQuoted
-	case "'":
-		return actionChar
-	case "`":
-		return actionRaw
+func renderParametersObjectWithState(
+	raw []byte, model map[string]interface{}, state *paramRenderState,
+) (map[string]interface{}, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return map[string]interface{}{}, nil
 	}
-	return actionCode
-}
-
-// decodable tells whether u, in the given part of an action, can be read as
-// its character, written or escaped: that character is printable and not a
-// backslash, or it is a blank in the code.
-func decodable(u jsonUnit, state int) bool {
-	r, size := utf8.DecodeRuneInString(u.char)
-	if u.invalid || r == utf8.RuneError && size <= 1 {
-		return false
+	var decoded interface{}
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	if err := dec.Decode(&decoded); err != nil {
+		return nil, errors.New("spec.parameters must be a valid JSON object")
 	}
-	switch r {
-	case '\\':
-		return false
-	case '\t', '\n', '\r':
-		return state == actionCode
+	var trailing interface{}
+	if err := dec.Decode(&trailing); err != io.EOF {
+		return nil, errors.New("spec.parameters must be a single JSON object")
 	}
-	return unicode.IsGraphic(r)
-}
-
-// jsonStringUnits returns the characters of the JSON string whose opening
-// quote is text[start], and the index after its closing quote.
-func jsonStringUnits(text string, start int) ([]jsonUnit, int, bool) {
-	units := make([]jsonUnit, 0)
-	for i := start + 1; i < len(text); {
-		switch text[i] {
-		case '"':
-			return units, i + 1, true
-		case '\\':
-			char, n, invalid := jsonEscape(text, i)
-			if n == 0 {
-				return nil, 0, false
-			}
-			units = append(units, jsonUnit{char: char, raw: text[i : i+n], invalid: invalid})
-			i += n
-		default:
-			_, size := utf8.DecodeRuneInString(text[i:])
-			units = append(units, jsonUnit{char: text[i : i+size], raw: text[i : i+size]})
-			i += size
-		}
+	if decoded == nil {
+		return map[string]interface{}{}, nil
 	}
-	return nil, 0, false
-}
-
-// jsonEscape decodes the JSON escape at text[i], and returns the character,
-// the length of the escape, 0 if it is not one, and whether it is the escape
-// of a lone surrogate, decoded as U+FFFD.
-func jsonEscape(text string, i int) (string, int, bool) {
-	if i+1 >= len(text) {
-		return "", 0, false
+	obj, ok := decoded.(map[string]interface{})
+	if !ok {
+		return nil, errors.New("spec.parameters must be a JSON object")
 	}
-	switch text[i+1] {
-	case '"', '\\', '/':
-		return text[i+1 : i+2], 2, false
-	case 'b':
-		return "\b", 2, false
-	case 'f':
-		return "\f", 2, false
-	case 'n':
-		return "\n", 2, false
-	case 'r':
-		return "\r", 2, false
-	case 't':
-		return "\t", 2, false
-	case 'u':
-		r, ok := jsonHex(text, i)
-		if !ok {
-			return "", 0, false
-		}
-		if !utf16.IsSurrogate(r) {
-			return string(r), 6, false
-		}
-		if low, ok := jsonHex(text, i+6); ok {
-			if pair := utf16.DecodeRune(r, low); pair != utf8.RuneError {
-				return string(pair), 12, false
-			}
-		}
-		return string(utf8.RuneError), 6, true
-	}
-	return "", 0, false
-}
-
-// jsonHex reads the 4 hexadecimal digits of the \u escape at text[i].
-func jsonHex(text string, i int) (rune, bool) {
-	if i+6 > len(text) || text[i] != '\\' || text[i+1] != 'u' {
-		return 0, false
-	}
-	value, err := strconv.ParseUint(text[i+2:i+6], 16, 16)
+	rendered, err := renderParamNode(obj, model, 0, state)
 	if err != nil {
-		return 0, false
+		return nil, err
 	}
-	return rune(value), true
+	out, ok := rendered.(map[string]interface{})
+	if !ok {
+		return nil, errors.New("spec.parameters must be a JSON object")
+	}
+	return out, nil
+}
+
+func renderParamNode(node interface{}, model map[string]interface{}, depth int, state *paramRenderState) (interface{}, error) {
+	if depth > maxParamDepth {
+		return nil, fmt.Errorf("parameters exceed maximum nesting depth of %d: %w", maxParamDepth, tmpl.ErrLimit)
+	}
+	state.nodes++
+	if state.nodes > maxParamNodes {
+		return nil, fmt.Errorf("parameters exceed maximum node count of %d: %w", maxParamNodes, tmpl.ErrLimit)
+	}
+	switch v := node.(type) {
+	case map[string]interface{}:
+		out := make(map[string]interface{}, len(v))
+		for _, k := range slices.Sorted(maps.Keys(v)) {
+			rendered, err := renderParamNode(v[k], model, depth+1, state)
+			if err != nil {
+				return nil, err
+			}
+			out[k] = rendered
+		}
+		return out, nil
+	case []interface{}:
+		out := make([]interface{}, len(v))
+		for i, item := range v {
+			rendered, err := renderParamNode(item, model, depth+1, state)
+			if err != nil {
+				return nil, err
+			}
+			out[i] = rendered
+		}
+		return out, nil
+	case string:
+		return renderParamLeaf(v, model, state)
+	default:
+		return v, nil
+	}
+}
+
+func renderParamLeaf(v string, model map[string]interface{}, state *paramRenderState) (string, error) {
+	if !strings.Contains(v, "{{") {
+		if len(v) > maxParamRenderedBytes-state.bytes {
+			return "", fmt.Errorf("rendered parameters exceed %d bytes: %w", maxParamRenderedBytes, tmpl.ErrLimit)
+		}
+		state.bytes += len(v)
+		return v, nil
+	}
+	if len(v) > maxParamLeafTemplateBytes {
+		return "", fmt.Errorf("parameter template exceeds maximum length of %d bytes: %w", maxParamLeafTemplateBytes, tmpl.ErrLimit)
+	}
+	if len(v) > maxParamTemplateSourceBytes-state.templateSourceBytes {
+		return "", fmt.Errorf("parameter templates exceed maximum cumulative length of %d bytes: %w", maxParamTemplateSourceBytes, tmpl.ErrLimit)
+	}
+	state.templateSourceBytes += len(v)
+	state.evals++
+	if state.evals > maxParamTemplateEvals {
+		return "", fmt.Errorf("parameters exceed maximum of %d template evaluations: %w", maxParamTemplateEvals, tmpl.ErrLimit)
+	}
+	if state.prepared == nil {
+		var err error
+		state.prepared, err = tmpl.PrepareModel(model)
+		if err != nil {
+			return "", fmt.Errorf("could not prepare parameters template model: %w", err)
+		}
+	}
+	leafTmpl, err := tmpl.New("", v, "", tmpl.ReleaseFunctions())
+	if err != nil {
+		return "", fmt.Errorf("could not create template from parameters: %w", err)
+	}
+	astNodes := tmpl.ParsedASTNodes(leafTmpl)
+	if astNodes > maxParamTemplateASTNodes-state.templateASTNodes {
+		return "", fmt.Errorf("parameter templates exceed maximum cumulative AST nodes of %d: %w", maxParamTemplateASTNodes, tmpl.ErrLimit)
+	}
+	state.templateASTNodes += astNodes
+	rendered, err := leafTmpl.RenderPrepared(state.prepared, state.release)
+	if err != nil {
+		return "", fmt.Errorf("could not render parameters template: %w", err)
+	}
+	if len(rendered) > maxParamRenderedBytes-state.bytes {
+		return "", fmt.Errorf("rendered parameters exceed %d bytes: %w", maxParamRenderedBytes, tmpl.ErrLimit)
+	}
+	state.bytes += len(rendered)
+	return rendered, nil
 }

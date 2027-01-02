@@ -94,7 +94,7 @@ func (b *releaseTestbed) setParameters(t *testing.T, parameters string) {
 }
 
 func TestAClaimParameterWaitsForItsProvisionerThenReadsTheBoundConnection(t *testing.T) {
-	bed := newReleaseTestbed(t, claimPackage, `{"db": {"provisioner": "postgresql"}}`, "")
+	bed := newReleaseTestbed(t, claimPackage, `{"db": {"provisioner": "postgresql"}}`, "", withConnectionsGate)
 	got := bed.reconcile(t)
 	got.mustReportEvent(t, "claim 'demo-db': waiting for provisioner 'postgresql'")
 	if bed.phase(t) != kv1alpha1.ReleasePhaseWaitClaims {
@@ -136,7 +136,7 @@ func TestAClaimParameterWaitsForItsProvisionerThenReadsTheBoundConnection(t *tes
 }
 
 func TestTheReleaseAddsRequirementsToItsClaim(t *testing.T) {
-	bed := newReleaseTestbed(t, claimPackage, `{"db": {"provisioner": "postgresql", "requirements": {"dbName": "hive"}}}`, "")
+	bed := newReleaseTestbed(t, claimPackage, `{"db": {"provisioner": "postgresql", "requirements": {"dbName": "hive"}}}`, "", withConnectionsGate)
 	bed.reconcile(t)
 	if claim := bed.claim(t, "demo-db"); claim == nil ||
 		string(claim.Spec.Requirements.Raw) != `{"dbName":"hive","engines":["postgresql"]}` {
@@ -175,6 +175,7 @@ provisioners: |
 
 func TestAReleasePublishesTheProvisionersOfItsPackage(t *testing.T) {
 	bed := newReleaseTestbed(t, provisionerPackage, "", "")
+	bed.reconciler.ConnectionsGate = true
 	bed.reconcile(t)
 	release := &kv1alpha1.Release{}
 	if err := bed.client.Get(context.Background(), types.NamespacedName{Namespace: "apps", Name: "demo"}, release); err != nil {
@@ -186,13 +187,21 @@ func TestAReleasePublishesTheProvisionersOfItsPackage(t *testing.T) {
 		t.Fatalf("got provisioners %+v", release.Status.Provisioners)
 	}
 
+	// Default posture (ConnectionsGate == false) fails closed on package provisioners.
+	gatedBed := newReleaseTestbed(t, provisionerPackage, "", "")
+	gatedBed.reconcile(t).mustReportEvent(t, "package provisioners require the connections feature gate to be enabled")
+
 	incomplete := strings.Replace(provisionerPackage, "    namespaces: [{{ .Release.metadata.namespace }}]\n", "", 1)
-	newReleaseTestbed(t, incomplete, "", "").reconcile(t).
+	incompleteBed := newReleaseTestbed(t, incomplete, "", "")
+	incompleteBed.reconciler.ConnectionsGate = true
+	incompleteBed.reconcile(t).
 		mustReportEvent(t, "provisioners[0]: 'name', 'contract' and 'namespaces' are required")
 
 	notAnObject := strings.Replace(provisionerPackage, "      port: 5432\n", "", 1)
 	notAnObject = strings.Replace(notAnObject, "    values:\n", "    values: [5432]\n", 1)
-	newReleaseTestbed(t, notAnObject, "", "").reconcile(t).
+	notObjBed := newReleaseTestbed(t, notAnObject, "", "")
+	notObjBed.reconciler.ConnectionsGate = true
+	notObjBed.reconcile(t).
 		mustReportEvent(t, "provisioners[0]: 'values' must be an object")
 }
 
@@ -211,7 +220,7 @@ func TestSameProvisionersIgnoresTheLayoutOfTheValues(t *testing.T) {
 }
 
 func TestAStaleBindingOfAClaimIsNotUsed(t *testing.T) {
-	bed := newReleaseTestbed(t, claimPackage, `{"db": {"provisioner": "postgresql"}}`, "")
+	bed := newReleaseTestbed(t, claimPackage, `{"db": {"provisioner": "postgresql"}}`, "", withConnectionsGate)
 	bed.reconcile(t)
 	claim := bed.claim(t, "demo-db")
 	claim.Status = kv1alpha1.ClaimStatus{Phase: kv1alpha1.ClaimPhaseBound, Connection: "demo-db", ObservedGeneration: claim.Generation - 1}
@@ -222,14 +231,14 @@ func TestAStaleBindingOfAClaimIsNotUsed(t *testing.T) {
 }
 
 func TestAClaimWhoseTargetChangesIsReplaced(t *testing.T) {
-	bed := newReleaseTestbed(t, claimPackage, `{"db": {"provisioner": "postgresql"}}`, "")
+	bed := newReleaseTestbed(t, claimPackage, `{"db": {"provisioner": "postgresql"}}`, "", withConnectionsGate)
 	bed.reconcile(t)
 	bed.setParameters(t, `{"db": {"connection": "ext-pg"}}`)
 	bed.reconcile(t).mustReportEvent(t, "claim 'demo-db': being replaced")
 	if bed.claim(t, "demo-db") != nil {
 		t.Fatal("the claim on the provisioner is not deleted")
 	}
-	bed.reconcile(t).mustReportEvent(t, "claim 'demo-db': not checked, as the connections feature gate is off")
+	bed.reconcile(t).mustReportEvent(t, "claim 'demo-db': not checked yet")
 	if claim := bed.claim(t, "demo-db"); claim == nil || claim.Spec.Target != (kv1alpha1.ClaimTarget{Connection: "ext-pg"}) {
 		t.Fatalf("got claim %+v", claim)
 	}
@@ -238,7 +247,7 @@ func TestAClaimWhoseTargetChangesIsReplaced(t *testing.T) {
 func TestAClaimThatTheReleaseDoesNotControlIsLeftAsIs(t *testing.T) {
 	foreign := &kv1alpha1.Claim{ObjectMeta: metav1.ObjectMeta{Name: "demo-db", Namespace: "apps"},
 		Spec: kv1alpha1.ClaimSpec{Contract: "s3-v1", Target: kv1alpha1.ClaimTarget{Connection: "bucket"}}}
-	got := reconcileRelease(t, claimPackage, `{"db": {"provisioner": "postgresql"}}`, "", withObjects(t, foreign))
+	got := reconcileRelease(t, claimPackage, `{"db": {"provisioner": "postgresql"}}`, "", withConnectionsGate, withObjects(t, foreign))
 	got.mustReport(t, "the Claim 'demo-db' exists and the Release does not control it")
 }
 

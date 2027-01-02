@@ -110,7 +110,7 @@ func populatedMain(t *testing.T, store configstore.ConfigStore) (*fluxv2.HelmRel
 	}
 	helmRelease := &fluxv2.HelmRelease{ObjectMeta: metav1.ObjectMeta{Name: BuildHelmReleaseName("demo", "main"), Namespace: "apps"}}
 	err = PopulateHelmRelease(helmRelease, release, pck, rendered, "kcd-demo", pck.Package.Modules[0],
-		map[string]string{"main": "demo-main"}, store)
+		map[string]string{"main": "demo-main"}, store, "")
 	return helmRelease, err
 }
 

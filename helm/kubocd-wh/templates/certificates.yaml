@@ -38,15 +38,18 @@ spec:
     name: {{ include "kubocd.webhook.certificateSelfSignedIssuerName" . }}
 {{- else }}
     kind: ClusterIssuer
-    name: {{ .Values.webhook.certificateClusterIssuer }}
+    name: {{ .Values.webhook.certificateClusterIssuer | quote }}
 {{- end }}
   secretName: {{ include "kubocd.webhook.secretName" . }}
 
 
 
-{{ if .Values.webhook.metrics.enabled }}
+{{- $metrics := .Values.webhook.metrics | default dict }}
+{{- $metricsEnabled := eq (include "kubocd.webhook.metrics.enabled" .) "true" }}
+{{- $metricsSecured := eq (include "kubocd.webhook.metrics.secured" .) "true" }}
+{{ if and $metricsEnabled $metricsSecured }}
 
-{{ if not .Values.webhook.metrics.certificateClusterIssuer }}
+{{ if not $metrics.certificateClusterIssuer }}
 ---
 apiVersion: cert-manager.io/v1
 kind: Issuer
@@ -80,12 +83,12 @@ spec:
     - {{ include "kubocd.webhook.metrics.serviceName" . }}.{{ .Release.Namespace }}.svc
     - {{ include "kubocd.webhook.metrics.serviceName" . }}.{{ .Release.Namespace }}.svc.cluster.local
   issuerRef:
-{{- if not .Values.webhook.metrics.certificateClusterIssuer }}
+{{- if not $metrics.certificateClusterIssuer }}
     kind: Issuer
     name: {{ include "kubocd.webhook.metrics.certificateSelfSignedIssuerName" . }}
 {{- else }}
     kind: ClusterIssuer
-    name: {{ .Values.webhook.metrics.certificateClusterIssuer }}
+    name: {{ $metrics.certificateClusterIssuer | quote }}
 {{- end }}
   secretName: {{ include "kubocd.webhook.metrics.secretName" . }}
 

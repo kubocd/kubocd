@@ -58,13 +58,17 @@ func TestTheStateOfAHelmReleaseHasNoReleasedMessageWhileReadyIsUnknown(t *testin
 			{Type: "Released", Status: metav1.ConditionTrue, Reason: "UpgradeSucceeded", ObservedGeneration: 2,
 				Message: "Helm upgrade succeeded for release apps/demo-main.v2 with chart demo@1.0.0", LastTransitionTime: metav1.Now()}},
 			kv1alpha1.HelmReleaseState{Ready: metav1.ConditionUnknown}},
-		// helm-controller summarizes Released of the previous generation when the new one needs no Helm action
+		// helm-controller summarizes Released of the previous generation when the new one needs no Helm action.
+		// Only the sanitized Reason code is copied into Release status, never the raw Flux condition Message.
 		"True from the release of the previous generation": {[]metav1.Condition{{Type: "Ready", Status: metav1.ConditionTrue,
 			Reason: "InstallSucceeded", ObservedGeneration: 2, Message: installedV1().Message, LastTransitionTime: metav1.Now()},
-			installedV1()}, kv1alpha1.HelmReleaseState{Ready: metav1.ConditionTrue, Status: installedV1().Message}},
+			installedV1()}, kv1alpha1.HelmReleaseState{Ready: metav1.ConditionTrue, Status: "InstallSucceeded"}},
 		"False after a failed upgrade": {[]metav1.Condition{{Type: "Ready", Status: metav1.ConditionFalse, Reason: "UpgradeFailed",
 			ObservedGeneration: 2, Message: upgradeFailed.Message, LastTransitionTime: metav1.Now()}, upgradeFailed},
-			kv1alpha1.HelmReleaseState{Ready: metav1.ConditionFalse, Status: upgradeFailed.Message}},
+			kv1alpha1.HelmReleaseState{Ready: metav1.ConditionFalse, Status: "UpgradeFailed"}},
+		"False with untrusted characters in Reason drops status": {[]metav1.Condition{{Type: "Ready", Status: metav1.ConditionFalse,
+			Reason: "bad reason with spaces", ObservedGeneration: 2, Message: "secret=topsecret", LastTransitionTime: metav1.Now()}},
+			kv1alpha1.HelmReleaseState{Ready: metav1.ConditionFalse, Status: ""}},
 	}
 	for name, c := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -100,5 +104,33 @@ func TestAHelmReleaseThatStartsAnUpgradeGivesNoWarningWithThePreviousMessage(t *
 	}
 	if slices.ContainsFunc(got.events, func(e string) bool { return strings.Contains(e, "HelmRelease:main") }) {
 		t.Fatalf("got the events %q, want none about the HelmRelease", got.events)
+	}
+}
+
+func TestTerminatingHelmReleaseIsNeverCountedReady(t *testing.T) {
+	hr := readyHelmRelease()
+	hr.Finalizers = []string{"test.kubocd.io/hold"}
+	testbed := newReleaseTestbed(t, fmt.Sprintf(afterRenderPackage, "", ""), "", afterRenderContext, withObjects(t, hr))
+	if got := testbed.reconcile(t); got.err != nil || phaseOf(t, testbed) != kv1alpha1.ReleasePhaseReady {
+		t.Fatalf("initial reconcile: err=%v phase=%q, want READY", got.err, phaseOf(t, testbed))
+	}
+
+	liveHR := getDemoMain(t, testbed)
+	if err := testbed.client.Delete(context.Background(), liveHR); err != nil {
+		t.Fatal(err)
+	}
+	got := testbed.reconcile(t)
+	if got.err != nil {
+		t.Fatalf("reconcile with terminating HelmRelease returned error: %v", got.err)
+	}
+	rel := demoRelease(t, testbed)
+	if rel.Status.Phase != kv1alpha1.ReleasePhaseWaitHelmReleases {
+		t.Fatalf("phase = %q, want %q while HelmRelease is terminating", rel.Status.Phase, kv1alpha1.ReleasePhaseWaitHelmReleases)
+	}
+	if rel.Status.ReadyReleases != "0/1" {
+		t.Fatalf("readyReleases = %q, want 0/1 while HelmRelease is terminating", rel.Status.ReadyReleases)
+	}
+	if st := rel.Status.HelmReleaseStates["main"]; st.Ready != metav1.ConditionUnknown {
+		t.Fatalf("helmReleaseStates[main] = %+v, want Ready=Unknown", st)
 	}
 }

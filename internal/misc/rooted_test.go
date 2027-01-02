@@ -258,3 +258,77 @@ func TestRootedCleanupRejectsResolvedParent(t *testing.T) {
 		}
 	}
 }
+
+func TestSafeRemoveAtRejectsTrailingSlashSymlinks(t *testing.T) {
+	for _, suffix := range []string{"link", "link/", "link/.", "link//"} {
+		t.Run(suffix, func(t *testing.T) {
+			root := rootedFixture(t)
+			if err := root.MkdirAll("target", 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := root.WriteFile("target/sentinel", []byte("keep"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := root.Root.Symlink("target", "link"); err != nil {
+				t.Fatal(err)
+			}
+			if err := SafeRemoveAt(root, suffix); err == nil {
+				t.Fatalf("SafeRemoveAt(%q) succeeded on symlink directory", suffix)
+			}
+			got, err := root.ReadFile("target/sentinel")
+			if err != nil || string(got) != "keep" {
+				t.Fatalf("symlink target was modified: %q, err=%v", got, err)
+			}
+		})
+	}
+}
+
+func TestSafeRemoveAndEnsureEmptyRejectIntermediateSymlinksAndDotDot(t *testing.T) {
+	t.Run("intermediate symlink rejected by SafeRemoveAt and SafeEnsureEmptyAt", func(t *testing.T) {
+		root := rootedFixture(t)
+		sub, err := PrepareDir(root, "real/sub")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := sub.WriteFile("sentinel", []byte("keep"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := root.Root.Symlink("real", "link"); err != nil {
+			t.Fatal(err)
+		}
+		if err := SafeRemoveAt(root, "link/sub"); err == nil {
+			t.Fatal("SafeRemoveAt accepted intermediate symlink path")
+		}
+		if err := SafeEnsureEmptyAt(root, "link/sub"); err == nil {
+			t.Fatal("SafeEnsureEmptyAt accepted intermediate symlink path")
+		}
+		got, err := sub.ReadFile("sentinel")
+		if err != nil || string(got) != "keep" {
+			t.Fatalf("intermediate symlink target was modified: %q, err=%v", got, err)
+		}
+	})
+
+	t.Run("dot-dot path component rejected before Clean", func(t *testing.T) {
+		root := rootedFixture(t)
+		if _, err := PrepareDir(root, "a/b"); err != nil {
+			t.Fatal(err)
+		}
+		sub, err := PrepareDir(root, "a/sub")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := sub.WriteFile("sentinel", []byte("keep"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := SafeRemoveAt(root, "a/b/../sub"); err == nil {
+			t.Fatal("SafeRemoveAt accepted '..' path segment")
+		}
+		if err := SafeEnsureEmptyAt(root, "a/b/../sub"); err == nil {
+			t.Fatal("SafeEnsureEmptyAt accepted '..' path segment")
+		}
+		got, err := sub.ReadFile("sentinel")
+		if err != nil || string(got) != "keep" {
+			t.Fatalf("target behind '..' was modified: %q, err=%v", got, err)
+		}
+	})
+}

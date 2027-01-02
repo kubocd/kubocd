@@ -7,18 +7,6 @@ rules:
 - apiGroups:
   - ""
   resources:
-  - configmaps
-  - secrets
-  verbs:
-  - create
-  - delete
-  - get
-  - list
-  - update
-  - watch
-- apiGroups:
-  - ""
-  resources:
   - events
   verbs:
   - create
@@ -38,7 +26,6 @@ rules:
   - kubocd.kubotal.io
   resources:
   - claims
-  - clusterconnections
   - connections
   verbs:
   - create
@@ -51,20 +38,15 @@ rules:
   - kubocd.kubotal.io
   resources:
   - claims/status
-  - clusterconnections/status
   - clustercontracts/status
   - connections/status
-  - contracts/status
-  - replications/status
   verbs:
   - patch
 - apiGroups:
   - kubocd.kubotal.io
   resources:
   - clustercontracts
-  - configs
   - contexts
-  - contracts
   verbs:
   - get
   - list
@@ -81,7 +63,6 @@ rules:
   - kubocd.kubotal.io
   resources:
   - releases
-  - replications
   verbs:
   - get
   - list
@@ -98,6 +79,21 @@ rules:
   - get
   - list
   - patch
+  - watch
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: config-reader-role
+  namespace: kubocd
+rules:
+- apiGroups:
+  - kubocd.kubotal.io
+  resources:
+  - configs
+  verbs:
+  - get
+  - list
   - watch
 ---
 apiVersion: rbac.authorization.k8s.io/v1

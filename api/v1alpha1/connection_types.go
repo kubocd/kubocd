@@ -19,6 +19,7 @@ package v1alpha1
 import (
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 )
 
 type ConnectionSpec struct {
@@ -42,9 +43,18 @@ type ConnectionSpec struct {
 	// A human oriented description
 	// +kubebuilder:validation:Optional
 	Description string `json:"description,omitempty"`
+
+	// Namespaces explicitly allowed to consume this Connection across namespaces.
+	// Private to the Connection's own namespace when omitted or empty.
+	// +kubebuilder:validation:Optional
+	AllowedNamespaces AllowedNamespaces `json:"allowedNamespaces,omitempty"`
 }
 
-// const ConnectionKind = "Connection"
+// ConnectionPhase describes the validation state of a Connection.
+type ConnectionPhase string
+
+const ConnectionPhaseReady = ConnectionPhase("READY")
+const ConnectionPhaseError = ConnectionPhase("ERROR")
 
 type ConnectionStatus struct {
 	Phase ConnectionPhase `json:"phase"`
@@ -53,11 +63,17 @@ type ConnectionStatus struct {
 	Parent string `json:"parent,omitempty"`
 	// +kubebuilder:validation:Optional
 	Message string `json:"message,omitempty"`
+	// ObservedGeneration is the .metadata.generation of the Connection this status was written for.
+	// +kubebuilder:validation:Optional
+	ObservedGeneration int64 `json:"observedGeneration,omitempty"`
 	// ContractGeneration is the .metadata.generation of the contract this
 	// connection was last checked against.
 	// +kubebuilder:validation:Optional
 	ContractGeneration int64 `json:"contractGeneration,omitempty"`
-	// Contract or ClusterContract. For user usage
+	// ContractUID is the .metadata.uid of the contract this connection was last checked against.
+	// +kubebuilder:validation:Optional
+	ContractUID types.UID `json:"contractUID,omitempty"`
+	// ClusterContract. For user usage
 	// +kubebuilder:validation:Optional as empty in initial state
 	ContractKind Kind `json:"contractKind,omitempty"`
 	// Decorated contract name, for user display
@@ -97,9 +113,17 @@ func init() {
 	SchemeBuilder.Register(&Connection{}, &ConnectionList{})
 }
 
-// ------------------------------------------------------------------- ConnectionFacade
+// IsReady reports whether the Connection is READY for its current spec generation and not terminating.
+func (cnx *Connection) IsReady() bool {
+	return cnx.DeletionTimestamp.IsZero() &&
+		cnx.Status.Phase == ConnectionPhaseReady &&
+		cnx.Status.ObservedGeneration == cnx.Generation
+}
 
-var _ ConnectionFacade = &Connection{}
+// AllowsNamespace reports whether consumerNamespace is permitted to read this Connection.
+func (cnx *Connection) AllowsNamespace(consumerNamespace string) bool {
+	return cnx.Spec.AllowedNamespaces.AllowsNamespace(cnx.Namespace, consumerNamespace)
+}
 
 func (cnx *Connection) GetKind() Kind {
 	return KindConnection

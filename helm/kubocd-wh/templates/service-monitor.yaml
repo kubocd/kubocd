@@ -1,3 +1,6 @@
+{{- $metricsEnabled := eq (include "kubocd.webhook.metrics.enabled" .) "true" }}
+{{- $metricsSecured := eq (include "kubocd.webhook.metrics.secured" .) "true" }}
+{{- $monitorEnabled := eq (include "kubocd.webhook.metrics.serviceMonitor.enabled" .) "true" }}
 {{- $metrics := .Values.webhook.metrics | default dict }}
 {{- $monitor := $metrics.serviceMonitor | default dict }}
 {{- $sa := $monitor.prometheusServiceAccount | default dict }}
@@ -9,7 +12,7 @@
 {{- if ne (empty $credentials.name) (empty $credentials.key) }}
 {{- fail "webhook.metrics.serviceMonitor.authorization.credentials requires both name and key, or neither" }}
 {{- end }}
-{{- if and .Values.webhook.metrics.enabled .Values.webhook.metrics.serviceMonitor.enabled }}
+{{- if and $metricsEnabled $monitorEnabled }}
 ---
 apiVersion: monitoring.coreos.com/v1
 kind: ServiceMonitor
@@ -25,7 +28,7 @@ metadata:
 spec:
   endpoints:
     - port: https
-      {{- if .Values.webhook.metrics.secured }}
+      {{- if $metricsSecured }}
       scheme: https
       tlsConfig:
         ca:

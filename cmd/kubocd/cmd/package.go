@@ -20,11 +20,17 @@ import (
 	"archive/tar"
 	"compress/gzip"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
+	kv1alpha1 "kubocd/api/v1alpha1"
 	"kubocd/cmd/kubocd/cmd/cmn"
 	"kubocd/cmd/kubocd/cmd/oci"
 	"kubocd/cmd/kubocd/cmd/tgz"
+	"kubocd/internal/archiveio"
+	"kubocd/internal/controller"
 	"kubocd/internal/global"
 	"kubocd/internal/kubopackage"
 	"kubocd/internal/misc"
@@ -33,13 +39,17 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"strings"
+	"time"
 
 	v1 "github.com/opencontainers/image-spec/specs-go/v1"
 	"github.com/spf13/cobra"
+	chart "helm.sh/helm/v4/pkg/chart/v2"
 	"helm.sh/helm/v4/pkg/repo/v1"
 	"oras.land/oras-go/v2"
 	"oras.land/oras-go/v2/content/file"
 	"oras.land/oras-go/v2/registry/remote"
+	"sigs.k8s.io/yaml"
 )
 
 /*
@@ -54,13 +64,35 @@ import (
 
 */
 
+const (
+	chartIndexFileName       = "index.yaml"
+	originalManifestFileName = "original.yaml"
+	groomedManifestFileName  = "groomed.yaml"
+	statusManifestFileName   = "status.yaml"
+)
+
+// maxPackageImageConfigBytes bounds custom --config blobs read into memory (1 MiB).
+const maxPackageImageConfigBytes = 1 << 20
+
 var packageParams struct {
 	sourceOptions cmn.SourceOptions
 	logConfig     misc.LogConfig
 	ociRepoPrefix string
 	plainHTTP     bool
 	workDir       string
+	// Image config. Default to the groomed package
+	config          string
+	configMediaType string
+	artifactType    string
 }
+
+// imageConfig is the config and the artifact type of a package image.
+type imageConfig struct {
+	file, mediaType, artifactType string
+}
+
+// packageImage is the image config by default: the groomed package, in manifest.json.
+var packageImage = imageConfig{file: "manifest.json", mediaType: global.PackageConfigMediaType}
 
 func init() {
 	packageCmd.PersistentFlags().BoolVar(&packageParams.sourceOptions.AllowInsecureCredentials,
@@ -74,7 +106,13 @@ func init() {
 	packageCmd.PersistentFlags().StringVarP(&packageParams.ociRepoPrefix, "ociRepoPrefix", "r", "", "OCI repository prefix (i.e 'quay.io/your-organization/packages'). Can also be specified with OCI_REPO_PREFIX environment variable")
 	packageCmd.PersistentFlags().BoolVarP(&packageParams.plainHTTP, "plainHTTP", "p", false,
 		"Use plain HTTP instead of HTTPS when pushing image; authentication over HTTP requires --allowInsecureCredentials")
-	packageCmd.PersistentFlags().StringVarP(&packageParams.workDir, "workDir", "w", "", "Working directory. Default to $HOME/.kubocd")
+	packageCmd.PersistentFlags().StringVarP(&packageParams.workDir, "workDir", "w", "",
+		"Working directory (default: temporary directory removed on exit)")
+	packageCmd.PersistentFlags().StringVar(&packageParams.config, "config", "",
+		"File to set as image config, instead of the groomed package. Requires --configMediaType")
+	packageCmd.PersistentFlags().StringVar(&packageParams.configMediaType, "configMediaType", "",
+		"Media type of the --config file")
+	packageCmd.PersistentFlags().StringVar(&packageParams.artifactType, "artifactType", "", "Artifact type of the image")
 
 }
 
@@ -92,15 +130,6 @@ var packageCmd = &cobra.Command{
 	$ kubocd package podinfo-p01.yaml`,
 
 	PersistentPreRun: func(cmd *cobra.Command, args []string) {
-		// ------------------------------------------- Setup working folder
-		if packageParams.workDir == "" {
-			dir, err := os.UserHomeDir()
-			if err != nil {
-				_, _ = fmt.Fprintf(os.Stderr, "Unable to determine home directory: %v\n", err)
-				os.Exit(1)
-			}
-			packageParams.workDir = fmt.Sprintf("%s/.kubocd", dir)
-		}
 		packageParams.logConfig.Mode = "text"
 		packageLogger, err := misc.NewSlogLogger(&packageParams.logConfig)
 		if err != nil {
@@ -112,7 +141,7 @@ var packageCmd = &cobra.Command{
 	Run: func(cmd *cobra.Command, args []string) {
 		err := pack(args[0])
 		if err != nil {
-			_, _ = fmt.Fprintf(os.Stderr, "ERROR: %s\n", err.Error())
+			cmn.PrintCLIError(err)
 			os.Exit(1)
 		}
 	},
@@ -120,14 +149,23 @@ var packageCmd = &cobra.Command{
 
 func pack(pck string) error {
 	fmt.Printf("\n====================================== Packaging package '%s'\n", pck)
+	if (packageParams.config == "") != (packageParams.configMediaType == "") {
+		return fmt.Errorf("--config and --configMediaType must be set together")
+	}
 	pckOriginal := &kubopackage.Package{}
 	pckGroomed := &kubopackage.Package{}
-	err := misc.LoadYaml(pck, pckOriginal, pckGroomed)
+	pckCheck := &kubopackage.Package{}
+	err := misc.LoadYaml(pck, pckOriginal, pckGroomed, pckCheck)
 	if err != nil {
 		return err
 	}
 	err = pckGroomed.Groom(nil, tmpl.PackageFunctions(false))
 	if err != nil {
+		return err
+	}
+	if err = (&kubopackage.PckContainer{}).SetPackage(
+		pckCheck, nil, "0.0.0@sha256:"+strings.Repeat("0", 64), nil, tmpl.PackageFunctions(false),
+	); err != nil {
 		return err
 	}
 	abs, err := filepath.Abs(pck)
@@ -144,19 +182,21 @@ func pack(pck string) error {
 			return fmt.Errorf("an OCI repository prefix must be definded. Use OCI_REPO_PREFIX environment variable or --ociRepoPrefix option")
 		}
 	}
-	repository = path.Join(repository, pckGroomed.Name)
+	repository = path.Join(kv1alpha1.StripOCIScheme(repository), pckGroomed.Name)
 
 	tag := pckGroomed.Tag
 
 	// ---------- Prepare the target layout
-	work, err := misc.OpenRootedDir(packageParams.workDir)
+	workDir, cleanupWorkDir, err := cmn.ResolveWorkDir(packageParams.workDir)
+	if err != nil {
+		return err
+	}
+	defer cleanupWorkDir()
+	work, err := misc.OpenRootedDir(workDir)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = work.Root.Close() }()
-	if _, err := misc.PrepareDir(work, "fs"); err != nil {
-		return err
-	}
 	assembly, err := misc.PrepareDir(work, "assembly")
 	if err != nil {
 		return err
@@ -171,37 +211,45 @@ func pack(pck string) error {
 
 	fmt.Printf("--- Packaging\n")
 
-	// ------------------------------------- Build index.yaml file to be a helm repository
+	// ------------------------------------- Build index.yaml from validated Chart.yaml metadata only
 	fmt.Printf("    Generating index file\n")
-	index, err := repo.IndexDirectory(assemblyPath, "")
+	index, err := buildPackageChartIndexAt(assembly, chartSet, packageParams.sourceOptions.ArchiveLimits)
 	if err != nil {
 		return err
 	}
 
+	// Strip any embedded Git/HelmRepository URL credentials before serializing into the OCI package (C1).
+	cmn.SanitizePackageURLCredentials(pckOriginal)
+	cmn.SanitizePackageURLCredentials(pckGroomed)
+
 	// ------------------------------------- Produce meta files
-	//fmt.Printf("index.yaml:\n%s\n", misc.Map2YamlStr(index))
-	// Generate the index file to be included in archive
-	err = assembly.WriteFile("index.yaml", misc.Any2Yaml(index), os.ModePerm)
-	if err != nil {
-		return err
+	for _, metaSpec := range []struct {
+		name string
+		val  interface{}
+	}{
+		{chartIndexFileName, index},
+		{originalManifestFileName, pckOriginal},
+		{groomedManifestFileName, pckGroomed},
+		{statusManifestFileName, status},
+	} {
+		data, merr := misc.MarshalYAML(metaSpec.val)
+		if merr != nil {
+			return fmt.Errorf("unable to encode %s: %w", metaSpec.name, merr)
+		}
+		if err := assembly.WriteFile(metaSpec.name, data, 0o600); err != nil {
+			return err
+		}
 	}
-	// Generate the original.yaml file to be included in archive
-	err = assembly.WriteFile("original.yaml", misc.Any2Yaml(pckOriginal), os.ModePerm)
-	if err != nil {
-		return err
+	// Generate the file to be set as config in the image
+	image, config := packageImage, misc.Map2Json(pckGroomed)
+	if packageParams.config != "" {
+		image = imageConfig{file: "config.json", mediaType: packageParams.configMediaType}
+		if config, err = readBoundedConfigFile(packageParams.config, maxPackageImageConfigBytes); err != nil {
+			return err
+		}
 	}
-	// Generate the groomed.yaml file to be included in archive
-	err = assembly.WriteFile("groomed.yaml", misc.Any2Yaml(pckGroomed), os.ModePerm)
-	if err != nil {
-		return err
-	}
-	// Generate the groomed.yaml file to be included in archive
-	err = assembly.WriteFile("status.yaml", misc.Any2Yaml(status), os.ModePerm)
-	if err != nil {
-		return err
-	}
-	// Generate the manifest.json file to be set as config in the image
-	err = assembly.WriteFile("manifest.json", misc.Map2Json(pckGroomed), os.ModePerm)
+	image.artifactType = packageParams.artifactType
+	err = assembly.WriteFile(image.file, config, 0o600)
 	if err != nil {
 		return err
 	}
@@ -212,9 +260,10 @@ func pack(pck string) error {
 	if err != nil {
 		return err
 	}
+	warnIfPackageExceedsControllerDefaults(assembly, chartSet, os.Stderr)
 
 	// Build and push image
-	err = pushImage(assemblyPath, repository, tag, packageParams.plainHTTP,
+	err = pushImage(assemblyPath, repository, tag, packageParams.plainHTTP, image,
 		oci.CredentialOptions{AllowInsecureCredentials: packageParams.sourceOptions.AllowInsecureCredentials})
 	if err != nil {
 		return err
@@ -233,7 +282,9 @@ func buildAssembly(assembly misc.RootedDir, archives []cmn.ArchiveInfo) (err err
 	defer func() { err = errors.Join(err, gw.Close()) }()
 	tw := tar.NewWriter(gw)
 	defer func() { err = errors.Join(err, tw.Close()) }()
-	for _, name := range []string{"original.yaml", "groomed.yaml", "index.yaml", "status.yaml"} {
+	for _, name := range []string{
+		originalManifestFileName, groomedManifestFileName, chartIndexFileName, statusManifestFileName,
+	} {
 		if err := tgz.AddToArchiveAt(tw, assembly, name, name); err != nil {
 			return err
 		}
@@ -246,16 +297,143 @@ func buildAssembly(assembly misc.RootedDir, archives []cmn.ArchiveInfo) (err err
 	return nil
 }
 
-func pushImage(assemblyPath string, repository string, tag string, plainHTTP bool,
-	credentialOptions ...oci.CredentialOptions) error {
-	fmt.Printf("--- push OCI image: %s:%s\n", repository, tag)
+func readBoundedConfigFile(filePath string, maxBytes int64) ([]byte, error) {
+	info, err := os.Lstat(filePath)
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("--config path %q must be a regular file", filePath)
+	}
+	if info.Size() > maxBytes {
+		return nil, fmt.Errorf("--config file %q exceeds maximum size of %d bytes", filePath, maxBytes)
+	}
+	f, err := os.Open(filePath)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = f.Close() }()
+	fInfo, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !fInfo.Mode().IsRegular() || !os.SameFile(info, fInfo) {
+		return nil, fmt.Errorf("--config path %q changed while opening", filePath)
+	}
+	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > maxBytes {
+		return nil, fmt.Errorf("--config file %q exceeds maximum size of %d bytes", filePath, maxBytes)
+	}
+	return data, nil
+}
+
+func warnIfPackageExceedsControllerDefaults(assembly misc.RootedDir, archives []cmn.ArchiveInfo, warnOut *os.File) {
+	defaults := controller.DefaultPackageLimits
+	if f, err := assembly.OpenRegular("assembly.tgz"); err == nil {
+		if info, statErr := f.Stat(); statErr == nil && info.Size() > defaults.ArtifactSize {
+			_, _ = fmt.Fprintf(warnOut,
+				"WARNING: assembled package archive is %d bytes, exceeding controller default "+
+					"--maxPackageArtifactSize (%d bytes)\n",
+				info.Size(), defaults.ArtifactSize)
+		}
+		_ = f.Close()
+	}
+	var totalContent int64
+	entries := 0
+	for _, name := range []string{
+		originalManifestFileName, groomedManifestFileName, chartIndexFileName, statusManifestFileName,
+	} {
+		if f, err := assembly.OpenRegular(name); err == nil {
+			if info, statErr := f.Stat(); statErr == nil {
+				totalContent += info.Size()
+				entries++
+				if (name == originalManifestFileName || name == statusManifestFileName) && info.Size() > defaults.ManifestSize {
+					_, _ = fmt.Fprintf(warnOut,
+						"WARNING: package manifest %s is %d bytes, exceeding controller default "+
+							"--maxPackageManifestSize (%d bytes)\n",
+						name, info.Size(), defaults.ManifestSize)
+				}
+			}
+			_ = f.Close()
+		}
+	}
+	for _, archive := range archives {
+		if f, err := assembly.OpenRegular(archive.Name); err == nil {
+			if info, statErr := f.Stat(); statErr == nil {
+				totalContent += info.Size()
+				entries++
+			}
+			_ = f.Close()
+		}
+	}
+	if totalContent > defaults.ContentSize {
+		_, _ = fmt.Fprintf(warnOut,
+			"WARNING: assembled package content is %d bytes, exceeding controller default --maxPackageContentSize (%d bytes)\n",
+			totalContent, defaults.ContentSize)
+	}
+	if entries > defaults.Entries {
+		_, _ = fmt.Fprintf(warnOut,
+			"WARNING: assembled package contains %d entries, exceeding controller default --maxPackageEntries (%d)\n",
+			entries, defaults.Entries)
+	}
+}
+
+func buildPackageChartIndexAt(
+	assembly misc.RootedDir, chartSet []cmn.ArchiveInfo, limits *archiveio.Limits,
+) (*repo.IndexFile, error) {
+	index := repo.NewIndexFile()
+	for _, arch := range chartSet {
+		rawChartYAML, err := tgz.ExtractChartMetadataAt(assembly, arch.Name, limits)
+		if err != nil {
+			return nil, fmt.Errorf("unable to extract Chart.yaml from '%s': %w", arch.Name, err)
+		}
+		if err := misc.CheckYAMLKeys(rawChartYAML); err != nil {
+			return nil, fmt.Errorf("invalid Chart.yaml in '%s': %w", arch.Name, err)
+		}
+		var md chart.Metadata
+		if err := yaml.Unmarshal(rawChartYAML, &md); err != nil {
+			return nil, fmt.Errorf("unable to decode Chart.yaml in '%s': %w", arch.Name, err)
+		}
+		if md.APIVersion == "" {
+			md.APIVersion = chart.APIVersionV1
+		}
+		if err := md.Validate(); err != nil {
+			return nil, fmt.Errorf("invalid chart metadata in '%s': %w", arch.Name, err)
+		}
+		f, err := assembly.OpenRegular(arch.Name)
+		if err != nil {
+			return nil, err
+		}
+		h := sha256.New()
+		_, copyErr := io.Copy(h, f)
+		closeErr := f.Close()
+		if copyErr != nil || closeErr != nil {
+			return nil, errors.Join(copyErr, closeErr)
+		}
+		if err := index.MustAdd(&md, arch.Name, "", hex.EncodeToString(h.Sum(nil))); err != nil {
+			return nil, fmt.Errorf("unable to add '%s' to chart index: %w", arch.Name, err)
+		}
+	}
+	index.SortEntries()
+	return index, nil
+}
+
+func pushImage(assemblyPath string, repository string, tag string, plainHTTP bool, image imageConfig,
+	credentialOptions ...oci.CredentialOptions) (err error) {
+	fmt.Printf("--- push OCI image: %s:%s\n", misc.SanitizePrintableText(repository), misc.SanitizePrintableText(tag))
 	// 0. Create a file store
 	ociFs, err := file.New(assemblyPath)
 	if err != nil {
 		return fmt.Errorf("failed to create OCI file system: %w", err)
 	}
-	defer ociFs.Close()
-	ctx := context.Background()
+	defer func() {
+		err = errors.Join(err, ociFs.Close())
+	}()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
 
 	// 1. Add files to the file store
 	mediaType := global.PackageContentMediaType
@@ -264,25 +442,23 @@ func pushImage(assemblyPath string, repository string, tag string, plainHTTP boo
 	for _, name := range fileNames {
 		fileDescriptor, err := ociFs.Add(ctx, name, mediaType, "")
 		if err != nil {
-			panic(err)
+			return fmt.Errorf("failed to add %s to the OCI file system: %w", name, err)
 		}
 		fileDescriptors = append(fileDescriptors, fileDescriptor)
-		//fmt.Printf("file descriptor for %s: %v\n", name, fileDescriptor)
 	}
 
 	// Add config stuff
-	configFileDescriptor, err := ociFs.Add(ctx, "manifest.json", global.PackageConfigMediaType, "")
+	configFileDescriptor, err := ociFs.Add(ctx, image.file, image.mediaType, "")
 	if err != nil {
-		return fmt.Errorf("failed to add manifest.json to the OCI file system: %w", err)
+		return fmt.Errorf("failed to add %s to the OCI file system: %w", image.file, err)
 	}
 
 	// 2. Pack the files and tag the packed manifest
-	artifactType := ""
 	opts := oras.PackManifestOptions{
 		Layers:           fileDescriptors,
 		ConfigDescriptor: &configFileDescriptor,
 	}
-	manifestDescriptor, err := oras.PackManifest(ctx, ociFs, oras.PackManifestVersion1_1, artifactType, opts)
+	manifestDescriptor, err := oras.PackManifest(ctx, ociFs, oras.PackManifestVersion1_1, image.artifactType, opts)
 	if err != nil {
 		return fmt.Errorf("failed to pack manifest: %w", err)
 	}

@@ -1,5 +1,17 @@
 
-{{ if .Values.controller.enabled }}
+{{- $controllerEnabled := eq (include "kubocd.controller.enabled" .) "true" }}
+{{- $metricsEnabled := eq (include "kubocd.controller.metrics.enabled" .) "true" }}
+{{- $metricsSecured := eq (include "kubocd.controller.metrics.secured" .) "true" }}
+{{- $allowDNSLookups := eq (include "kubocd.controller.allowDNSLookups" .) "true" }}
+{{- $deployInControlPlane := eq (include "kubocd.controller.deployInControlPlane" .) "true" }}
+{{- $disableProbes := eq (include "kubocd.controller.disableProbes" .) "true" }}
+{{ if $controllerEnabled }}
+{{- $replicaRaw := printf "%v" .Values.controller.replicaCount }}
+{{- if not (regexMatch "^[01]$" $replicaRaw) }}
+  {{- fail "controller.replicaCount must be 0 or 1 while the internal HTTP chart server is active. Set controller.replicaCount to 1 (or 0 to scale down) until OCI chart artifacts replace the internal chart server." }}
+{{- end }}
+{{- $replicas := int $replicaRaw }}
+{{- $img := .Values.image | default dict }}
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -13,7 +25,10 @@ metadata:
     {{- toYaml . | nindent 4 }}
   {{- end }}
 spec:
-  replicas: {{ .Values.controller.replicaCount }}
+  replicas: {{ $replicas }}
+  strategy:
+    type: Recreate
+    rollingUpdate: null
   selector:
     matchLabels:
       {{- include "kubocd.controller.selectorLabels" . | nindent 6 }}
@@ -27,11 +42,11 @@ spec:
         {{- include "kubocd.controller.labels" . | nindent 8 }}
         {{- include "kubocd.controller.selectorLabels" . | nindent 8 }}
     spec:
-      {{- with .Values.image.pullSecrets }}
+      {{- with $img.pullSecrets }}
       imagePullSecrets:
         {{ toYaml . | nindent 8 }}
       {{- end }}
-      {{- if .Values.controller.deployInControlPlane }}
+      {{- if $deployInControlPlane }}
       tolerations:
         - key: "node-role.kubernetes.io/control-plane"
           operator: "Exists"
@@ -50,22 +65,21 @@ spec:
       {{- end }}
       containers:
         - name: controller
-          image: "{{ .Values.image.repository | default .Chart.Annotations.kubotal_image_repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
-          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          image: {{ include "kubocd.controller.image" . | quote }}
+          imagePullPolicy: {{ $img.pullPolicy | default "IfNotPresent" | quote }}
           command:
-            - /kubocd
+            - /kubocd-controller
           args:
-            - controller
-            - --leaderElect={{ ne (int .Values.controller.replicaCount) 1 }}
+            - --leaderElect={{ gt $replicas 1 }}
             - --healthProbeBindAddress=:8081
             - --rootDataFolder=/works
             - --helmRepoAdvAddr={{ include "kubocd.controller.helm-repository.serviceName" . }}.{{.Release.Namespace}}.svc
             - --helmRepoBindAddr=:9090
-            - --logMode={{ .Values.controller.logger.mode}}
-            - --logLevel={{ .Values.controller.logger.level}}
-            {{- if .Values.controller.metrics.enabled }}
+            - {{ printf "--logMode=%v" .Values.controller.logger.mode | quote }}
+            - {{ printf "--logLevel=%v" .Values.controller.logger.level | quote }}
+            {{- if $metricsEnabled }}
             - --metricsBindAddress=:8443
-              {{- if .Values.controller.metrics.secured }}
+              {{- if $metricsSecured }}
             - --metricsSecure=true
             - --metricsCertPath=/tmp/k8s-metrics-server/metrics-certs
               {{- else }}
@@ -74,18 +88,27 @@ spec:
             {{- else }}
             - --metricsBindAddress=0
             {{- end }}
-            {{- if .Values.controller.allowDNSLookups }}
+            {{- if $allowDNSLookups }}
             - --allowDNSLookups=true
             {{- end }}
-            {{- $gates := list }}
-            {{- range $name, $enabled := .Values.controller.featureGates }}
-            {{- $gates = append $gates (printf "%s=%v" $name $enabled) }}
+            {{- $featureGates := .Values.controller.featureGates | default dict }}
+            {{- if hasKey $featureGates "replications" }}
+              {{- $rep := index $featureGates "replications" }}
+              {{- if and (not (empty $rep)) (ne (lower (toString $rep)) "false") }}
+                {{- fail "controller.featureGates.replications was removed in v0.6.0. Migrate and delete Replication resources before upgrading, then remove controller.featureGates.replications from your Helm values." }}
+              {{- end }}
             {{- end }}
-            {{- if $gates }}
-            - --featureGates={{ join "," $gates }}
+            - --featureGates=connections={{ include "kubocd.controller.featureGate.connections" . }}
+            {{- if eq (include "kubocd.controller.restrictPackageSources" .) "true" }}
+            - --restrictPackageSources=true
             {{- end }}
+            {{- $executionIdentity := include "kubocd.controller.executionIdentity" . }}
+            {{- if ne $executionIdentity "" }}
+            - {{ printf "--executionIdentity=%s" $executionIdentity | quote }}
+            {{- end }}
+            - --maxServerPublishedBytes={{ include "kubocd.controller.maxServerPublishedBytes" . }}
           {{-  range .Values.controller.additionalArgs }}
-            - {{ . }}
+            - {{ . | quote }}
           {{- end }}
           env:
           {{- with .Values.controller.extraEnv }}
@@ -99,7 +122,7 @@ spec:
             valueFrom:
               fieldRef:
                 fieldPath: metadata.namespace
-          {{- if not .Values.controller.disableProbes }}
+          {{- if not $disableProbes }}
           livenessProbe:
             httpGet:
               path: /healthz
@@ -124,7 +147,7 @@ spec:
           securityContext:
             {{- toYaml .Values.controller.containerSecurityContext | nindent 12 }}
           volumeMounts:
-            {{- if .Values.controller.metrics.enabled }}
+            {{- if and $metricsEnabled $metricsSecured }}
             - mountPath: /tmp/k8s-metrics-server/metrics-certs
               name: metrics-certs
               readOnly: true
@@ -135,16 +158,17 @@ spec:
               name: tmp
           {{- if .Values.controller.extraVolumes }}
           {{- range .Values.controller.extraVolumes }}
-            - name: {{ .name }}
-              mountPath: {{ .mountPath }}
+            - name: {{ .name | quote }}
+              mountPath: {{ .mountPath | quote }}
           {{- end }}
           {{- end }}
+      automountServiceAccountToken: true
       securityContext:
         {{- toYaml .Values.controller.podSecurityContext | nindent 8 }}
       serviceAccountName: {{ include "kubocd.controller.serviceAccountName" . }}
       terminationGracePeriodSeconds: 10
       volumes:
-        {{- if .Values.controller.metrics.enabled }}
+        {{- if and $metricsEnabled $metricsSecured }}
         - name: metrics-certs
           secret:
             items:
@@ -159,15 +183,15 @@ spec:
         {{- end }}
         - name: works
           emptyDir:
-            sizeLimit: {{ .Values.controller.volumeSize.works }}
+            sizeLimit: {{ .Values.controller.volumeSize.works | quote }}
         - name: tmp
           emptyDir:
-            sizeLimit: {{ .Values.controller.volumeSize.tmp }}
+            sizeLimit: {{ .Values.controller.volumeSize.tmp | quote }}
       {{- if .Values.controller.extraVolumes }}
       {{- range .Values.controller.extraVolumes }}
-        - name: {{ .name }}
+        - name: {{ .name | quote }}
           persistentVolumeClaim:
-            claimName: {{ .claimName }}
+            claimName: {{ .claimName | quote }}
       {{- end }}
       {{- end }}
 {{ end }}

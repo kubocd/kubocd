@@ -109,18 +109,17 @@ func refusingParentReads(base client.WithWatch) client.WithWatch {
 }
 
 func TestAMissingParentIsToldFromAFailedRead(t *testing.T) {
-	const forbidden = `contexts.kubocd.kubotal.io "parent" is forbidden: access denied`
 	child := &kv1alpha1.Context{ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "child"},
 		Spec: kv1alpha1.ContextSpec{Parents: []kv1alpha1.NamespacedName{{Name: "parent"}}}}
 	missing := reconcileContext(t, contextClient(t, child.DeepCopy()), "child")
-	if missing.err != nil || !slices.Equal(missing.events, []string{"Warning MissingParent parent 'apps:parent' not found"}) {
+	if missing.err != nil || !slices.Equal(missing.events, []string{"Warning MissingParent parent 'apps:parent' not found or not accessible"}) {
 		t.Fatalf("missing parent: got error %v and events %q, want no error and the MissingParent event", missing.err, missing.events)
 	}
 	parent := &kv1alpha1.Context{ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "parent"}}
 	refused := reconcileContext(t, refusingParentReads(contextClient(t, child.DeepCopy(), parent)), "child")
-	want := "could not get parent 'apps:parent': " + forbidden
+	want := "could not get parent 'apps:parent': the API server answered Forbidden, " + objectWithheld
 	var rErr ReconcileError
-	if refused.err == nil || refused.err.Error() != want || !errors.As(refused.err, &rErr) || !apierrors.IsForbidden(rErr.GetBaseError()) ||
+	if refused.err == nil || refused.err.Error() != want || !errors.As(refused.err, &rErr) || rErr.IsFatal() ||
 		!slices.Equal(refused.events, []string{"Warning GetParent " + want}) {
 		t.Fatalf("refused read: got error %v and events %q, want the error %q and the GetParent event", refused.err, refused.events, want)
 	}
@@ -161,6 +160,11 @@ func ready(kcontext *kv1alpha1.Context) *kv1alpha1.Context {
 	return withPhase(kv1alpha1.ContextPhaseReady, kcontext)
 }
 
+func withAllowedNamespaces(kcontext *kv1alpha1.Context, namespaces ...string) *kv1alpha1.Context {
+	kcontext.Spec.AllowedNamespaces = kv1alpha1.AllowedNamespaces(namespaces)
+	return kcontext
+}
+
 func TestACycleOfParentsIsReported(t *testing.T) {
 	cases := map[string]struct {
 		contexts []client.Object
@@ -173,7 +177,8 @@ func TestACycleOfParentsIsReported(t *testing.T) {
 		"cycle through a grandparent": {[]client.Object{contextWithParents("a", "c", "b"), ready(contextWithParents("b", "d")),
 			ready(contextWithParents("c")), ready(contextWithParents("d", "a"))},
 			"parents form a cycle: apps:a -> apps:b -> apps:d -> apps:a"},
-		"cycle across two namespaces": {[]client.Object{contextIn("apps", "a", "other:b"), ready(contextIn("other", "b", "c")),
+		"cycle across two namespaces": {[]client.Object{withAllowedNamespaces(contextIn("apps", "a", "other:b"), "other"),
+			withAllowedNamespaces(ready(contextIn("other", "b", "c")), "apps"),
 			ready(contextIn("other", "c", "apps:a")), ready(contextIn("apps", "c"))},
 			"parents form a cycle: apps:a -> other:b -> other:c -> apps:a"},
 		"parent of itself": {[]client.Object{ready(contextWithParents("a", "a"))}, "parents form a cycle: apps:a -> apps:a"},

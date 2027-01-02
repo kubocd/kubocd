@@ -22,6 +22,7 @@ import (
 )
 
 func TestPrune(t *testing.T) {
+	const emptyDirKey = "emptyDir"
 	tests := []struct {
 		name     string
 		input    map[string]interface{}
@@ -179,6 +180,26 @@ func TestPrune(t *testing.T) {
 			},
 			expected: map[string]interface{}{
 				"license": "XXXX",
+			},
+		},
+		{
+			name: "explicit empty maps in map and slice are preserved",
+			input: map[string]interface{}{
+				emptyDirKey:       map[string]interface{}{},
+				"securityContext": map[string]interface{}{},
+				"volumes": []interface{}{
+					map[string]interface{}{emptyDirKey: map[string]interface{}{}},
+					map[string]interface{}{},
+					map[string]interface{}{"dropped": nil},
+				},
+			},
+			expected: map[string]interface{}{
+				emptyDirKey:       map[string]interface{}{},
+				"securityContext": map[string]interface{}{},
+				"volumes": []interface{}{
+					map[string]interface{}{emptyDirKey: map[string]interface{}{}},
+					map[string]interface{}{},
+				},
 			},
 		},
 	}

@@ -35,7 +35,15 @@ jobs:
         run: |
           make manifests generate
           git diff --exit-code || {
-            echo "::error::Generated code is stale — run 'make manifests generate' and commit."
+            echo "::error::Generated code is stale. Run 'make manifests generate' and commit."
+            exit 1
+          }
+
+      - name: Module graph is tidy (go mod tidy)
+        run: |
+          go mod tidy
+          git diff --exit-code go.mod go.sum || {
+            echo "::error::go.mod or go.sum is not tidy. Run 'go mod tidy' and commit."
             exit 1
           }
 
@@ -50,6 +58,9 @@ jobs:
       - name: go vet
         run: make vet
 
+      - name: Verify Helm charts and RBAC
+        run: make verify-charts
+
       # `make setup-envtest` installs setup-envtest under bin/ and the kube-apiserver,
       # etcd and kubectl assets under bin/k8s/<version>-<os>-<arch>. Only those paths
       # are cached, not the whole bin/, because `make build-kubocd` writes there too.
@@ -61,7 +72,7 @@ jobs:
             bin/k8s
             bin/setup-envtest
             bin/setup-envtest-*
-          key: envtest-${{ runner.os }}-${{ hashFiles('go.mod') }}
+          key: envtest-${{ runner.os }}-${{ hashFiles('go.mod', 'Makefile') }}
 
       # `make test-only` skips the manifests/generate/fmt/vet prerequisites — they
       # already ran as dedicated gates above; re-running them here would waste time
@@ -81,8 +92,25 @@ jobs:
             } >> "$GITHUB_STEP_SUMMARY"
           fi
 
-      - name: Build
-        run: make build-kubocd
+      - name: Build all binaries
+        run: make build-binaries
+
+  security-gates:
+    name: trivy · kubescape
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Trivy image and Helm chart security gate
+        run: make verify-trivy
+
+      - name: Kubescape NSA and CIS Helm security gate
+        run: make verify-kubescape
 
   vulncheck:
     name: govulncheck
@@ -123,4 +151,6 @@ jobs:
       # target Go version.) Lint only the lines changed in this PR so the pre-existing
       # findings do not block; new code must be clean.
       - name: Lint changed code
-        run: go tool golangci-lint run --new-from-rev="${{ github.event.pull_request.base.sha }}"
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: go tool golangci-lint run --new-from-rev="$BASE_SHA"

@@ -41,8 +41,8 @@ import (
 	"sigs.k8s.io/yaml"
 )
 
-// previewPackage has a module that installs in a namespace of its own, one in
-// the target namespace of the Release, and a disabled one.
+// previewPackage has two enabled modules in the target namespace of the Release
+// and a disabled one.
 const previewPackage = `
 apiVersion: v1alpha1
 name: demo
@@ -55,7 +55,6 @@ schema:
         default: 1
 modules:
   - name: main
-    targetNamespace: other-ns
     values: |
       replicaCount: {{ .Parameters.replicas }}
       name: from-package
@@ -89,10 +88,14 @@ type helmCall struct {
 func (c helmCall) target(t *testing.T) (namespace string, name string) {
 	t.Helper()
 	i := slices.Index(c.args, "-n")
-	if c.args[0] != "template" || i < 0 || i+2 >= len(c.args) {
+	sep := slices.Index(c.args, "--")
+	if c.args[0] != "template" || i < 0 || i+1 >= len(c.args) || sep < 0 || sep+1 >= len(c.args) {
 		t.Fatalf("unexpected helm arguments %q", c.args)
 	}
-	return c.args[i+1], c.args[i+2]
+	if slices.Contains(c.args[:sep], "--debug") {
+		t.Fatalf("unexpected --debug flag in helm arguments %q", c.args)
+	}
+	return c.args[i+1], c.args[sep+1]
 }
 
 // preview is a Release rendered with previewPackage, as kubocd render does
@@ -191,10 +194,25 @@ func previewOf(t *testing.T, release *kapi.Release) map[string]helmCall {
 	if err := p.run(helm, diagnostics); err != nil {
 		t.Fatal(err)
 	}
-	if got := diagnostics.String(); got != strings.Repeat(helmDebugLine, len(calls)) {
-		t.Fatalf("got the diagnostics %q, want the standard error of each call of helm", got)
+	if got := diagnostics.String(); got != "" {
+		t.Fatalf(
+			"got unexpected stdout/stderr diagnostics %q on success, want raw helm stderr written only to helm-error.log",
+			got,
+		)
 	}
 	for module := range calls {
+		logPath := filepath.Join(p.output, "modules", module, "helm-error.log")
+		info, err := os.Stat(logPath)
+		if err != nil {
+			t.Fatalf("missing helm-error.log for module %s: %v", module, err)
+		}
+		if perm := info.Mode().Perm(); perm != 0o600 {
+			t.Fatalf("helm-error.log permissions = %04o, want 0600", perm)
+		}
+		logBytes, err := os.ReadFile(logPath)
+		if err != nil || string(logBytes) != helmDebugLine {
+			t.Fatalf("helm-error.log = %q (%v), want %q", string(logBytes), err, helmDebugLine)
+		}
 		manifests, err := os.ReadFile(filepath.Join(p.output, "modules", module, "manifests.yaml"))
 		if err != nil {
 			t.Fatal(err)
@@ -225,7 +243,9 @@ func previewRelease(name string, specPatch string) *kapi.Release {
 }
 
 func TestRenderPreviewsAModuleInTheNamespaceAndWithTheValuesOfItsHelmRelease(t *testing.T) {
-	calls := previewOf(t, previewRelease("web", `{"values":{"replicaCount":3},"releaseName":"custom"}`))
+	rel := previewRelease("web", `{"values":{"replicaCount":3},"releaseName":"custom"}`)
+	rel.Spec.TargetNamespace = "other-ns"
+	calls := previewOf(t, rel)
 	if _, ok := calls["off"]; ok || len(calls) != 2 {
 		t.Fatalf("got helm calls for %v, want one for main and one for side", slices.Sorted(maps.Keys(calls)))
 	}
@@ -239,8 +259,8 @@ func TestRenderPreviewsAModuleInTheNamespaceAndWithTheValuesOfItsHelmRelease(t *
 	if !reflect.DeepEqual(calls["main"].values, want) {
 		t.Errorf("module main is previewed with the values %v, want %v, those of its HelmRelease", calls["main"].values, want)
 	}
-	if namespace, name := calls["side"].target(t); namespace != previewNamespace || name != "web-side" {
-		t.Errorf("module side is previewed in %q as %q, want apps as web-side", namespace, name)
+	if namespace, name := calls["side"].target(t); namespace != "other-ns" || name != "web-side" {
+		t.Errorf("module side is previewed in %q as %q, want other-ns as web-side", namespace, name)
 	}
 	if want := map[string]interface{}{"side": true}; !reflect.DeepEqual(calls["side"].values, want) {
 		t.Errorf("module side is previewed with the values %v, want %v", calls["side"].values, want)
@@ -256,8 +276,9 @@ func TestRenderPreviewsAModuleWithoutTargetNamespaceNorReleaseNameAsFluxInstalls
 }
 
 func TestRenderPreviewsALongReleaseNameShortenedAsFluxDoes(t *testing.T) {
-	calls := previewOf(t, previewRelease("a-release-with-a-long-name",
-		`{"targetNamespace":"a-namespace-of-a-long-name","releaseName":null}`))
+	rel := previewRelease("a-release-with-a-long-name", `{"releaseName":null}`)
+	rel.Spec.TargetNamespace = "a-namespace-of-a-long-name"
+	calls := previewOf(t, rel)
 	namespace, name := calls["main"].target(t)
 	// The SHA-256 of a-namespace-of-a-long-name-a-release-with-a-long-name-main starts with 910c28b9d047
 	want := "a-namespace-of-a-long-name-a-release-wit-910c28b9d047"
@@ -297,9 +318,9 @@ func TestRunHelmReturnsItsStandardOutputApartFromItsStandardError(t *testing.T) 
 	}
 }
 
-func TestAFailingHelmTemplateStopsThePreviewAndPrintsBothOutputs(t *testing.T) {
+func TestAFailingHelmTemplateStopsThePreviewAndWritesOnlyDiagnostics(t *testing.T) {
 	failing := func(args ...string) ([]byte, []byte, error) {
-		return []byte("---\nbroken: [\n"), []byte("Error: YAML parse error\n"), errors.New("exit status 1")
+		return []byte("---\nsecret: should-never-leak\n"), []byte("Error: YAML parse error\n"), errors.New("exit status 1")
 	}
 	p := renderForPreview(t, previewRelease("web", ""))
 	read, write, err := os.Pipe()
@@ -308,7 +329,8 @@ func TestAFailingHelmTemplateStopsThePreviewAndPrintsBothOutputs(t *testing.T) {
 	}
 	stdout := os.Stdout
 	os.Stdout = write
-	err = p.run(failing, io.Discard)
+	diagnostics := &bytes.Buffer{}
+	err = p.run(failing, diagnostics)
 	os.Stdout = stdout
 	_ = write.Close()
 	printed, _ := io.ReadAll(read)
@@ -316,7 +338,169 @@ func TestAFailingHelmTemplateStopsThePreviewAndPrintsBothOutputs(t *testing.T) {
 		t.Fatalf("got the error %v, want the failure of helm", err)
 	}
 	text := string(printed)
-	if !strings.Contains(text, "---\nbroken: [\n") || !strings.Contains(text, "Error: YAML parse error\n") {
-		t.Fatalf("printed %q, want both outputs of helm", printed)
+	if strings.Contains(text, "should-never-leak") || strings.Contains(text, "Error: YAML parse error") {
+		t.Fatalf("stdout leaked rendered manifests or helm failure output: %q", text)
+	}
+	if got := diagnostics.String(); !strings.Contains(got, "helm-error.log") ||
+		strings.Contains(got, "Error: YAML parse error") ||
+		strings.Contains(got, "should-never-leak") {
+		t.Fatalf("diagnostics = %q, want 1-line sanitized helm-error.log path without raw stderr or manifests", got)
+	}
+	logPath := filepath.Join(p.output, "modules", "main", "helm-error.log")
+	info, err := os.Stat(logPath)
+	if err != nil {
+		t.Fatalf("expected helm-error.log on failure: %v", err)
+	}
+	if perm := info.Mode().Perm(); perm != 0o600 {
+		t.Fatalf("helm-error.log permissions = %04o, want 0600", perm)
+	}
+	logData, err := os.ReadFile(logPath)
+	if err != nil || string(logData) != "Error: YAML parse error\n" {
+		t.Fatalf("helm-error.log content = %q (%v), want raw helm stderr", string(logData), err)
+	}
+}
+
+func TestRunHelmBoundsStdoutAndStderrAndCancelsSubprocess(t *testing.T) {
+	t.Run("stdout overflow cancels and fails closed", func(t *testing.T) {
+		bin := t.TempDir()
+		script := "#!/bin/sh\ndd if=/dev/zero bs=1024 count=64 2>/dev/null | tr '\\0' 'a'\n"
+		if err := os.WriteFile(filepath.Join(bin, "helm"), []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+		_, _, err := runHelmWithLimits(renderHelmTimeout, 4096, 4096, "template")
+		if err == nil || !strings.Contains(err.Error(), "helm stdout exceeded limit") {
+			t.Fatalf("expected stdout overflow error, got %v", err)
+		}
+	})
+
+	t.Run("stderr overflow cancels and fails closed", func(t *testing.T) {
+		bin := t.TempDir()
+		script := "#!/bin/sh\ndd if=/dev/zero bs=1024 count=64 2>/dev/null | tr '\\0' 'e' >&2\n"
+		if err := os.WriteFile(filepath.Join(bin, "helm"), []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+		_, _, err := runHelmWithLimits(renderHelmTimeout, 4096, 4096, "template")
+		if err == nil || !strings.Contains(err.Error(), "helm stderr exceeded limit") {
+			t.Fatalf("expected stderr overflow error, got %v", err)
+		}
+	})
+
+	t.Run("isolates subprocess environment from ambient credentials", func(t *testing.T) {
+		bin := t.TempDir()
+		script := "#!/bin/sh\nprintf 'GH=%s AWS=%s HOME=%s\\n' \"$GITHUB_TOKEN\" \"$AWS_SECRET_ACCESS_KEY\" \"$HOME\"\n"
+		if err := os.WriteFile(filepath.Join(bin, "helm"), []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+		t.Setenv("GITHUB_TOKEN", "ghp_should_not_leak")
+		t.Setenv("AWS_SECRET_ACCESS_KEY", "aws_should_not_leak")
+		stdout, _, err := runHelm("template")
+		if err != nil {
+			t.Fatalf("runHelm failed: %v", err)
+		}
+		got := string(stdout)
+		if strings.Contains(got, "ghp_should_not_leak") || strings.Contains(got, "aws_should_not_leak") {
+			t.Fatalf("runHelm leaked ambient credentials to helm subprocess: %q", got)
+		}
+		if !strings.Contains(got, "kubocd-helm-tpl-") {
+			t.Fatalf("runHelm did not isolate HOME for helm subprocess: %q", got)
+		}
+	})
+}
+
+func TestRenderRestrictPackageSourcesFlagBinding(t *testing.T) {
+	flag := renderCmd.PersistentFlags().Lookup("restrictPackageSources")
+	if flag == nil {
+		t.Fatal("renderCmd is missing --restrictPackageSources flag")
+	}
+	if flag.DefValue != "false" {
+		t.Fatalf("--restrictPackageSources default = %q, want false", flag.DefValue)
+	}
+	prev := renderParams.ociRepositoryOptions.RestrictPackageSources
+	t.Cleanup(func() { renderParams.ociRepositoryOptions.RestrictPackageSources = prev })
+	if err := flag.Value.Set("true"); err != nil {
+		t.Fatal(err)
+	}
+	if !renderParams.ociRepositoryOptions.RestrictPackageSources {
+		t.Fatal("--restrictPackageSources flag did not bind to renderParams.ociRepositoryOptions")
+	}
+}
+
+func TestRenderExecutionIdentityFlagBindingAndPreview(t *testing.T) {
+	flag := renderCmd.PersistentFlags().Lookup("executionIdentity")
+	if flag == nil {
+		t.Fatal("renderCmd is missing --executionIdentity flag")
+	}
+	if flag.DefValue != "" {
+		t.Fatalf("--executionIdentity default = %q, want empty string", flag.DefValue)
+	}
+	prev := renderParams.ociRepositoryOptions.ExecutionIdentity
+	t.Cleanup(func() { renderParams.ociRepositoryOptions.ExecutionIdentity = prev })
+
+	noopHelm := func(_ ...string) ([]byte, []byte, error) {
+		return []byte("---\nkind: ConfigMap\n"), nil, nil
+	}
+	readPreviewHelmRelease := func(t *testing.T, outputDir, module string) *fluxv2.HelmRelease {
+		t.Helper()
+		raw, err := os.ReadFile(filepath.Join(outputDir, "modules", module, "helmRelease.yaml"))
+		if err != nil {
+			t.Fatalf("read helmRelease.yaml for module %s: %v", module, err)
+		}
+		hr := &fluxv2.HelmRelease{}
+		if err := yaml.Unmarshal(raw, hr); err != nil {
+			t.Fatalf("unmarshal helmRelease.yaml for module %s: %v", module, err)
+		}
+		return hr
+	}
+
+	if err := flag.Value.Set(""); err != nil {
+		t.Fatal(err)
+	}
+	openPreview := renderForPreview(t, previewRelease("web", ""))
+	if err := openPreview.run(noopHelm, io.Discard); err != nil {
+		t.Fatalf("open mode preview failed: %v", err)
+	}
+	for _, mod := range []string{"main", "side"} {
+		if got := readPreviewHelmRelease(t, openPreview.output, mod).Spec.ServiceAccountName; got != "" {
+			t.Fatalf("open mode module %s serviceAccountName = %q, want empty", mod, got)
+		}
+	}
+
+	if err := flag.Value.Set("kubocd-deployer"); err != nil {
+		t.Fatal(err)
+	}
+	if got := renderParams.ociRepositoryOptions.ExecutionIdentity; got != "kubocd-deployer" {
+		t.Fatalf("--executionIdentity flag bound value = %q, want kubocd-deployer", got)
+	}
+
+	pinnedPreview := renderForPreview(t, previewRelease("web", ""))
+	if err := pinnedPreview.run(noopHelm, io.Discard); err != nil {
+		t.Fatalf("pinned executionIdentity preview failed: %v", err)
+	}
+	for _, mod := range []string{"main", "side"} {
+		if got := readPreviewHelmRelease(t, pinnedPreview.output, mod).Spec.ServiceAccountName; got != "kubocd-deployer" {
+			t.Fatalf("pinned mode module %s serviceAccountName = %q, want kubocd-deployer", mod, got)
+		}
+	}
+
+	matchingPreview := renderForPreview(t, previewRelease("web", `{"serviceAccountName":"kubocd-deployer"}`))
+	if err := matchingPreview.run(noopHelm, io.Discard); err != nil {
+		t.Fatalf("matching specPatch serviceAccountName preview failed: %v", err)
+	}
+	if got := readPreviewHelmRelease(t, matchingPreview.output, "main").Spec.ServiceAccountName; got != "kubocd-deployer" {
+		t.Fatalf("matching specPatch module main serviceAccountName = %q, want kubocd-deployer", got)
+	}
+
+	divergentSAPreview := renderForPreview(t, previewRelease("web", `{"serviceAccountName":"other-sa"}`))
+	err := divergentSAPreview.run(noopHelm, io.Discard)
+	if err == nil || !strings.Contains(err.Error(), "serviceAccountName") {
+		t.Fatalf("divergent specPatch serviceAccountName: got err %v, want rejection mentioning serviceAccountName", err)
+	}
+
+	kubeConfigPreview := renderForPreview(t, previewRelease("web", `{"kubeConfig":{"secretRef":{"name":"remote"}}}`))
+	if err := kubeConfigPreview.run(noopHelm, io.Discard); err == nil || !strings.Contains(err.Error(), "kubeConfig") {
+		t.Fatalf("specPatch kubeConfig under executionIdentity: got err %v, want rejection mentioning kubeConfig", err)
 	}
 }

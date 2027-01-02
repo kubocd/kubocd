@@ -60,9 +60,9 @@ func claimParameters(release string, decls []kuboschema.ClaimDecl, parameters ma
 	out := make([]claimParameter, 0, len(decls))
 	for _, decl := range decls {
 		alias := formatAlias(decl.Path, false)
-		target, added, ok := claimValueAt(parameters, decl.Path)
+		target, added, parentPresent, ok := claimValueAt(parameters, decl.Path)
 		if !ok {
-			if decl.Required {
+			if parentPresent && decl.Required {
 				return nil, fmt.Errorf("parameter '%s' is required: no claim target provided", alias)
 			}
 			continue
@@ -78,6 +78,9 @@ func claimParameters(release string, decls []kuboschema.ClaimDecl, parameters ma
 			return nil, fmt.Errorf("parameter '%s' gives the claim name '%s' of another parameter", alias, name)
 		}
 		names[name] = struct{}{}
+		if target.Connection != "" && len(validation.IsDNS1123Subdomain(target.Connection)) > 0 {
+			return nil, fmt.Errorf("parameter '%s': invalid connection name", alias)
+		}
 		requirements, err := mergeRequirements(decl.Requirements, added)
 		if err != nil {
 			return nil, fmt.Errorf("parameter '%s': %w", alias, err)
@@ -96,6 +99,11 @@ func (r *ReleaseReconciler) handleClaims(op *releaseOperation, parameters map[st
 	if err != nil {
 		return nil, nil, nil, NewReconcileError(err, true, "ClaimParameters")
 	}
+	if len(params) > MaxWatchedInputConnections-len(inputs) {
+		return nil, nil, nil, NewReconcileError(
+			fmt.Errorf("package inputs and claims exceed the maximum of %d entries", MaxWatchedInputConnections),
+			true, "InputTooLarge")
+	}
 	op.claimNames = make(map[string]struct{})
 	claimInputs := make([]*kubopackage.InputRendered, 0)
 	bindings := make([]RefBinding, 0)
@@ -110,7 +118,17 @@ func (r *ReleaseReconciler) handleClaims(op *releaseOperation, parameters map[st
 			messages = append(messages, fmt.Sprintf("claim '%s': %s", param.Name, message))
 			continue
 		}
-		input := &kubopackage.InputRendered{Contract: param.Contract, Kind: kv1alpha1.KindConnection, Alias: param.Alias}
+		if len(validation.IsDNS1123Subdomain(claim.Status.Connection)) > 0 {
+			return nil, nil, nil, NewReconcileError(fmt.Errorf("claim '%s': bound connection name is invalid", param.Name), true, "ClaimStatus")
+		}
+		input := &kubopackage.InputRendered{
+			Contract:               param.Contract,
+			Kind:                   kv1alpha1.KindConnection,
+			Alias:                  param.Alias,
+			ClaimName:              param.Name,
+			ClaimRequirements:      param.Requirements,
+			CheckClaimRequirements: param.Target.Connection != "",
+		}
 		input.ConnectionRef.Name = claim.Status.Connection
 		input.ConnectionRef.Namespace = op.release.Namespace
 		claimInputs = append(claimInputs, input)
@@ -120,26 +138,41 @@ func (r *ReleaseReconciler) handleClaims(op *releaseOperation, parameters map[st
 }
 
 // claimValueAt reads the target of a claim parameter in the parameters, and the requirements the Release adds.
-func claimValueAt(parameters map[string]interface{}, path []string) (kv1alpha1.ClaimTarget, map[string]interface{}, bool) {
+// parentPresent reports whether every enclosing object along path[:len(path)-1] exists so optional parent
+// objects omitted by the Release do not trigger child required-claim errors.
+func claimValueAt(
+	parameters map[string]interface{}, path []string,
+) (kv1alpha1.ClaimTarget, map[string]interface{}, bool, bool) {
+	if len(path) == 0 {
+		return kv1alpha1.ClaimTarget{}, nil, false, false
+	}
 	var node interface{} = parameters
-	for _, seg := range path {
+	for _, seg := range path[:len(path)-1] {
 		nodeMap, ok := node.(map[string]interface{})
 		if !ok {
-			return kv1alpha1.ClaimTarget{}, nil, false
+			return kv1alpha1.ClaimTarget{}, nil, false, false
 		}
 		if node, ok = nodeMap[seg]; !ok {
-			return kv1alpha1.ClaimTarget{}, nil, false
+			return kv1alpha1.ClaimTarget{}, nil, false, false
 		}
 	}
-	values, ok := node.(map[string]interface{})
+	parentMap, ok := node.(map[string]interface{})
 	if !ok {
-		return kv1alpha1.ClaimTarget{}, nil, false
+		return kv1alpha1.ClaimTarget{}, nil, false, false
+	}
+	leaf, exists := parentMap[path[len(path)-1]]
+	if !exists {
+		return kv1alpha1.ClaimTarget{}, nil, true, false
+	}
+	values, ok := leaf.(map[string]interface{})
+	if !ok {
+		return kv1alpha1.ClaimTarget{}, nil, true, false
 	}
 	provisioner, _ := values["provisioner"].(string)
 	connection, _ := values["connection"].(string)
 	requirements, _ := values["requirements"].(map[string]interface{})
 	return kv1alpha1.ClaimTarget{Provisioner: provisioner, Connection: connection}, requirements,
-		provisioner != "" || connection != ""
+		true, provisioner != "" || connection != ""
 }
 
 // mergeRequirements adds the requirements of the Release to those of the package, which it cannot change.
@@ -194,14 +227,14 @@ func (r *ReleaseReconciler) handleClaim(op *releaseOperation, name, contract str
 	}
 	if claim.Spec.Contract != desired.Contract || claim.Spec.Target != desired.Target {
 		// Both are immutable: the claim is replaced
-		if err := client.IgnoreNotFound(r.Delete(op.ctx, claim)); err != nil {
+		if err := client.IgnoreNotFound(r.Delete(op.ctx, claim, deletePreconditions(claim))); err != nil {
 			return nil, "", NewReconcileError(fmt.Errorf("error while deleting its Claim: %s", apiError(err)), false, "ClaimDelete")
 		}
 		op.logger.V(0).Info("Deleted claim, to replace it", "name", name)
 		return nil, "being replaced", nil
 	}
 	if !sameRequirements(claim.Spec.Requirements, desired.Requirements) {
-		patch := client.MergeFrom(claim.DeepCopy())
+		patch := mergeFromWithUIDAndResourceVersion(claim)
 		claim.Spec.Requirements = desired.Requirements
 		if err := r.Patch(op.ctx, claim, patch); err != nil {
 			return nil, "", NewReconcileError(fmt.Errorf("error while patching its Claim: %s", apiError(err)), false, "ClaimPatch")
@@ -250,12 +283,14 @@ func (r *ReleaseReconciler) deleteOrphanClaims(op *releaseOperation) ReconcileEr
 	}
 	for i := range claims.Items {
 		claim := &claims.Items[i]
-		if _, ok := op.claimNames[claim.Name]; ok || !metav1.IsControlledBy(claim, op.release) {
+		if _, ok := op.claimNames[claim.Name]; ok || !metav1.IsControlledBy(claim, op.release) || !claim.DeletionTimestamp.IsZero() {
 			continue
 		}
 		op.logger.V(0).Info("Deleting orphan claim", "name", claim.Name)
-		if err := client.IgnoreNotFound(r.Delete(op.ctx, claim)); err != nil {
-			op.logger.Error(errors.New(apiError(err)), "unable to delete claim", "claim", claim.Name)
+		if err := client.IgnoreNotFound(r.Delete(op.ctx, claim, deletePreconditions(claim))); err != nil {
+			apiMsg := apiError(err)
+			op.logger.Error(errors.New(apiMsg), "unable to delete claim", "claim", claim.Name)
+			return NewReconcileError(fmt.Errorf("unable to delete orphan Claim '%s': %s", claim.Name, apiMsg), false, "ClaimDelete")
 		}
 	}
 	return nil

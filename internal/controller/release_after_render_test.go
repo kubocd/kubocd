@@ -31,7 +31,6 @@ import (
 	fluxv2 "github.com/fluxcd/helm-controller/api/v2"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
-	corev1 "k8s.io/api/core/v1"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -64,11 +63,8 @@ modules:
 // as 203h18m44s.
 const afterRenderContext = `{"db":{"host":"pg","password":"` + canaryPassword + `("},"timeout":"-731924s"}`
 
-// The messages that stand for those of the API server and of cel-go.
-const (
-	objectWithheld            = "message withheld, as it can quote the object"
-	conditionOrObjectWithheld = "message withheld, as it can quote the condition or the object"
-)
+// The message that stands for those of the API server.
+const objectWithheld = "message withheld, as it can quote the object"
 
 // postgresContract is the contract of the connections that exist.
 const postgresContract = "postgres"
@@ -89,7 +85,7 @@ func validatingCreates(r *ReleaseReconciler) {
 					refused = append(refused, field.Invalid(field.NewPath("spec", "timeout"), o.Spec.Timeout.Duration.String(),
 						"spec.timeout in body should match '"+fluxDuration.String()+"'"))
 				}
-			case *kv1alpha1.Connection, *kv1alpha1.ClusterConnection:
+			case *kv1alpha1.Connection:
 				if messages := validation.IsDNS1123Subdomain(obj.GetName()); len(messages) > 0 {
 					refused = append(refused, field.Invalid(field.NewPath("metadata", "name"), obj.GetName(), strings.Join(messages, ",")))
 				}
@@ -136,27 +132,6 @@ func forbiddingHelmReleaseReads(r *ReleaseReconciler) {
 	})
 }
 
-// refusingCanaryLists refuses, as the API server would, to list in a
-// namespace or with a field selector that holds the canary. RBAC quotes the
-// namespace, and a rejected selector is quoted as given.
-func refusingCanaryLists(r *ReleaseReconciler) {
-	r.Client = interceptor.NewClient(r.Client.(client.WithWatch), interceptor.Funcs{
-		List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
-			listOptions := client.ListOptions{}
-			listOptions.ApplyOptions(opts)
-			if strings.Contains(listOptions.Namespace, canaryPassword[:7]) {
-				resource := schema.GroupResource{Group: kv1alpha1.GroupVersion.Group, Resource: "connections"}
-				return apierrors.NewForbidden(resource, "", fmt.Errorf("User \"kubocd\" cannot list resource %q in API group %q in the namespace %q",
-					resource.Resource, resource.Group, listOptions.Namespace))
-			}
-			if listOptions.FieldSelector != nil && strings.Contains(listOptions.FieldSelector.String(), canaryPassword[:7]) {
-				return apierrors.NewBadRequest(fmt.Sprintf("unable to parse the field selector %q", listOptions.FieldSelector))
-			}
-			return c.List(ctx, list, opts...)
-		},
-	})
-}
-
 // refusingCanaryDeletes refuses, as an admission webhook would, to delete an
 // object whose values hold the canary. The denial quotes the values.
 func refusingCanaryDeletes(r *ReleaseReconciler) {
@@ -167,8 +142,6 @@ func refusingCanaryDeletes(r *ReleaseReconciler) {
 			case *fluxv2.HelmRelease:
 				values = o.Spec.Values
 			case *kv1alpha1.Connection:
-				values = o.Spec.Values
-			case *kv1alpha1.ClusterConnection:
 				values = o.Spec.Values
 			}
 			if values == nil || !strings.Contains(string(values.Raw), canaryPassword[:7]) {
@@ -230,17 +203,29 @@ func deletingTheRelease(t *testing.T) func(*ReleaseReconciler) {
 // update of a Release whose status holds the canary. The denial quotes the
 // status.
 func refusingCanaryReleaseUpdates(r *ReleaseReconciler) {
-	r.Client = interceptor.NewClient(r.Client.(client.WithWatch), interceptor.Funcs{
-		Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
-			if release, ok := obj.(*kv1alpha1.Release); ok {
-				for _, usage := range release.Status.Usage {
-					if strings.Contains(usage, canaryPassword[:7]) {
-						return apierrors.NewForbidden(schema.GroupResource{Group: kv1alpha1.GroupVersion.Group, Resource: "releases"}, release.Name,
-							fmt.Errorf("admission webhook \"policy.example.com\" denied the request: the usage %v is protected", release.Status.Usage))
-					}
+	refuse := func(obj client.Object) error {
+		if release, ok := obj.(*kv1alpha1.Release); ok {
+			for _, usage := range release.Status.Usage {
+				if strings.Contains(usage, canaryPassword[:7]) {
+					return apierrors.NewForbidden(schema.GroupResource{Group: kv1alpha1.GroupVersion.Group, Resource: "releases"}, release.Name,
+						fmt.Errorf("admission webhook \"policy.example.com\" denied the request: the usage %v is protected", release.Status.Usage))
 				}
 			}
+		}
+		return nil
+	}
+	r.Client = interceptor.NewClient(r.Client.(client.WithWatch), interceptor.Funcs{
+		Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+			if err := refuse(obj); err != nil {
+				return err
+			}
 			return c.Update(ctx, obj, opts...)
+		},
+		Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+			if err := refuse(obj); err != nil {
+				return err
+			}
+			return c.Patch(ctx, obj, patch, opts...)
 		},
 	})
 }
@@ -327,19 +312,7 @@ func readyHelmRelease() *fluxv2.HelmRelease {
 	return helmRelease
 }
 
-const configMapCondition = `conditions: |
-  - kind: ConfigMap
-    name: %s
-    namespace: apps
-    cel: %s`
-
 func TestErrorsAfterTheRenderStayOutOfStatusEventsAndLog(t *testing.T) {
-	conditionData := func(t *testing.T) []func(*ReleaseReconciler) {
-		return []func(*ReleaseReconciler){withObjects(t, &corev1.ConfigMap{
-			ObjectMeta: metav1.ObjectMeta{Name: "cluster", Namespace: "apps"},
-			Data:       map[string]string{"host": "pg", "password": canaryPassword + "("},
-		})}
-	}
 	cases := map[string]struct {
 		packageFields string
 		moduleFields  string
@@ -365,57 +338,41 @@ func TestErrorsAfterTheRenderStayOutOfStatusEventsAndLog(t *testing.T) {
   - contract: database
     name: "{{ .Context.db.password }}"`,
 			options: func(t *testing.T) []func(*ReleaseReconciler) {
-				return []func(*ReleaseReconciler){withObjects(t, readyHelmRelease()), validatingCreates}
+				return []func(*ReleaseReconciler){withConnectionsGate, withObjects(t, readyHelmRelease()), validatingCreates}
 			},
 			want: "output[0]: error while creating its Connection: the API server answered Invalid for metadata.name, " + objectWithheld},
-		"cluster output name refused by the API server": {packageFields: `outputs: |
-  - contract: database
-    kind: ClusterConnection
-    name: "{{ .Context.db.password }}"`,
-			options: func(t *testing.T) []func(*ReleaseReconciler) {
-				return []func(*ReleaseReconciler){withObjects(t, readyHelmRelease()), validatingCreates}
-			},
-			want: "output[0]: error while creating its ClusterConnection: the API server answered Invalid for metadata.name, " + objectWithheld},
 		"input contract from the Context": {packageFields: `inputs: |
   - contract: "{{ .Context.db.password }}"
     connectionRef:
       name: pg`,
 			options: func(t *testing.T) []func(*ReleaseReconciler) {
-				return []func(*ReleaseReconciler){withObjects(t, readyConnection("pg", postgresContract, `{"host":"pg"}`))}
+				return []func(*ReleaseReconciler){withConnectionsGate, withObjects(t, readyConnection("pg", postgresContract, `{"host":"pg"}`))}
 			},
 			want: "input#1: the connection has another contract than the input"},
-		"input connection refused by the API server": {packageFields: `inputs: |
+		"input connection name from the Context rejected without quoting": {packageFields: `inputs: |
   - contract: database
     connectionRef:
       name: "{{ .Context.db.password }}"`,
-			options: func(*testing.T) []func(*ReleaseReconciler) { return []func(*ReleaseReconciler){forbiddingCanaryReads} },
-			want:    "input#1: could not get the Connection: the API server answered Forbidden, " + objectWithheld},
-		"input lookup by Release refused by the API server": {packageFields: `inputs: |
+			want: "input[0]: connectionRef.name is not a valid connection name"},
+		"input connection refused by the API server": {packageFields: `inputs: |
+  - contract: database
+    connectionRef:
+      name: "` + canaryPassword[:7] + `db"`,
+			options: func(*testing.T) []func(*ReleaseReconciler) {
+				return []func(*ReleaseReconciler){withConnectionsGate, forbiddingCanaryReads}
+			},
+			want: "input#1: could not get the Connection: the API server answered Forbidden, " + objectWithheld},
+		"input cross-namespace releaseRef rejected without quoting": {packageFields: `inputs: |
   - contract: database
     releaseRef:
       name: other
       namespace: "{{ .Context.db.password }}"`,
-			options: func(*testing.T) []func(*ReleaseReconciler) { return []func(*ReleaseReconciler){refusingCanaryLists} },
-			want:    "input#1: could not list the Connections: the API server answered Forbidden, " + objectWithheld},
-		"cluster input lookup by Release refused by the API server": {packageFields: `inputs: |
-  - contract: database
-    kind: ClusterConnection
-    releaseRef:
-      name: other
-      namespace: "{{ .Context.db.password }}"`,
-			options: func(*testing.T) []func(*ReleaseReconciler) { return []func(*ReleaseReconciler){refusingCanaryLists} },
-			want:    "input#1: could not list the ClusterConnections: the API server answered BadRequest, " + objectWithheld},
-		"input lookup by contract refused by the API server": {packageFields: `inputs: |
+			want: "input[0]: namespace boundary violation: cross-namespace releaseRef is not allowed"},
+		"input cross-namespace contract discovery rejected without quoting": {packageFields: `inputs: |
   - contract: database
     connectionRef:
       namespace: "{{ .Context.db.password }}"`,
-			options: func(*testing.T) []func(*ReleaseReconciler) { return []func(*ReleaseReconciler){refusingCanaryLists} },
-			want:    "input#1: could not list the Connections: the API server answered Forbidden, " + objectWithheld},
-		"cluster input lookup by contract refused by the API server": {packageFields: `inputs: |
-  - contract: "{{ .Context.db.password }}"
-    kind: ClusterConnection`,
-			options: func(*testing.T) []func(*ReleaseReconciler) { return []func(*ReleaseReconciler){refusingCanaryLists} },
-			want:    "input#1: could not list the ClusterConnections: the API server answered BadRequest, " + objectWithheld},
+			want: "input[0]: namespace boundary violation: cross-namespace contract discovery is not allowed"},
 		"HelmRelease read refused by the API server": {
 			options: func(*testing.T) []func(*ReleaseReconciler) {
 				return []func(*ReleaseReconciler){forbiddingHelmReleaseReads}
@@ -426,18 +383,6 @@ func TestErrorsAfterTheRenderStayOutOfStatusEventsAndLog(t *testing.T) {
 				return []func(*ReleaseReconciler){withObjects(t, helmReleaseWithCanaryValues()), refusingCanaryDeletes}
 			},
 			want: "error while deleting HelmRelease 'demo-main': the API server answered Forbidden, " + objectWithheld},
-		"cel expression from the Context": {packageFields: fmt.Sprintf(configMapCondition, "cluster", `"data.host == '{{ .Context.db.password }}'"`),
-			options: conditionData,
-			want:    "Waiting for cond.#1: ConfigMap 'apps/cluster': the cel expression is false"},
-		"cel error quoting the object": {packageFields: fmt.Sprintf(configMapCondition, "cluster", `"timestamp(data.password) > timestamp('2020-01-01T00:00:00Z')"`),
-			options: conditionData,
-			want:    "Waiting for cond.#1: ConfigMap 'apps/cluster': unable to evaluate the cel expression on this object, " + conditionOrObjectWithheld},
-		"invalid cel expression from the Context": {packageFields: fmt.Sprintf(configMapCondition, "cluster", `"{{ .Context.db.password }} =="`),
-			options: conditionData,
-			want:    "condition[0]: the cel expression is not valid, " + conditionOrObjectWithheld},
-		"condition object refused by the API server": {packageFields: fmt.Sprintf(configMapCondition, `"{{ .Context.db.password }}"`, `""`),
-			options: func(*testing.T) []func(*ReleaseReconciler) { return []func(*ReleaseReconciler){forbiddingCanaryReads} },
-			want:    "condition[0]: condition read forbidden: grant get access to the condition kind in the Release target namespace"},
 	}
 	for name, c := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -459,18 +404,11 @@ func TestErrorsAfterTheRenderStayOutOfStatusEventsAndLog(t *testing.T) {
 }
 
 func TestACreatedConnectionIsLogged(t *testing.T) {
-	cases := map[kv1alpha1.Kind]struct{ msg, name string }{
-		kv1alpha1.KindConnection:        {"Created connection", `"name"="kcd-demo-db" "namespace"="apps" "output"="db"`},
-		kv1alpha1.KindClusterConnection: {"Created clusterConnection", `"name"="kcd-apps-demo-db" "namespace"="apps" "output"="db"`},
-	}
-	for kind, want := range cases {
-		t.Run(string(kind), func(t *testing.T) {
-			manifest := fmt.Sprintf(afterRenderPackage, fmt.Sprintf(outputPackage, databaseContract, kind, ""), "")
-			got := reconcileRelease(t, manifest, "", afterRenderContext, withObjects(t, readyHelmRelease()))
-			if line := logLine(got.log, want.msg); got.err != nil || !strings.Contains(line, want.name) {
-				t.Fatalf("got error %v and log\n%s\nwant a line %q with %s", got.err, got.log, want.msg, want.name)
-			}
-		})
+	manifest := fmt.Sprintf(afterRenderPackage, fmt.Sprintf(outputPackage, databaseContract, kv1alpha1.KindConnection, ""), "")
+	got := reconcileRelease(t, manifest, "", afterRenderContext, withConnectionsGate, withObjects(t, readyHelmRelease()))
+	wantMsg, wantName := "Created connection", `"name"="kcd-demo-db" "namespace"="apps" "output"="db"`
+	if line := logLine(got.log, wantMsg); got.err != nil || !strings.Contains(line, wantName) {
+		t.Fatalf("got error %v and log\n%s\nwant a line %q with %s", got.err, got.log, wantMsg, wantName)
 	}
 }
 
@@ -568,47 +506,18 @@ func TestAPIErrorKeepsTheReasonAndTheFields(t *testing.T) {
 	}
 }
 
-// clusterConnectionOfDemo is an output ClusterConnection of the Release demo,
-// with the values of an earlier render.
-func clusterConnectionOfDemo() *kv1alpha1.ClusterConnection {
-	return &kv1alpha1.ClusterConnection{
-		ObjectMeta: metav1.ObjectMeta{Name: "kcd-apps-demo-old"},
-		Spec: kv1alpha1.ClusterConnectionSpec{Contract: postgresContract, Values: &apiextensionsv1.JSON{Raw: []byte(canaryValues)},
-			ParentRelease: &kv1alpha1.ParentReleaseRef{Namespace: "apps", Name: "demo"}},
-	}
-}
-
 func TestARefusedDeletionOfAConnectionIsLoggedWithoutTheAnswer(t *testing.T) {
-	cases := map[string]struct {
-		options func(t *testing.T) []func(*ReleaseReconciler)
-		msg     string
-		object  string
-	}{
-		"orphan Connection": {func(t *testing.T) []func(*ReleaseReconciler) {
-			orphan := ownedByDemo(readyConnection("kcd-demo-old", postgresContract, canaryValues))
-			return []func(*ReleaseReconciler){withObjects(t, readyHelmRelease(), orphan)}
-		}, "unable to delete connection", `"connection"="kcd-demo-old"`},
-		"orphan ClusterConnection": {func(t *testing.T) []func(*ReleaseReconciler) {
-			return []func(*ReleaseReconciler){withObjects(t, readyHelmRelease(), clusterConnectionOfDemo())}
-		}, "unable to delete clusterConnection", `"clusterConnection"="kcd-apps-demo-old"`},
-		"ClusterConnection of a deleted Release": {func(t *testing.T) []func(*ReleaseReconciler) {
-			return []func(*ReleaseReconciler){withObjects(t, clusterConnectionOfDemo()), deletingTheRelease(t)}
-		}, "Failed to delete ClusterConnection", `"clusterConnection"="kcd-apps-demo-old"`},
+	orphan := ownedByDemo(readyConnection("kcd-demo-old", postgresContract, canaryValues))
+	got := reconcileRelease(t, fmt.Sprintf(afterRenderPackage, "", ""), "", afterRenderContext,
+		withConnectionsGate, withObjects(t, readyHelmRelease(), orphan), refusingCanaryDeletes)
+	for sink, text := range got.sinks() {
+		if strings.Contains(text, canaryPassword[:7]) {
+			t.Errorf("the %s quotes the data:\n%s", sink, text)
+		}
 	}
-	for name, c := range cases {
-		t.Run(name, func(t *testing.T) {
-			options := append(c.options(t), refusingCanaryDeletes)
-			got := reconcileRelease(t, fmt.Sprintf(afterRenderPackage, "", ""), "", afterRenderContext, options...)
-			for sink, text := range got.sinks() {
-				if strings.Contains(text, canaryPassword[:7]) {
-					t.Errorf("the %s quotes the data:\n%s", sink, text)
-				}
-			}
-			line := logLine(got.log, c.msg)
-			if !strings.Contains(line, `"error"="the API server answered Forbidden, `+objectWithheld+`"`) || !strings.Contains(line, c.object) {
-				t.Fatalf("got log\n%s\nwant a line %q with the reason of the refusal and %s", got.log, c.msg, c.object)
-			}
-		})
+	line := logLine(got.log, "unable to delete connection")
+	if !strings.Contains(line, `"error"="the API server answered Forbidden, `+objectWithheld+`"`) || !strings.Contains(line, `"connection"="kcd-demo-old"`) {
+		t.Fatalf("got log\n%s\nwant a line %q with the reason of the refusal and %s", got.log, "unable to delete connection", `"connection"="kcd-demo-old"`)
 	}
 }
 

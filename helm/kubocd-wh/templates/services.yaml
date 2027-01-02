@@ -21,7 +21,8 @@ spec:
     {{- include "kubocd.webhook.selectorLabels" . | nindent 6 }}
 
 
-{{ if .Values.webhook.metrics.enabled}}
+{{- $metricsEnabled := eq (include "kubocd.webhook.metrics.enabled" .) "true" }}
+{{ if $metricsEnabled }}
 ---
 apiVersion: v1
 kind: Service

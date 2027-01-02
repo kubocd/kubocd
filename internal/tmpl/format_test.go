@@ -14,6 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
+//nolint:goconst // test inputs read better inline
 package tmpl
 
 import (
@@ -160,5 +161,136 @@ func TestPrintfFormattingCompatibility(t *testing.T) {
 				t.Fatalf("got %d bytes (%v), want %d bytes equal to fmt", len(got), err, len(want))
 			}
 		})
+	}
+}
+
+func TestTier2EscapeBuiltinsPrecheckWorstCaseExpansion(t *testing.T) {
+	// 1 MiB of '&' expands 5x in html (&amp; = 5 MiB) and 6x in js (\u0026 = 6 MiB),
+	// exceeding maxRenderedText (4 MiB) in exceedsEscapedTextBound before allocating.
+	for _, fn := range []string{"js", "html"} {
+		tt, err := New("", fmt.Sprintf("{{ %s .s }}", fn), "", PackageFunctions(false))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tt.RenderToText(map[string]interface{}{"s": strings.Repeat("&", 1<<20)}); !errors.Is(err, ErrLimit) {
+			t.Fatalf("%s on 1 MiB '&' should fail with ErrLimit, got %v", fn, err)
+		}
+	}
+	// 2 MiB of '<' in urlquery expands 3x to 6 MiB > 4 MiB -> ErrLimit.
+	{
+		tt, err := New("", "{{ urlquery .s }}", "", PackageFunctions(false))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tt.RenderToText(map[string]interface{}{"s": strings.Repeat("<", 2<<20)}); !errors.Is(err, ErrLimit) {
+			t.Fatalf("urlquery on 2 MiB '<' should fail with ErrLimit, got %v", err)
+		}
+	}
+	// Positive case: 1 MiB of plain ASCII characters without escaping expansion succeeds cleanly.
+	{
+		tt, err := New("", "{{ html .s }}", "", PackageFunctions(false))
+		if err != nil {
+			t.Fatal(err)
+		}
+		plain := strings.Repeat("a", 1<<20)
+		got, err := tt.RenderToText(map[string]interface{}{"s": plain})
+		if err != nil || len(got) != len(plain) {
+			t.Fatalf("plain 1 MiB html failed: len=%d err=%v", len(got), err)
+		}
+	}
+	// Positive cases for js: 800 KiB of printable UTF-8 ("é") and 1.2 MiB with 600k quotes succeed.
+	{
+		tt, err := New("", "{{ js .s }}", "", PackageFunctions(false))
+		if err != nil {
+			t.Fatal(err)
+		}
+		utf8Text := strings.Repeat("é", 400000)
+		if got, err := tt.RenderToText(map[string]interface{}{"s": utf8Text}); err != nil || got != utf8Text {
+			t.Fatalf("800 KiB printable UTF-8 js failed: len=%d err=%v", len(got), err)
+		}
+		quotedText := strings.Repeat(`"a`, 600000)
+		if got, err := tt.RenderToText(map[string]interface{}{"s": quotedText}); err != nil || len(got) != 1800000 {
+			t.Fatalf("1.2 MiB quoted js failed: len=%d err=%v", len(got), err)
+		}
+	}
+	// Container arguments (list / dict) wrapping 3.9 MiB of '&' hit pre-allocation ErrLimit across js/html/urlquery.
+	for _, expr := range []string{"{{ js (list .s) }}", "{{ html (list .s) }}", `{{ urlquery (dict "k" .s) }}`} {
+		tt, err := New("", expr, "", PackageFunctions(false))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tt.RenderToText(map[string]interface{}{"s": strings.Repeat("&", 3900000)}); !errors.Is(err, ErrLimit) {
+			t.Fatalf("%s on 3.9 MiB '&' container arg should fail with ErrLimit, got %v", expr, err)
+		}
+	}
+}
+
+func TestReleaseTruncSubstrNegativeBoundsAndMalformedImageRedirect(t *testing.T) {
+	big := strings.Repeat("x", 1500<<10) + "0123456789abcdef"
+	state := NewReleaseState(false)
+	prepared, err := PrepareModel(map[string]interface{}{"bundle": big})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		expr string
+		want string
+	}{
+		{"{{ trunc -16 .bundle }}", "0123456789abcdef"},
+		{"{{ substr -1 16 .bundle }}", strings.Repeat("x", 16)},
+		{fmt.Sprintf("{{ substr %d -1 .bundle }}", len(big)-16), "0123456789abcdef"},
+		{"{{ substr 0 0 .bundle }}", ""},
+	} {
+		for range 5 {
+			tt, err := New("", tc.expr, "", ReleaseFunctions())
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := tt.RenderPrepared(prepared, state)
+			if err != nil || got != tc.want {
+				t.Fatalf("Release template %s = (%q, %v), want (%q, nil)", tc.expr, got, err, tc.want)
+			}
+		}
+	}
+	over, err := New("", "{{ trunc 1200000 .bundle }}", "", ReleaseFunctions())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := over.RenderPrepared(prepared, NewReleaseState(false)); !errors.Is(err, ErrLimit) {
+		t.Fatalf("expected oversized trunc result to hit ErrLimit, got %v", err)
+	}
+
+	redirData := map[string]interface{}{
+		"ImageRedirects": []interface{}{
+			map[string]interface{}{"oldPrefix": "quay.io/org/", "newPrefix": "mirror.corp/cache"},
+		},
+	}
+	for _, badImg := range []string{`{{ imageRedirect "quay.io/org/:1.0" . }}`, `{{ imageRedirect ":1.0" . }}`} {
+		tt, err := New("", badImg, "", PackageFunctions(false))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tt.RenderToText(redirData); err == nil {
+			t.Fatalf("expected malformed imageRedirect input %s to fail closed", badImg)
+		}
+	}
+
+	// Tier 1 releasePrintfSize must match fmt.Sprintf on trailing '.' directives ("%999.", "%.").
+	for _, tc := range []struct {
+		format string
+		args   []interface{}
+	}{
+		{"%999.", []interface{}{"x"}},
+		{"%.", nil},
+		{"%.4s", []interface{}{"abcdef"}},
+	} {
+		est, err := releasePrintfSize(tc.format, tc.args)
+		if err != nil {
+			t.Fatalf("releasePrintfSize(%q) failed: %v", tc.format, err)
+		}
+		actual := len(fmt.Sprintf(tc.format, tc.args...))
+		if est < actual {
+			t.Fatalf("releasePrintfSize(%q) = %d underestimated fmt.Sprintf length %d", tc.format, est, actual)
+		}
 	}
 }

@@ -18,7 +18,6 @@ package kubopackage
 
 import (
 	"fmt"
-	"slices"
 	"strconv"
 	"strings"
 
@@ -42,12 +41,18 @@ var describedErrorTypes = map[string]bool{
 // names of instance: a template can produce both from data. The descriptions
 // are sorted, so that the same failure always reports the same one.
 func SchemaError(result *gojsonschema.Result, schema map[string]interface{}, instance interface{}) string {
-	descriptions := make([]string, 0, len(result.Errors()))
-	for _, e := range result.Errors() {
-		descriptions = append(descriptions, schemaPath(e.Context(), schema, instance)+": "+schemaReason(e))
+	errs := result.Errors()
+	if len(errs) == 0 {
+		return ""
 	}
-	slices.Sort(descriptions)
-	return descriptions[0]
+	var best string
+	for i, e := range errs {
+		desc := schemaPath(e.Context(), schema, instance) + ": " + schemaReason(e)
+		if i == 0 || desc < best {
+			best = desc
+		}
+	}
+	return best
 }
 
 // schemaPath locates a validation error by the property names the schema

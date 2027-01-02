@@ -46,6 +46,9 @@ func TestRenderSourcePolicy(t *testing.T) {
 		{name: "direct insecure refused", releaseInsecure: true,
 			wantDiagnostic: "could not populate OCI repository: " +
 				"Release.spec.package.insecure is not allowed without a matching packageRedirect"},
+		{name: "direct implicit HTTP host refused", releaseInsecure: false,
+			wantDiagnostic: "could not populate OCI repository: " +
+				"OCI package registry uses implicit plain-HTTP fallback in Flux"},
 		{name: "direct insecure allowed", releaseInsecure: true, allow: true, wantRequests: true},
 		{name: "redirect requires HTTPS", releaseInsecure: true, redirect: true},
 		{name: "redirect permits HTTP", redirect: true, redirectInsecure: true, wantRequests: true},

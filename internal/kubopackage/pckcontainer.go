@@ -22,10 +22,9 @@ import (
 	"kubocd/internal/configstore"
 	"kubocd/internal/kuboschema"
 	"kubocd/internal/tmpl"
+	"regexp"
 	"strings"
 	"time"
-
-	"github.com/xeipuuv/gojsonschema"
 )
 
 type PckContainer struct {
@@ -35,8 +34,8 @@ type PckContainer struct {
 	Status            *Status                `json:"status"`
 	DefaultParameters map[string]interface{} `json:"defaultParameters"`
 	DefaultContext    map[string]interface{} `json:"defaultContext"`
-	ParameterSchema   *gojsonschema.Schema   `json:"parameterSchema"`
-	ContextSchema     *gojsonschema.Schema   `json:"contextSchema"`
+	ParameterSchema   *kuboschema.Schema     `json:"parameterSchema"`
+	ContextSchema     *kuboschema.Schema     `json:"contextSchema"`
 	// The connectionRef declarations of both schemas
 	ParamConnectionDecls   []kuboschema.ConnectionDecl `json:"paramConnectionDecls,omitempty"`
 	ContextConnectionDecls []kuboschema.ConnectionDecl `json:"contextConnectionDecls,omitempty"`
@@ -58,49 +57,67 @@ func (p *PckContainer) String() string {
 	return fmt.Sprintf("Package %s:%s (%s)", p.Package.Name, p.Package.Tag, p.Revision)
 }
 
-func (p *PckContainer) SetPackage(pck *Package, status *Status, revision string, configStore configstore.ConfigStore, functions tmpl.Functions) error {
-	p.Package = pck
-	split := strings.Split(revision, ":") // Revision pattern: 0.1.1@sha256:3d8dd2f0a9a0015fa13a7e52ae449707b4f0f77b4da0fc6427d9ed949d159265
-	p.Revision = split[1][:12]            // First 12 chart should be enough for uniqueness
-	p.Status = status
-	err := p.Package.Groom(configStore, functions)
+var revisionDigestPattern = regexp.MustCompile(`^[0-9a-f]{12,64}$`)
+
+// ExtractRevisionDigest validates revision (for example "0.1.1@sha256:<hex>")
+// and returns the lowercase hex digest prefix (12 chars) and full hex digest.
+func ExtractRevisionDigest(revision string) (shortDigest string, fullDigest string, err error) {
+	_, digestPart, ok := strings.Cut(revision, ":")
+	if !ok || !revisionDigestPattern.MatchString(digestPart) {
+		return "", "", fmt.Errorf("invalid package revision digest format")
+	}
+	return digestPart[:12], digestPart, nil
+}
+
+func (p *PckContainer) SetPackage(pck *Package, status *Status, revision string, configStore configstore.Configuration, functions tmpl.Functions) error {
+	cfg := configstore.Snapshot(configStore)
+	shortDigest, _, err := ExtractRevisionDigest(revision)
 	if err != nil {
 		return err
 	}
+	p.Package = pck
+	p.Revision = shortDigest
+	p.Status = status
+	err = p.Package.Groom(cfg, functions)
+	if err != nil {
+		return err
+	}
+	// Extensions are only preserved for CLI tooling via Package.Groom; drop them
+	// from cached controller containers so unreferenced metadata cannot bloat RAM.
+	pck.Extensions = nil
 	if pck.Schema != nil {
-		p.DefaultParameters, err = kuboschema.Defaulter(pck.Schema.Parameters)
+		var paramTree, contextTree map[string]interface{}
+		if pck.paramSchema != nil {
+			p.ParameterSchema = pck.paramSchema
+			paramTree = p.ParameterSchema.Decoded()
+			pck.Schema.Parameters = paramTree
+		}
+		if pck.contextSchema != nil {
+			p.ContextSchema = pck.contextSchema
+			contextTree = p.ContextSchema.Decoded()
+			pck.Schema.Context = contextTree
+		}
+		p.DefaultParameters, err = kuboschema.Defaulter(paramTree)
 		if err != nil {
 			return fmt.Errorf("defaultParameters: %w", err)
 		}
-		p.DefaultContext, err = kuboschema.Defaulter(pck.Schema.Context)
+		p.DefaultContext, err = kuboschema.Defaulter(contextTree)
 		if err != nil {
 			return fmt.Errorf("defaultContext: %w", err)
 		}
-		if pck.Schema.Parameters != nil && len(pck.Schema.Parameters) > 0 {
-			p.ParameterSchema, err = gojsonschema.NewSchema(gojsonschema.NewGoLoader(pck.Schema.Parameters))
-			if err != nil {
-				return fmt.Errorf("parameterSchema: %w", err)
-			}
-		}
-		if pck.Schema.Context != nil && len(pck.Schema.Context) > 0 {
-			p.ContextSchema, err = gojsonschema.NewSchema(gojsonschema.NewGoLoader(pck.Schema.Context))
-			if err != nil {
-				return fmt.Errorf("contextSchema: %w", err)
-			}
-		}
-		p.ParamConnectionDecls, err = kuboschema.CollectConnectionDecls(pck.Schema.Parameters, false)
+		p.ParamConnectionDecls, err = kuboschema.CollectConnectionDecls(paramTree, false)
 		if err != nil {
 			return fmt.Errorf("schema.parameters: %w", err)
 		}
-		p.ContextConnectionDecls, err = kuboschema.CollectConnectionDecls(pck.Schema.Context, true)
+		p.ContextConnectionDecls, err = kuboschema.CollectConnectionDecls(contextTree, true)
 		if err != nil {
 			return fmt.Errorf("schema.context: %w", err)
 		}
-		p.ParamClaimDecls, err = kuboschema.CollectClaimDecls(pck.Schema.Parameters, false)
+		p.ParamClaimDecls, err = kuboschema.CollectClaimDecls(paramTree, false)
 		if err != nil {
 			return fmt.Errorf("schema.parameters: %w", err)
 		}
-		if _, err = kuboschema.CollectClaimDecls(pck.Schema.Context, true); err != nil {
+		if _, err = kuboschema.CollectClaimDecls(contextTree, true); err != nil {
 			return fmt.Errorf("schema.context: %w", err)
 		}
 	} else {
@@ -110,16 +127,35 @@ func (p *PckContainer) SetPackage(pck *Package, status *Status, revision string,
 	return nil
 }
 
+// CacheWeight returns the effective memory weight of the compiled package container
+// for PackageCache accounting, preventing small YAML manifests with expanded
+// TemplateHeader ASTs or compiled regexes from under-reporting their footprint.
+func (p *PckContainer) CacheWeight(rawManifestBytes int64) int64 {
+	if p == nil || p.Package == nil {
+		return rawManifestBytes
+	}
+	// text/template retains both parse.Tree.text and parse.TextNode.Text (2x source bytes)
+	// in addition to parsed non-text AST nodes.
+	weight := rawManifestBytes + int64(p.Package.parsedASTNodes)*256 + int64(p.Package.parsedTemplateBytes)*2
+	if p.ParameterSchema != nil {
+		weight += p.ParameterSchema.Weight()
+	}
+	if p.ContextSchema != nil {
+		weight += p.ContextSchema.Weight()
+	}
+	return weight
+}
+
 func (p *PckContainer) ValidateParameters(params map[string]interface{}) error {
 	if p.ParameterSchema == nil {
 		return nil
 	}
-	validate, err := p.ParameterSchema.Validate(gojsonschema.NewGoLoader(params))
+	validate, err := p.ParameterSchema.Validate(params)
 	if err != nil {
 		return err
 	}
 	if !validate.Valid() {
-		return fmt.Errorf("parameters schema validation error: %s", SchemaError(validate, p.Package.Schema.Parameters, params))
+		return fmt.Errorf("parameters schema validation error: %s", SchemaError(validate, p.ParameterSchema.Decoded(), params))
 	}
 	return nil
 }
@@ -128,12 +164,12 @@ func (p *PckContainer) ValidateContext(context map[string]interface{}) error {
 	if p.ContextSchema == nil {
 		return nil
 	}
-	validate, err := p.ContextSchema.Validate(gojsonschema.NewGoLoader(context))
+	validate, err := p.ContextSchema.Validate(context)
 	if err != nil {
 		return err
 	}
 	if !validate.Valid() {
-		return fmt.Errorf("context schema validation error: %s", SchemaError(validate, p.Package.Schema.Context, context))
+		return fmt.Errorf("context schema validation error: %s", SchemaError(validate, p.ContextSchema.Decoded(), context))
 	}
 	return nil
 }

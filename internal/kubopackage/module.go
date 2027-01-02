@@ -94,9 +94,12 @@ type Module struct {
 	templates *moduleTemplates
 }
 
-func (m *Module) groom(pck *Package, idx int, configStore configstore.ConfigStore, functions tmpl.Functions) error {
+func (m *Module) groom(pck *Package, idx int, configStore configstore.Configuration, functions tmpl.Functions) error {
 	if m.Name == "" {
 		m.Name = fmt.Sprintf("module%02d", idx)
+	}
+	if err := misc.ValidateSafePathSegment(m.Name); err != nil {
+		return fmt.Errorf("invalid module name %q: %w", m.Name, err)
 	}
 	if m.Type == "" {
 		m.Type = global.HelmChartType
@@ -166,48 +169,42 @@ func (m *Module) groom(pck *Package, idx int, configStore configstore.ConfigStor
 	if m.Type == global.HelmChartType && !misc.IsZero(m.Parameters) {
 		return fmt.Errorf("'parameters' should not be defined for 'type.HelmChart'")
 	}
-	return m.parseTemplates(pck.TemplateHeader, functions)
+	return m.parseTemplates(pck, functions)
 }
 
-// parseTemplates parses the templates of the module, each prefixed by header.
-func (m *Module) parseTemplates(header string, functions tmpl.Functions) error {
+// parseTemplates parses the templates of the module, each prefixed by the package templateHeader.
+func (m *Module) parseTemplates(pck *Package, functions tmpl.Functions) error {
 	m.templates = &moduleTemplates{}
 	var err error
-	m.templates.parameters, err = tmpl.NewFromAny("", m.Parameters, header, functions)
-	if err != nil {
-		return fmt.Errorf("could not parse 'parameters' template: %w", err)
+	if m.templates.parameters, err = pck.parseAnyTemplate("parameters", m.Parameters, functions); err != nil {
+		return err
 	}
-	m.templates.values, err = tmpl.NewFromAny("", m.Values, header, functions)
-	if err != nil {
-		return fmt.Errorf("could not parse 'values' template: %w", err)
+	if m.templates.values, err = pck.parseAnyTemplate("values", m.Values, functions); err != nil {
+		return err
 	}
-	m.templates.specPatch, err = tmpl.NewFromAny("", m.SpecPatch, header, functions)
-	if err != nil {
-		return fmt.Errorf("could not parse 'specPatch' template: %w", err)
+	if m.templates.specPatch, err = pck.parseAnyTemplate("specPatch", m.SpecPatch, functions); err != nil {
+		return err
 	}
-	m.templates.timeout, err = tmpl.New("", string(m.Timeout), header, functions)
-	if err != nil {
-		return fmt.Errorf("could not parse 'timeout' template: %w", err)
+	if m.templates.timeout, err = pck.parseTextTemplate("timeout", string(m.Timeout), functions); err != nil {
+		return err
 	}
-	m.templates.interval, err = tmpl.New("", string(m.Interval), header, functions)
-	if err != nil {
-		return fmt.Errorf("could not parse 'interval' template: %w", err)
+	if m.templates.interval, err = pck.parseTextTemplate("interval", string(m.Interval), functions); err != nil {
+		return err
 	}
-	m.templates.targetNamespace, err = tmpl.New("", string(m.TargetNamespace), header, functions)
-	if err != nil {
-		return fmt.Errorf("could not parse 'targetNamespace' template: %w", err)
+	if m.templates.targetNamespace, err = pck.parseTextTemplate("targetNamespace", string(m.TargetNamespace), functions); err != nil {
+		return err
 	}
-	m.templates.enabled, err = tmpl.New("", string(m.Enabled), header, functions)
-	if err != nil {
-		return fmt.Errorf("could not parse 'enabled' template: %w", err)
+	if m.templates.enabled, err = pck.parseTextTemplate("enabled", string(m.Enabled), functions); err != nil {
+		return err
 	}
-	m.templates.dependsOn, err = tmpl.NewFromAny("", m.DependsOn, header, functions)
-	if err != nil {
-		return fmt.Errorf("could not parse 'dependsOn' template: %w", err)
+	if err := rejectNilListElements("dependsOn", m.DependsOn); err != nil {
+		return err
 	}
-	m.templates.onFailureStrategy, err = tmpl.New("", string(m.OnFailureStrategy), header, functions)
-	if err != nil {
-		return fmt.Errorf("could not parse 'onFailureStrategy' template: %w", err)
+	if m.templates.dependsOn, err = pck.parseAnyTemplate("dependsOn", m.DependsOn, functions); err != nil {
+		return err
+	}
+	if m.templates.onFailureStrategy, err = pck.parseTextTemplate("onFailureStrategy", string(m.OnFailureStrategy), functions); err != nil {
+		return err
 	}
 	return nil
 }
@@ -246,44 +243,52 @@ var createNamespacePatch = map[string]interface{}{
 }
 
 func (m *Module) Render(model map[string]interface{}) (*ModuleRendered, error) {
+	return m.renderWith(model, tmpl.NewPackageRenderer())
+}
+
+func (m *Module) renderWith(model map[string]interface{}, renderer *tmpl.PackageRenderer) (*ModuleRendered, error) {
 	mr := &ModuleRendered{}
 	var err error
-	mr.Parameters, err = m.templates.parameters.RenderToMap(model)
+	mr.Parameters, err = renderer.RenderToMap(m.templates.parameters, model)
 	if err != nil {
 		return nil, fmt.Errorf("could not render 'parameters' template: %w", err)
 	}
-	mr.Values, err = m.templates.values.RenderToMap(model)
+	mr.Values, err = renderer.RenderToMap(m.templates.values, model)
 	if err != nil {
 		return nil, fmt.Errorf("could not render 'values' template: %w", err)
 	}
-	mr.SpecPatch, err = m.templates.specPatch.RenderToMap(model)
+	mr.SpecPatch, err = renderer.RenderToMap(m.templates.specPatch, model)
 	if err != nil {
 		return nil, fmt.Errorf("could not render 'specPatch' template: %w", err)
 	}
-	mr.Timeout, err = m.templates.timeout.RenderToDuration(model)
+	mr.Timeout, err = renderer.RenderToDuration(m.templates.timeout, model)
 	if err != nil {
 		return nil, fmt.Errorf("could not render 'timeout' template: %w", err)
 	}
-	mr.Interval, err = m.templates.interval.RenderToDuration(model)
+	mr.Interval, err = renderer.RenderToDuration(m.templates.interval, model)
 	if err != nil {
 		return nil, fmt.Errorf("could not render 'interval' template: %w", err)
 	}
-	mr.TargetNamespace, err = m.templates.targetNamespace.RenderToSingleLine(model)
+	mr.TargetNamespace, err = renderer.RenderToSingleLine(m.templates.targetNamespace, model)
 	if err != nil {
 		return nil, fmt.Errorf("could not render 'targetNamespace' template: %w", err)
 	}
-	mr.Enabled, err = m.templates.enabled.RenderToBool(model, true)
+	mr.Enabled, err = renderer.RenderToBool(m.templates.enabled, model, true)
 	if err != nil {
 		return nil, fmt.Errorf("could not render 'enabled' template: %w", err)
 	}
-	mr.DependsOn, err = m.templates.dependsOn.RenderToStringList(model)
+	mr.DependsOn, err = renderer.RenderToStringList(m.templates.dependsOn, model)
 	if err != nil {
 		return nil, fmt.Errorf("could not render 'dependsOn' template: %w", err)
 	}
-	if model["Release"].(map[string]interface{})["spec"].(map[string]interface{})["createNamespace"].(bool) {
-		mr.SpecPatch = misc.MergeMaps(mr.SpecPatch, createNamespacePatch)
+	if releaseMap, ok := model["Release"].(map[string]interface{}); ok {
+		if specMap, ok := releaseMap["spec"].(map[string]interface{}); ok {
+			if createNS, ok := specMap["createNamespace"].(bool); ok && createNS {
+				mr.SpecPatch = misc.MergeMaps(mr.SpecPatch, createNamespacePatch)
+			}
+		}
 	}
-	mr.OnFailureStrategy, err = m.templates.onFailureStrategy.RenderToSingleLine(model)
+	mr.OnFailureStrategy, err = renderer.RenderToSingleLine(m.templates.onFailureStrategy, model)
 	if err != nil {
 		return nil, fmt.Errorf("could not render 'onFailureStrategy' template: %w", err)
 	}
@@ -292,8 +297,5 @@ func (m *Module) Render(model map[string]interface{}) (*ModuleRendered, error) {
 	mr.Values = misc.Prune(mr.Values)
 	mr.SpecPatch = misc.Prune(mr.SpecPatch)
 
-	//fmt.Printf("****** config:\n%s\n", misc.Map2Yaml(mr.Config))
-	//fmt.Printf("****** values:\n%s\n", misc.Map2Yaml(mr.Values))
-	//fmt.Printf("****** namespace:\n%s\n", misc.Map2Yaml(mr.Namespace))
 	return mr, nil
 }

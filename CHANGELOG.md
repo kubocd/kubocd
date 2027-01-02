@@ -1,3 +1,318 @@
+# v0.6.0
+
+- BREAKING: The `Replication` CRD, `ReplicationReconciler`, `controller.featureGates.replications` Helm value, and all
+  `secrets`, `configmaps`, `replications`, and `replications/status` RBAC rules are removed from both
+  `config/rbac/role.yaml` and `helm/kubocd-ctrl`. `kubocd-ctrl` `Config` RBAC and informer watches are narrowed to the
+  installation namespace (`Role/<clusterRoleName>-config` / `Role/config-reader-role`), and the 18
+  `connections`/`claims`/`clustercontracts` RBAC tuples (plus their Go indexers, watches, reconcilers, and
+  deletion passes) are gated behind `controller.featureGates.connections` (default `false`). Default `kubocd-ctrl` RBAC
+  is now **30** `ClusterRole` tuples (**48** with `connections: true`) plus **6** installation-namespace `Role` tuples
+  (`leases` and `configs`), with zero `Secret`, `ConfigMap`, `Pod`, or `Namespace` permissions.
+- BREAKING: The `ClusterConnection` CRD, controller, RBAC, and CLI support are removed. Cross-namespace service sharing
+  is replaced by namespaced `Connection` resources with `spec.allowedNamespaces` (private to their own namespace by
+  default, exact DNS-1123 namespace names only, no wildcards, maximum 256 entries). Cross-namespace consumption requires
+  explicit `<namespace>/<name>` references in `schema.parameters`/`schema.context` (`type: connectionRef`, always
+  authorized against `Release.metadata.namespace`) or structured `{namespace, name}` in `Package.inputs[].connectionRef`
+  (`/` rejected in `name`). Cross-namespace `inputs[].releaseRef` and cross-namespace contract-only lookups are
+  rejected.
+- BREAKING: The namespaced `Contract` CRD and controller are removed in favor of platform-wide `ClusterContract`
+  resources. Every `Connection` (including one with empty `spec.values`) and `Claim` now requires a live `READY`
+  `ClusterContract` and live schema validation against current `spec.values`. `ConnectionStatus` gains
+  `observedGeneration` and `contractUID`, clears stale `contractKind`/`contractGeneration`/`contractUID` when no
+  contract exists, and `Connection.IsReady()` verifies both `READY` phase and `observedGeneration == generation`
+  (preventing deleted-and-recreated generation-1 `ClusterContract` reuse). Unauthorized and
+  nonexistent cross-namespace `Connection` targets report identical `WAIT_ICNX` status
+  (`input#<N>: waiting for connection`), and `MissingConnections` events are deduplicated on status change.
+- BREAKING: Cross-namespace sharing of Release-managed output `Connection`s is authorized exclusively by the `Release`
+  owner via `Release.spec.outputAllowedNamespaces` (private by default, never set by `Package.outputs`). Grant
+  reductions synchronize early before deletion handling, `Suspended`, duration validation, and `WAIT_*` checks (failing
+  closed to private on invalid entries or oversized maps), and unknown output keys fail fatally after package rendering
+  (including when a package renders `outputs: null`). Managed `Connection` and `Claim` reconciliation enforces
+  `metav1.IsControlledBy`, UID-keyed output indexing, and UID preconditions on patches, status updates, and deletes.
+- BREAKING: `Context` resources gain `spec.allowedNamespaces` (private by default, exact DNS-1123 namespace names).
+  Cross-namespace `Context` reads are enforced in both `Release` context merging (`ComputeContext`, with an explicit
+  exemption for platform `Config.spec.defaultContexts` whether merged implicitly or also named in `Release.spec.contexts`)
+  and `Context` inheritance (`spec.parents` and `parentCycle` traversal, with `MaxItems=256` on both `Context.spec.parents`
+  and `Release.spec.contexts`), with uniform `not found or not accessible`
+  errors and clearing of stale child `status.context` on missing or revoked parents. `helm/kubocd-ctrl` supports
+  `allowedNamespaces` under `.Values.contexts[]`.
+- BREAKING: `Package.conditions`, `ReleasePhaseWaitConditions` (`WAIT_COND`), `--conditionCelCostLimit`,
+  `--conditionCelTimeout`, and `--skipConditions` are removed, eliminating the last `Secret`/`ConfigMap` read path from
+  the controller.
+- BREAKING: Multi-namespace packages are removed. Every module of a package must render `targetNamespace` equal to the
+  Release's effective `targetNamespace` (defaulted to `Release.metadata.namespace`). `Release.spec.targetNamespace` and
+  Helm deployment fields in `specPatch` continue passing through to Flux (subject to `--executionIdentity` when
+  configured), while `PopulateHelmRelease` locks decoded
+  `HelmRelease.spec.targetNamespace` to the Release's effective `targetNamespace` (preventing `specPatch` from splitting
+  modules across namespaces) and enforces chart source integrity (`ChartRef == nil`, `Chart.Spec.SourceRef` locked to
+  the Release's `HelmRepository`, and exact chart name and version).
+- BREAKING: `RoleStore` matches `Release` roles within the requester's own namespace by default, in addition to
+  platform-declared `Config.spec.clusterRoles` and admin-only `Config.spec.trustedRoleNamespaces` (empty by default).
+- `Claim.spec.target.connection` is strictly validated as a same-namespace RFC 1123 subdomain (`MaxLength=253`), and
+  binding requires `Connection.IsReady()`.
+- `Package` rendering explicitly rejects `null` elements in `modules`, `outputs`, and `inputs`.
+- `helm/kubocd-ctrl` emits only known feature gates (`connections`), ignores stale `replications: false` values during
+  upgrade, and fails chart rendering when `controller.featureGates.replications` is truthy (`true`).
+- BREAKING: `Release.spec.parameters` must be a JSON object and is rendered leaf-by-leaf on string values only (never
+  template-rendering map keys or re-parsing rendered leaves as YAML/JSON). Each leaf (at most `64 KiB`) uses a
+  loop-free, container-free template profile: `range`, `define`, `template`, `block`, `break`, and `continue` are
+  rejected, only allowlisted functions and the builtins `and`, `or`, `not`, `eq`, `ne`, `lt`, `le`, `gt`, `ge`, `len`,
+  and `index` are accepted, `set`, `dict`, `list`, `append`, `prepend`, `concat`, `fromYaml`, `fromJson`, `split*`,
+  `until`, `untilStep`, `seq`, `sortAlpha`, `uniq`, `compact`, `omit`, `without`, `regexMatch`, `regexReplaceAll`,
+  `semverCompare`, `deepEqual`, `has`, and `dig` are removed, `print`, `println`, `printf`, `quote`, `join`, and the
+  math and numeric conversion functions (`add`, `add1`, `sub`, `mul`, `div`, `mod`, `max`, `min`, `divf`, `mulf`,
+  `atoi`, `int`, `int64`, `float64`) accept scalar values only (charging string arguments against the scan budget), and
+  every derived string is capped at `1 MiB`. One state per Release bounds all leaves and connection reference defaults
+  (`4 MiB` output, `1024` evaluations, `1024` non-literal function and comparison operands, `16 MiB` allocated and
+  `16 MiB` scanned bytes). `actionsAsWritten` fallback parsing is removed.
+- BREAKING: Package templates reject `define`, `template`, `block`, `break`, and `continue`, enforce package bounds
+  (`templateHeader <= 64 KiB`, `usage <= 64`, `modules <= 128`, and cumulative parsed template source `<= 4 MiB`), and
+  run `trimAll` and `uniq` in linear time. Each render is capped at `50,000`
+  steps (every action and `range` iteration counts) and `32 MiB` of retained bytes across all allocating Tier 2 string,
+  formatting, parsing, and container functions, a `5s` wall-clock deadline (enforced both during evaluation, including a
+  `3s`-capped lookup context in `resolveDNS` with RFC-1123 host validation and `<= 16` lookups per render, and
+  immediately after execution) aborts CPU-bound renders fatally while keeping genuine `resolveDNS` timeouts retryable
+  when enabled, and every output action is size-checked before formatting.
+- BREAKING: `Release.spec.debug.dumpContext` and `Release.spec.debug.dumpParameters` are disabled by default and require
+  platform opt-in (`--allowDebugDumps=true`). When disabled, requesting debug dumps emits a `DebugDumpsDisabled` warning
+  event, stale `Status.Context` and `Status.Parameters` dumps are scrubbed at the start of reconciliation, and verbatim
+  `fail`/`required` output from untrusted `Release.spec.parameters` leaves is withheld. `Release.status.message` and
+  event messages are globally length-capped, and Flux `HelmRelease`/`OCIRepository` status messages, wait strings
+  (`Waiting for a required role dependency to be ready`, `input#<N>: waiting for connection`), and remaining raw API and
+  schema errors are sanitized to bounded static messages and reason codes.
+- BREAKING: `helm/kubocd-ctrl` defaults `controller.replicaCount` to `1` with explicit
+  `strategy: { type: Recreate, rollingUpdate: null }` (for clean upgrades from `RollingUpdate`), fails chart rendering
+  when `controller.replicaCount` is outside `0..1` (preserving scale-to-zero `replicaCount: 0`), and keeps zero `pods`,
+  `endpoints`, or `endpointslices` RBAC until OCI chart artifacts replace the internal HTTP chart server. The controller
+  chart server runs as a managed `Runnable` with `/readyz` linked to informer cache sync and chart server readiness, and
+  refuses `--leaderElect=true` with an active chart server unless `--allowLeaderElectWithChartServer` is explicitly set.
+- BREAKING: Minimum supported Kubernetes version is now **`>= 1.30`** (enforced via `kubeVersion: ">= 1.30.0-0"` in
+  `kubocd-ctrl` `Chart.yaml`) due to CRD CEL `optionalOldSelf` duration ratcheting.
+- BREAKING: JSON Schemas compile through a closed loader. Local `$ref` values starting with `#/` are supported (resolved
+  with the validator's JSON Reference semantics, including percent-encoded pointers, within `1024` expansions and
+  `10000` expanded nodes). Cyclic references (including `$ref: "#"`), external `$ref`, `$recursiveRef`, `$dynamicRef`,
+  unknown `$schema` URIs, re-anchoring `$id`/`id` values, `format: "regex"`, `pattern` / `patternProperties` regular
+  expressions exceeding `4096` bytes, `16` Unicode property classes, or `600` compiled instructions (maximum `128`
+  regexes, `16` `patternProperties`, and `8192` total compiled instructions per schema including `$ref` expansions,
+  plus schema-guided validation regex work caps), and KuboCD
+  markers on or under a `$ref`-bearing schema object or inside a referenced subtree are rejected. YAML manifest and
+  `Chart.yaml` decoding fail closed on alias amplification, excessive nesting depth, and node limits, and chart `.tgz`
+  archives must share a single top-level chart directory. Generated Flux `OCIRepository`, `HelmRepository`, and
+  `HelmRelease` reconcile intervals enforce a `30s` minimum floor.
+- Added the optional package source allowlist: `--restrictPackageSources` (chart value
+  `controller.security.restrictPackageSources`, default `false`, and `kubocd render --restrictPackageSources`) limits
+  Release packages to `Config.spec.allowedPackageSources` entries (at most `256`, each an exact ASCII
+  `host[:port][/path]` OCI repository or a prefix ending in `/`, without scheme, rejecting `://`, `..`, `//`, `@`, `\`,
+  `?`, `#`, whitespace, non-ASCII characters, a leading `/`, and `:` in the path at both CRD validation and runtime,
+  with an ASCII lowercase registry host comparison), rejects unredirected `Release.spec.package.certSecretRef` and
+  `proxySecretRef` overrides when active, denies every source when the list is empty, and suspends and sanitizes an
+  already owned `OCIRepository` on denial (including before early reconciliation returns). Optional for enterprise
+  catalog governance.
+- BREAKING: `Config.spec.packageRedirects` and the `imageRedirect` template function now share ASCII case-insensitive
+  registry host matching (with bracketed IPv6 literals canonicalized to RFC 5952 form) and strict OCI segment-boundary
+  matching (`/`, `:`, or `@`) in all modes, and `Release.spec.package.repository` and `tag` are unconditionally
+  validated before redirect resolution. Unredirected `Release` package sources whose registry authority triggers
+  implicit plain-HTTP fallback in Flux (`localhost`, `*.localhost`, loopback addresses, RFC 1918 IPv4 literals, or
+  authorities containing `127.0.0.1` or `::1`) are rejected by default (and pre-existing owned `OCIRepository`
+  resources pointing to such unredirected authorities are suspended on upgrade) unless routed through a platform
+  `Config.spec.packageRedirects` rule or `--allowReleaseInsecureSource=true` is enabled, and explicit `:443` entries on
+  those hosts never fold into portless (`:80`-capable) references. Partial host,
+  repository, or tag prefixes such as `ghcr.io` against `ghcr.io.evil.tld/...`, `ghcr.io/org` against
+  `ghcr.io/org-evil/...`, or `repo:1.` without a full tag or trailing `:`, as well as unqualified single-segment image
+  names without a registry `/`, are rejected or do not match. `imageRedirect` now supports `@sha256:` digests and IPv6
+  registries while keeping `repository:tag` recomposable, and explicit empty maps (`{}`) in rendered module values and
+  `specPatch` are preserved during null pruning.
+- Added uniform multi-tenant execution identity pinning: `--executionIdentity` (chart value
+  `controller.security.executionIdentity`, default `""`, and `kubocd render --executionIdentity`) uniformly stamps
+  `HelmRelease.spec.serviceAccountName` across every namespace without exemption lists, enforces post-decode rejection
+  of `kubeConfig`, divergent `serviceAccountName`, and cross-namespace `dependsOn` entries on `HelmRelease`, re-pins
+  pre-existing controlled `HelmRelease`s early in reconciliation (and re-verifies live `APIReader` objects with `UID`
+  and `ResourceVersion` preconditions before every orphan or child deletion) before advancing chart sources (suspending
+  any pre-existing controlled `HelmRelease` carrying `chartRef`, a non-companion `chart.spec.sourceRef`, or
+  `kubeConfig` in place on all reconciliations until an administrator deletes the offending `HelmRelease`), and
+  restricts unredirected
+  `OCIRepository` `spec.provider` values to empty or `generic` (suspending any pre-existing owned `OCIRepository` on
+  violation, including upon redirect revocation).
+- BREAKING: `kubocd-wh` `ValidateDelete` now requires `status.observedGeneration == metadata.generation` and
+  `status.protectedGeneration == metadata.generation` in addition to `status.printProtected == "-"` when
+  `spec.protected` is unset (closing stale protection windows across upgrades and floating-tag OCI revision changes;
+  set `spec.protected: false` to force-delete an unreconciled Release). When `--workDir` (`-w`) is omitted, `kubocd package`, `kubocd render`, and `kubocd dump` now
+  use an isolated per-invocation temporary directory removed on exit instead of sharing `$HOME/.kubocd`, and CLI
+  Kubernetes client resolution honors multi-file `KUBECONFIG` lists and `$HOME`-less environments.
+- BREAKING: `kubocd render` fails closed when a package source configures `verify` unless `--skipVerify` is explicitly
+  passed. Global unscoped `KCD_OCI_USER` and `KCD_OCI_SECRET` environment variables now fail closed in favor of
+  host-scoped OCI credentials (`KCD_OCI_<TAG>_HOST` / `KCD_OCI_CREDENTIAL_HOSTS`).
+- When `controller.featureGates.connections` is `false`, Packages or Releases requesting connection or claim features
+  fail closed with event reason `ConnectionsGateDisabled` before making any Kubernetes API call to gated resources.
+- `ConfigSpec` duration fields are converted to `v1alpha1.Duration`, all duration fields add ratcheted CEL validation
+  (`optionalOldSelf`) preserving finalizer removal on pre-`v0.6.0` invalid objects (`Release.spec.moduleOverrides`
+  accepts at most `128` entries whose `timeout` and `interval` must use `ms`, `s`, `m`, or `h` units), and
+  `ClusterContract` status patches use UID and `ResourceVersion` preconditions.
+- Untrusted OCI package archives stage privately (`0700`), validate `original.yaml`/`status.yaml` and every module
+  `Chart.yaml` `(name, version)` before creating `HelmRepository`, rebuild `index.yaml` locally with strictly relative
+  local chart filenames in `index.yaml` `urls` and SHA-256 digests, serve strictly `/hr/<ns>/<release>/<digest>/` while
+  storing metadata in unserved `/meta/`, and prune old revisions only after `HelmRepository` switches to the new URL.
+  Publication is serialized, reclaimable unserved digests of a Release are pruned first, and all concurrent bytes in
+  `/works/server/hr` and `/works/server/meta` (including retained files during atomic replacement) plus the incoming
+  publication must stay within `--maxServerPublishedBytes`, or a recoverable `ChartStorageLimit` is reported. The
+  default `controller.volumeSize.works` is raised to `200Mi`, and `helm/kubocd-ctrl` automatically derives
+  `--maxServerPublishedBytes` as `controller.volumeSize.works` minus `80 MiB` (`125829120` / `120 MiB` by default,
+  reserving `60 MiB` for transient staging at the default package limits and `20 MiB` of filesystem headroom, and failing chart rendering when `works`
+  is `80Mi` or smaller or when an explicit `controller.maxServerPublishedBytes` exceeds `works` minus `80 MiB`).
+- YAML pre-parsing rejects `%YAML`/`%TAG` directives and bounds raw comment work before invoking `yaml.v3`.
+- Removed and disabled package modules uninstall their owned `HelmRelease`s in reverse `dependsOn` order under strict
+  `IsControlledBy` and UID preconditions, holding `WAIT_HREL` until gone.
+- Package template functions keep intrinsic caps on `repeat`, `until`, `seq`, `indent`, `set`, `toYaml`, `toJson`,
+  `html`, `js`, `urlquery`, and regular expressions (at most `600` compiled instructions, `16` Unicode property classes,
+  bounded execution work, and proportional step-budget charging on `regexMatch` and `regexReplaceAll`), and `Release.status.usage`
+  and `printDescription` are bounded in size. `RoleStore` lookups cost `O(1)` in the requester namespace and
+  `O(|trustedRoleNamespaces|)` across namespaces, `Context` parent graphs fail fatally on cycles and are bounded to a
+  depth of `32` and `256` nodes (recoverable errors), and `ClusterContract` schemas and CEL expressions are
+  cached.
+- `kubocd-wh` sets `automountServiceAccountToken: false` by default on both `ServiceAccount` and `Deployment` (enabling
+  it only when `webhook.metrics.enabled && webhook.metrics.secured`), fixes `cert-manager.io/inject-ca-from` to
+  reference `kubocd.webhook.certificateName` instead of `kubocd.webhook.secretName`, and runs a standalone TLS 1.2+
+  server (`--webhookBindAddress`, default `:9443`) with `certwatcher` hot-reload, 4 MiB request body cap, and bounded
+  HTTP timeouts (`5s/15s/15s/15s`).
+- `kubocd` CLI hardens `package` and `render`: strips URL credentials from published manifests (keeping the non-secret
+  `git@` user of `ssh://` URLs), enforces `.git` and `.helmignore` filtering on local charts, rejects chart
+  `name-version.tgz` SHA-256 collisions, unifies archive reading on `internal/archiveio` (accepting PAX global headers),
+  inserts `--` and DNS-1123 validation before `helm template` positional arguments, and uses `0700`/`0600` work/dump
+  permissions without `--debug` manifest dumps on failure. `kubocd render` accepts `--restrictPackageSources` and
+  `--executionIdentity`, caps Helm
+  output (`64 MiB` stdout, `4 MiB` stderr), and writes Helm failure output to a `0600` `helm-error.log` beside
+  `manifests.yaml` instead of printing it. In `kubocd package`, `helm dependency update` runs as a local CLI subprocess
+  in isolated empty `HOME` and `HELM_*` directories with a `2`-minute timeout, `4 KiB` of redacted error diagnostics on
+  failure, and a post-download `256 MiB` `charts/` size check (real-time stream capping of dependency index and chart
+  downloads is deferred until native Go dependency resolution replaces the subprocess). Git chart sources use shallow
+  single-branch clones capped at `256 MiB` per response and `5` minutes, and the temporary clone is deleted after use.
+  `kubocd package` warns when a package exceeds the controller defaults (`20 MiB` archive, `40 MiB` content, `1000`
+  entries).
+- BREAKING: Binary entrypoints are split into three dedicated Go binaries: `cmd/kubocd` (CLI only: `package`, `render`,
+  `connections`, `dump`, and `version`, removing hidden `controller` and `webhook` subcommands),
+  `cmd/kubocd-controller` (`/kubocd-controller`, using a deterministic pure-Go `index.yaml` builder with zero
+  `helm.sh/helm/v4`, `oras-go`, `go-git`, `kubectl`/`cli-runtime`, or WASM runtime dependencies), and
+  `cmd/kubocd-webhook` (`/kubocd-webhook`, minimal `v1alpha1`-only scheme). Both server binaries ship together in the
+  single distroless image `<registry>/exec/kubocd` (`gcr.io/distroless/static:nonroot` pinned by `@sha256:` digest,
+  excluding the `kubocd` CLI). `helm/kubocd-ctrl` and `helm/kubocd-wh` invoke `/kubocd-controller` and
+  `/kubocd-webhook` directly, enforce `kubeVersion: ">= 1.30.0-0"` on both charts, support optional `image.digest`
+  (`repo:tag@sha256:<64 hex>`), set `automountServiceAccountToken: false` on `kubocd-ctrl` `ServiceAccount` (`true` on
+  `Deployment`), support optional `.labels` on `extraNamespaces`, and add a default nil-safe `NetworkPolicy` to
+  `helm/kubocd-wh` (`Ingress` TCP `9443` plus `8443` when metrics are enabled, and `egress: []` unless secured metrics
+  are enabled).
+- Supply-chain and CI hardening: `.github/workflows/build-artifacts.yml` scopes write permissions strictly to the
+  protected `release` job, derives a deterministic UTC `BUILD_TS` from the `HEAD` commit timestamp (`-trimpath`),
+  publishes in `docker-buildx` -> `charts` -> `cli-release` order with immutable final-release skip-if-published guards
+  and `replace_existing_artifacts: false` (`F19`), generates SPDX (`spdx-json`) SBOMs for all CLI targets and
+  `linux/amd64` + `linux/arm64` server images, and signs/verifies all OCI digests and `checksums.txt` with Cosign
+  (dedicated `COSIGN_PRIVATE_KEY` with `--tlog-upload=false` while private, and keyless Sigstore OIDC +
+  `actions/attest-build-provenance` + constrained `--certificate-oidc-issuer` / `--certificate-identity` verification
+  when public). `.github/dependabot.yml` tracks `gomod`, Go is updated to `1.27.5` (`go.mod`, `.tool-versions`, and
+  multi-arch digest in `Dockerfile`) and `golang.org/x/net` is upgraded so `make vulncheck` exits `0`,
+  `.goreleaser.yaml` removes the publication-time `go mod tidy` hook, `Makefile` pins all build and security scanner
+  container images by `@sha256:` digest (`hack/check-build-pins.sh`), and CI enforces `go mod tidy` cleanliness,
+  `make verify-charts`, `make verify-trivy` (socket-free multi-arch image and Helm scans, 0 High/Critical), and
+  `make verify-kubescape` (NSA/CISA offline and CIS v1.12.0 Helm scans), alongside `make verify-scorecard`,
+  `make verify-supplychain`, and entitlement-gated `.github/workflows/scorecard.yml` and `.github/workflows/codeql.yml`.
+- Added `make verify-charts` to lint both charts, render templates, and assert RBAC, entrypoint, NetworkPolicy,
+  strategy, replica, and SA token invariants in a temporary directory.
+- Added `SECURITY.md`, `docs/security/trust-model.md` (covering Open Mode vs `--executionIdentity` Multi-Tenant Mode,
+  per-namespace deployer `RoleBinding` prerequisites, pre-flight migration checks, defense-in-depth Flux lockdown flags,
+  and an operator egress `NetworkPolicy` sample), `docs/security/rbac-matrix.md`, and
+  `docs/security/anssi-compliance.md`.
+- Schema defaulting honors object-level `default` values with deep copies after recursion depth and node-count guards,
+  applying the object-level default instead of child property defaults when an entire object property is omitted (`#39`),
+  removed package modules delete orphaned child `HelmRelease`s cleanly (`#40`), and `Package.extensions` plus
+  `kubocd package --config` / `--configMediaType` / `--artifactType` are supported with `0600` file permissions and a
+  `1 MiB` regular-file config limit (`#41`).
+
+## Upgrading from v0.5.0
+
+Follow these steps **in order** before upgrading `kubocd-ctrl` to `v0.6.0`:
+
+1. **Drain and delete all `Replication` resources BEFORE upgrading** (while the `v0.5.0` controller and its RBAC are
+   still active so `kubocd.kubotal.io/finalizer` is removed and replicated copies are cleaned up):
+   - Migrate workloads off `Replication` to a dedicated secret sync tool or per-namespace Secrets/ConfigMaps.
+   - Delete every `Replication` (`kubectl delete replications --all -A`) and confirm `kubectl get replications -A`
+     returns no resources.
+   - If a cluster was already upgraded without draining, remove `metadata.finalizers` manually from remaining
+     `Replication` objects and audit/delete destination resources carrying annotation `kubocd.kubotal.io/replication`.
+2. **Migrate `ClusterConnection` resources and OCI packages**:
+   - Inventory existing objects with `kubectl get clusterconnections`.
+   - Replace each `ClusterConnection` with a namespaced `Connection` declaring `spec.allowedNamespaces` (or
+     `Release.spec.outputAllowedNamespaces` for Release-managed outputs) validated against a `ClusterContract`.
+   - Update and republish any OCI package declaring `kind: ClusterConnection` in `inputs` or `outputs`, as those
+     packages now fail to render.
+   - Update consumer `Release` parameters to `<namespace>/<name>` and `Package.inputs[].connectionRef` to structured
+     `{namespace, name}` references.
+3. **Update shared `Context` resources and infrastructure role namespaces**:
+   - Add `spec.allowedNamespaces` to any `Context` referenced across namespaces that is not listed in
+     `Config.spec.defaultContexts` (including entries managed via `helm/kubocd-ctrl` `.Values.contexts[]`).
+   - If platform infrastructure namespaces provide `roles` consumed by Releases in other namespaces, list those provider
+     namespaces in `Config.spec.trustedRoleNamespaces` (or declare global roles in `Config.spec.clusterRoles`).
+4. **Audit packages and existing cross-namespace `HelmRelease`s**:
+   - Remove any `conditions` stanza from packages and split any multi-namespace package into single-namespace packages.
+   - Move any `range`, container (`dict`, `list`, `set`, ...), or parsing logic out of `Release.spec.parameters` into
+     the package templates, and replace `define`/`template`/`block` in package templates with inline expressions.
+   - Vendor chart dependencies that rely on host Helm repository aliases or stored registry credentials into the chart
+     `charts/` directory before running `kubocd package`, as `helm dependency update` no longer reads the host
+     `repositories.yaml` or `registry.json`.
+   - In all deployment modes, update any `Config.spec.packageRedirects` rules that relied on partial host, repository,
+     or tag prefixes (such as `repo:1.`) to match on a `/` or `:` segment boundary after the repository path (or exact
+     `repo:tag`).
+   - On shared multi-tenant clusters, configure `controller.security.executionIdentity` (for example,
+     `kubocd-deployer`), provision `<namespace>/kubocd-deployer` via a namespace-scoped `RoleBinding` in every tenant
+     namespace (and `ClusterRoleBinding` only in the platform namespace), audit and delete any pre-existing
+     `HelmRelease`s carrying `spec.kubeConfig` before enabling the flag, and optionally enable Flux
+     `--default-service-account` and `--no-cross-namespace-refs=true` as defense-in-depth (see
+     `docs/security/trust-model.md`).
+5. **Clean up Helm values and custom RBAC**:
+   - Remove `controller.featureGates.replications` from your values files. Stale `replications: false` is ignored during
+     upgrade, while `replications: true` fails chart rendering.
+   - Ensure `controller.replicaCount` is set to `1` (the new default, using `strategy.type: Recreate`) or `0`. Values
+     outside `0..1` fail chart rendering until OCI chart artifacts replace the internal HTTP chart server. Client-side
+     Helm upgrades clear `spec.strategy.rollingUpdate` automatically via `rollingUpdate: null`, whereas operators
+     upgrading a `v0.5.0` install managed via Server-Side Apply (Helm v4 `--server-side=true`, Flux, or Argo CD) should
+     either upgrade once with `--server-side=false` or run
+     `kubectl -n <ns> patch deployment <name> --type=json -p='[{"op":"replace","path":"/spec/strategy","value":{"type":"Recreate"}}]'`
+     beforehand because Kubernetes SSA ignores `null` on non-atomic struct fields.
+   - If you maintain custom controller RBAC, move `kubocd.kubotal.io/configs` (`get`, `list`, `watch`) from the
+     `ClusterRole` into a namespaced `Role` in the installation namespace (`<clusterRoleName>-config`), remove any
+     namespaced `Contract` resources (converting them to `ClusterContract`), and omit `connections*`, `claims*`, and
+     `clustercontracts*` unless `controller.featureGates.connections: true`.
+   - If you previously ran with `connections: true` and are switching to `connections: false`, drain or delete
+     Release-owned `Connection` and `Claim` resources beforehand.
+   - Optionally, if restricting teams to an approved enterprise package catalog, list approved package repositories in
+     `config.content.allowedPackageSources` and set `controller.security.restrictPackageSources: true` (an empty list
+     then denies every package source).
+   - If workloads rely on `Release.spec.debug.dumpContext`/`dumpParameters`, pass `--allowDebugDumps=true` in
+     `controller.additionalArgs`. Update CLI automation to replace global `KCD_OCI_USER`/`KCD_OCI_SECRET` with
+     host-scoped OCI credentials and pass `--skipVerify` to `kubocd render` when intentionally skipping `verify`.
+6. **Verify Kubernetes version (`>= 1.30`) and apply the updated CRDs server-side before upgrading charts** (Helm does
+   not update CRDs in `crds/` on upgrade, and `v0.6.0` CRD duration ratcheting requires Kubernetes `>= 1.30`):
+   ```bash
+   helm pull oci://quay.io/kubocd/charts/kubocd-ctrl --version v0.6.0 --untar
+   kubectl apply --server-side --force-conflicts -f kubocd-ctrl/crds/crds.yaml
+   ```
+7. **Upgrade `kubocd-wh` and `kubocd-ctrl` Helm charts**:
+   - Both charts continue pulling `<registry>/exec/kubocd:<appVersion>` by default while invoking `/kubocd-webhook` and
+     `/kubocd-controller` instead of `/kubocd`. If your values pin `image.tag` or a private mirror to a `<= v0.5.0`
+     image, update the mirrored image and tag to `v0.6.0` during upgrade (`<= v0.5.0` images contain only `/kubocd`).
+   - Prefer `helm upgrade --reset-then-reuse-values` over `--reuse-values` when upgrading from `<= v0.5.0`. While all
+     templates render safely under `--reuse-values`, reusing old chart defaults carries forward `v0.5.0`'s
+     `controller.replicaCount: 2` (which triggers the `v0.6.0` single-replica guard unless `--set controller.replicaCount=1`
+     is also passed) and `controller.volumeSize.works: 100Mi` (pass `--set controller.volumeSize.works=200Mi` to adopt
+     the `120 MiB` published chart budget), omits newly added `v0.6.0` keys such as `networkPolicies.enabled: true` on
+     `kubocd-wh` (unless `--set networkPolicies.enabled=true` is passed explicitly), and retains any prior
+     `podSecurityContext` or `metrics.secured` overrides.
+   - Pre-existing `Connection` objects lack `status.observedGeneration` prior to their first `v0.6.0` reconciliation, so
+     consuming `Release`s briefly enter `WAIT_ICNX` until `ConnectionReconciler` rewrites `status.observedGeneration`.
+8. **Delete the removed CRDs** once zero legacy objects remain (note that any `Connection` previously referencing a
+   namespaced `Contract` now binds by name to a `ClusterContract` or enters `ERROR` until one exists):
+   ```bash
+   kubectl delete crd replications.kubocd.kubotal.io clusterconnections.kubocd.kubotal.io contracts.kubocd.kubotal.io
+   ```
+
 # v0.5.0
 
 - `kubocd render` resolves connection parameters and claims the same way the controller does.

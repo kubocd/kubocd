@@ -70,7 +70,7 @@ func TestCLIArchiveRenderLimits(t *testing.T) {
 				if kind == "outer" {
 					l.ContentSize = 1
 				}
-				err = extractRenderPackage(work, "package.tgz", output, status)
+				err = extractRenderPackage(work, "package.tgz", output, nil, status)
 			case "local":
 				manifest, base := testarchive.LocalChart(t, 1025)
 				pkg := &kubopackage.Package{}

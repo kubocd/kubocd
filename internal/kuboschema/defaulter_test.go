@@ -75,6 +75,48 @@ properties:
 	}
 }
 
+func TestAnObjectKeepsItsDefault(t *testing.T) {
+	schema := schemaOf(t, `
+$schema: http://json-schema.org/schema#
+type: object
+properties:
+  access:
+    type: object
+    default:
+      users: [platform_admin]
+    properties:
+      users:
+        type: array
+        items:
+          type: string
+      admins:
+        type: array
+        items:
+          type: string
+  sizing:
+    type: object
+    properties:
+      cpu:
+        type: number
+        default: 0.5
+      tags:
+        type: array
+        items:
+          type: string
+`)
+	got, err := Defaulter(schema)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]interface{}{
+		"access": map[string]interface{}{"users": []interface{}{"platform_admin"}},
+		"sizing": map[string]interface{}{"cpu": 0.5, "tags": []interface{}{}},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("got the defaults %v, want %v", got, want)
+	}
+}
+
 func TestTheKuboCDFormatRefusesTheDefaultOfAnArray(t *testing.T) {
 	schema := schemaOf(t, `
 properties:
@@ -124,5 +166,26 @@ properties:
 				t.Fatalf("%s: got the error %v, want %q", name, err, c.want)
 			}
 		}
+	}
+}
+
+func TestDefaulterSkipsDraft07BooleanSubschemas(t *testing.T) {
+	schema := schemaOf(t, `
+$schema: http://json-schema.org/draft-07/schema#
+type: object
+properties:
+  allowed: true
+  forbidden: false
+  port:
+    type: integer
+    default: 8080
+`)
+	got, err := Defaulter(schema)
+	if err != nil {
+		t.Fatalf("Defaulter failed on boolean property subschemas: %v", err)
+	}
+	want := map[string]interface{}{"port": float64(8080)}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("Defaulter = %#v, want %#v", got, want)
 	}
 }
